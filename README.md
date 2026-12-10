@@ -1,20 +1,21 @@
 # PrusaSlicer Measure & Section
 
-基于 PrusaSlicer **2.9.7 稳定版**的独立修改版，提供测量、剖切、透明查看和 STL 边缘编辑功能。保留上游 AGPL-3.0-or-later 许可。
+基于 PrusaSlicer **2.9.7 稳定版**的独立修改版，提供测量、剖切、透明查看以及 STL 面和边缘编辑功能。保留上游 AGPL-3.0-or-later 许可。
 
 ## Windows x64 下载
 
-**当前正式版 2.9.7.12**。从 2.9.7.11 覆盖安装可保留打印机预设。使用便携版时，解压后运行 `prusa-slicer.exe`。
+**本次更新为 2.9.7.13**。覆盖安装支持从 2.9.7.12 保留打印机预设。使用便携版时，解压后运行 `prusa-slicer.exe`。应用内更新提示链接到本项目的 GitHub Releases。Windows 安装和覆盖升级验证通过后，下列版本下载链接生效。
 
-- [Windows x64 安装包](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v2.9.7.12-three-point-circle/PrusaSlicer-2.9.7.12-Three-Point-Circle-x64-Setup.exe)
-- [便携版 ZIP](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v2.9.7.12-three-point-circle/PrusaSlicer-2.9.7.12-Portable.zip)
-- [正式发布说明、对应源码和 SHA-256 校验](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/tag/v2.9.7.12-three-point-circle)
+- [Windows x64 安装包](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v2.9.7.13-three-point-circle/PrusaSlicer-2.9.7.13-Three-Point-Circle-x64-Setup.exe)
+- [便携版 ZIP](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v2.9.7.13-three-point-circle/PrusaSlicer-2.9.7.13-Portable.zip)
+- [正式发布说明、对应源码和 SHA-256 校验](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/tag/v2.9.7.13-three-point-circle)
+- [最近一次已发布的正式版](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/latest)
 
 ## 主要功能
 
 ### 圆测量与圆心距
 
-三点测圆默认吸附到可见网格顶点，也可选取识别出的圆边。圆心距在视口标出三维中心距、ΔX、ΔY、ΔZ 和两圆面法线夹角，可保留第一圆来连续测量。
+圆心距默认自动捕捉圆心，依次点选两个高亮圆边。识别不到圆边时可切换到「三点取圆」。视口显示三维中心距、ΔX、ΔY、ΔZ 和两圆面法线夹角，可保留第一圆来连续测量。
 
 ![圆 A 与圆 B 的三点取样、三维中心距、坐标偏移和法线夹角示意](doc/measure-section/circle-distance.png)
 
@@ -35,6 +36,10 @@
 可按整件、实体或面调整透明度。测量和透明度工具均可透过半透明前表面拾取内部几何或底面。
 
 ![穿过半透明表面拾取内部不透明实体和半透明底面示意](doc/measure-section/pick-through.png)
+
+### STL 面编辑
+
+使用「面编辑」移动、旋转或偏移平面，偏移方向可选面法线或零件坐标轴。移动大面时可带动相连的倒角。多级孔的各级孔径可独立调整，移孔可拖动轴手柄或按基准边定位，也可手动多选面来移动特征。应用前可对照修改前后的形状。
 
 ### STL 倒角和圆角
 
