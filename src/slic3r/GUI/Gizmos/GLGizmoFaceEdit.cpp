@@ -1,0 +1,1193 @@
+///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+#include "GLGizmoFaceEdit.hpp"
+#include "slic3r/GUI/3DScene.hpp"
+#include "slic3r/GUI/Camera.hpp"
+#include "slic3r/GUI/GLCanvas3D.hpp"
+#include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/GUI_ObjectList.hpp"
+#include "slic3r/GUI/I18N.hpp"
+#include "slic3r/GUI/ImGuiWrapper.hpp"
+#include "slic3r/GUI/MsgDialog.hpp"
+#include "slic3r/GUI/Plater.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/AppConfig.hpp"
+#include "libslic3r/libslic3r.h"
+
+#include <GL/glew.h>
+#include <wx/glcanvas.h>
+#include <wx/settings.h>
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <set>
+
+namespace Slic3r::GUI {
+namespace FE = Slic3r::MeshFaceEdit;
+namespace {
+
+FE::Vec3 in_hole_plane(const FE::Vec3 &direction, const FE::Vec3 &normal)
+{
+    return direction - direction.dot(normal) * normal;
+}
+
+FE::Vec3 hole_angle_zero(const FE::Analysis &analysis, const FE::Vec3 &normal)
+{
+    const auto to_work = analysis.geometry->from_work.inverse();
+    FE::Vec3 direction = in_hole_plane(to_work * FE::Vec3::UnitX(), normal);
+    if (direction.squaredNorm() < 1e-8)
+        direction = in_hole_plane(to_work * FE::Vec3::UnitY(), normal);
+    return direction.normalized();
+}
+
+std::string error_text(FE::Error error)
+{
+    switch (error) {
+    case FE::Error::Selection: return _u8L("Select a supported connected face group or round hole.");
+    case FE::Error::Reference: return _u8L("Select a compatible reference edge, axis or parallel face.");
+    case FE::Error::InvalidSize: return _u8L("Enter a valid dimension. Every hole stage must keep a positive diameter.");
+    case FE::Error::RoundOpening: return _u8L("This rotation would make a hole opening non-circular.");
+    case FE::Error::OffsetDirection: return _u8L("The chosen axis is parallel to the selected face.");
+    case FE::Error::OffsetSupport: return _u8L("The offset cannot meet the adjoining faces at a shared corner. Reduce the distance.");
+    case FE::Error::OffsetBoundary: return _u8L("The offset collapses or crosses a face boundary or a hole rim. Reduce the distance.");
+    case FE::Error::OffsetIntersection: return _u8L("The offset would intersect the surrounding mesh or leave an invalid solid. Reduce the distance.");
+    case FE::Error::Boundary: return _u8L("The edit crosses a boundary or cannot be joined into a closed mesh. Adjust the selection or dimension.");
+    case FE::Error::InvalidMesh: return _u8L("Face editing requires one closed, connected solid mesh.");
+    default: return {};
+    }
+}
+
+bool hole_operation(FE::Operation operation)
+{
+    return operation == FE::Operation::Diameter || operation == FE::Operation::MoveHole;
+}
+
+} // namespace
+
+GLGizmoFaceEdit::GLGizmoFaceEdit(GLCanvas3D &canvas)
+    : GLGizmoBase(canvas, "face_edit.svg", 18)
+{}
+
+GLGizmoFaceEdit::~GLGizmoFaceEdit()
+{
+    if (m_stop)
+        m_stop->store(true);
+    if (m_worker.valid())
+        m_worker.wait();
+}
+
+bool GLGizmoFaceEdit::on_is_selectable() const
+{
+#ifdef _WIN64
+    return m_parent.current_printer_technology() == ptFFF;
+#else
+    return false;
+#endif
+}
+
+bool GLGizmoFaceEdit::on_is_activable() const
+{
+    const auto &selection = m_parent.get_selection();
+    return on_is_selectable() && !selection.is_empty() && !selection.is_wipe_tower() && !m_parent.is_layers_editing_enabled();
+}
+
+std::string GLGizmoFaceEdit::on_get_name() const { return _u8L("Face Edit"); }
+
+std::optional<GLGizmoFaceEdit::Target> GLGizmoFaceEdit::selected_target() const
+{
+    const auto &selection = m_parent.get_selection();
+    if (!on_is_activable() || !selection.is_single_full_instance() || selection.get_mode() != Selection::Instance ||
+        selection.get_volume_idxs().size() != 1)
+        return std::nullopt;
+    const auto &scene = *selection.get_first_volume();
+    if (scene.object_idx() < 0 || scene.volume_idx() != 0)
+        return std::nullopt;
+    const auto *object = selection.get_model()->objects[scene.object_idx()];
+    if (object->instances.size() != 1 || object->volumes.size() != 1 || object->is_cut())
+        return std::nullopt;
+    const auto &volume = *object->volumes.front();
+    if (!volume.is_model_part() || volume.is_text() || volume.is_svg())
+        return std::nullopt;
+    return Target{scene.geometry_id, volume.mesh_ptr(), scene.world_matrix()};
+}
+
+void GLGizmoFaceEdit::invalidate_preview()
+{
+    if (m_stop && m_job != Job::Analyze)
+        m_stop->store(true);
+    m_preview = {};
+    m_preview_model.reset();
+    m_error = FE::Error::None;
+    m_guide_dirty = true;
+    set_dirty();
+}
+
+void GLGizmoFaceEdit::reset_selection()
+{
+    m_request.patches.clear();
+    m_request.offset_axis = FE::OffsetAxis::Normal;
+    m_feature_frame.reset();
+    m_request.reference_patch = -1;
+    m_request.edge.reset();
+    m_request.hole.reset();
+    m_request.diameter_index = 0;
+    m_request.diameter_targets.clear();
+    m_request.feature_angle = 0.;
+    m_pick_reference = false;
+    m_down.reset();
+    m_hover_face.reset();
+    m_hover_edge.reset();
+    m_lines_dirty = true;
+    invalidate_preview();
+}
+
+void GLGizmoFaceEdit::sync_target()
+{
+    auto target = selected_target();
+    if (target == m_target)
+        return;
+    if (m_stop)
+        m_stop->store(true);
+    reset_selection();
+    m_target = std::move(target);
+    m_analysis.reset();
+    m_analysis_failed = false;
+}
+
+void GLGizmoFaceEdit::data_changed(bool)
+{
+    if (m_state == On)
+        sync_target();
+}
+
+void GLGizmoFaceEdit::on_set_state()
+{
+    if (m_state == On) {
+        sync_target();
+    } else {
+        if (m_stop)
+            m_stop->store(true);
+        reset_selection();
+        m_target.reset();
+        m_analysis.reset();
+        m_analysis_failed = false;
+        m_selection_lines.reset();
+        m_reference_lines.reset();
+        m_hover_lines.reset();
+        m_guide_lines.reset();
+        m_selection_fill.reset();
+        m_reference_fill.reset();
+        m_hover_fill.reset();
+    }
+}
+
+void GLGizmoFaceEdit::start(Job job, int face)
+{
+    m_job = job;
+    m_stop = std::make_shared<std::atomic_bool>(false);
+    m_worker = std::async(std::launch::async,
+        [job, face, target = *m_target, analysis = m_analysis, request = m_request, preview = m_preview.shape, stop = m_stop] {
+            Work work;
+            const auto cancelled = [&] { return stop->load(); };
+            try {
+                if (job == Job::Analyze) {
+                    work.analysis = FE::analyze(target.mesh->its, target.pose.linear(), cancelled);
+                    if (!work.analysis)
+                        work.error = FE::Error::InvalidMesh;
+                } else if (job == Job::FindHole) {
+                    work.hole = FE::find_hole(*analysis, face, cancelled);
+                    if (!work.hole)
+                        work.error = FE::Error::Selection;
+                } else if (job == Job::Hull) {
+                    auto mesh = std::make_shared<const TriangleMesh>(*preview);
+                    auto hull = std::make_shared<const TriangleMesh>(mesh->convex_hull_3d());
+                    if (hull->empty())
+                        work.error = FE::Error::InvalidMesh;
+                    else {
+                        work.mesh = std::move(mesh);
+                        work.hull = std::move(hull);
+                    }
+                } else {
+                    auto result = FE::edit(*analysis, request, cancelled);
+                    work.error = result.error;
+                    if (result.error == FE::Error::None && !cancelled())
+                        work.shape = std::make_shared<const indexed_triangle_set>(std::move(result.mesh));
+                }
+            } catch (const std::exception &) {
+                work.error = FE::Error::InvalidMesh;
+            }
+            return work;
+        });
+    m_parent.schedule_extra_frame(33);
+}
+
+void GLGizmoFaceEdit::poll()
+{
+    using namespace std::chrono_literals;
+    sync_target();
+    if (m_worker.valid() && m_worker.wait_for(0ms) == std::future_status::ready) {
+        Work work = m_worker.get();
+        const bool cancelled = m_stop->load();
+        m_stop.reset();
+        if (!cancelled) {
+            m_error = work.error;
+            if (m_job == Job::Analyze) {
+                m_analysis = std::move(work.analysis);
+                m_analysis_failed = !m_analysis;
+            } else if (m_job == Job::FindHole) {
+                m_request.hole = std::move(work.hole);
+                m_request.diameter_index = 0;
+                if (m_request.hole && m_request.operation == FE::Operation::Diameter)
+                    m_request.diameter_targets = m_request.hole->diameters;
+                m_lines_dirty = true;
+            } else if (m_job == Job::Hull) {
+                if (work.hull) {
+                    m_preview.mesh = std::move(work.mesh);
+                    m_preview.hull = std::move(work.hull);
+                    apply();
+                }
+            } else {
+                m_preview = std::move(work);
+            }
+            m_parent.request_extra_frame();
+        }
+    }
+    if (m_target && !m_analysis && !m_analysis_failed && !m_worker.valid())
+        start(Job::Analyze);
+    if (m_worker.valid())
+        m_parent.schedule_extra_frame(33);
+}
+
+bool GLGizmoFaceEdit::on_mouse(const wxMouseEvent &event)
+{
+    if (m_state != On)
+        return false;
+    const Vec2d pos(event.GetX(), event.GetY());
+    if (event.Leaving())
+        m_down.reset();
+    if ((event.Dragging() || event.Leaving()) && (m_hover_face || m_hover_edge)) {
+        m_hover_face.reset();
+        m_hover_edge.reset();
+        m_lines_dirty = true;
+        set_dirty();
+    }
+    if (event.Moving() && m_analysis && !m_preview.shape && !m_worker.valid())
+        hover(pos);
+    if (event.LeftDown())
+        m_down = pos;
+    if (m_down && (event.Dragging() || event.LeftUp())) {
+        const int dx = std::max(3, wxSystemSettings::GetMetric(wxSYS_DRAG_X, m_parent.get_wxglcanvas()));
+        const int dy = std::max(3, wxSystemSettings::GetMetric(wxSYS_DRAG_Y, m_parent.get_wxglcanvas()));
+        if (std::abs(pos.x() - m_down->x()) >= dx || std::abs(pos.y() - m_down->y()) >= dy)
+            m_down.reset();
+        if (event.LeftUp() && m_down) {
+            m_down.reset();
+            if (m_analysis && !m_worker.valid() && !m_preview.shape)
+                pick(pos);
+            return true;
+        }
+    }
+    return false;
+}
+
+std::optional<std::array<int, 2>> GLGizmoFaceEdit::pick_edge(const Vec2d &mouse, int patch) const
+{
+    const auto &a = *m_analysis->geometry;
+    const auto &camera = wxGetApp().plater()->get_camera();
+    const auto &viewport = camera.get_viewport();
+    const Matrix4d projection = camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix();
+    const auto screen = [&](int id) -> std::optional<Vec2d> {
+        const Vec3d world = m_target->pose * (a.local_origin + a.from_work * a.mesh.vertices[id]);
+        const Vec4d p = projection * Vec4d(world.x(), world.y(), world.z(), 1.);
+        if (p.w() <= 0.)
+            return std::nullopt;
+        return Vec2d(viewport[0] + .5 * viewport[2] * (1. + p.x() / p.w()), .5 * viewport[3] * (1. - p.y() / p.w()));
+    };
+    double distance = 18. * m_imgui->get_style_scaling();
+    std::optional<std::array<int, 2>> best;
+    for (const auto &loop : m_analysis->patches[patch].loops)
+        for (const auto &edge : loop) {
+            const auto a2 = screen(edge.from), b2 = screen(edge.to);
+            if (!a2 || !b2)
+                continue;
+            const Vec2d d = *b2 - *a2;
+            if (d.squaredNorm() < 1e-8)
+                continue;
+            const double t = std::clamp((mouse - *a2).dot(d) / d.squaredNorm(), 0., 1.);
+            const double gap = (*a2 + t * d - mouse).norm();
+            if (gap < distance) {
+                distance = gap;
+                best = std::array<int, 2>{edge.from, edge.to};
+            }
+        }
+    return best;
+}
+
+std::optional<int> GLGizmoFaceEdit::hit_face(const Vec2d &mouse, bool near_edge) const
+{
+    if (!m_target || !(selected_target() == m_target))
+        return std::nullopt;
+    const auto &scene = *m_parent.get_selection().get_first_volume();
+    if (!scene.mesh_raycaster)
+        return std::nullopt;
+    const auto &camera = wxGetApp().plater()->get_camera();
+    Vec3f position, normal;
+    size_t face = 0;
+    const auto hit = [&](const Vec2d &at) {
+        return scene.mesh_raycaster->closest_hit(at, m_target->pose, camera, position, normal, nullptr, &face) &&
+            face < m_analysis->geometry->face_patch.size();
+    };
+    if (hit(mouse))
+        return int(face);
+    if (near_edge) {
+        const double radius = 7. * m_imgui->get_style_scaling();
+        for (const auto &step : {Vec2d(radius, 0.), Vec2d(-radius, 0.), Vec2d(0., radius), Vec2d(0., -radius)})
+            if (hit(mouse + step))
+                return int(face);
+    }
+    return std::nullopt;
+}
+
+void GLGizmoFaceEdit::hover(const Vec2d &mouse)
+{
+    std::optional<int> patch;
+    std::optional<std::array<int, 2>> edge;
+    const auto op = m_request.operation;
+    const bool edge_pick = m_pick_reference && op != FE::Operation::Align;
+    if (const auto face = hit_face(mouse, edge_pick)) {
+        const auto &a = *m_analysis->geometry;
+        const int hit_patch = a.face_patch[*face];
+        if (edge_pick)
+            edge = pick_edge(mouse, op == FE::Operation::Rotate ? m_request.patches.front() : hit_patch);
+        else if (!m_pick_reference || (hit_patch != m_request.patches.front() &&
+            std::abs(a.patch_normals[hit_patch].dot(a.patch_normals[m_request.patches.front()])) > 1. - 1e-6))
+            patch = hit_patch;
+    }
+    if (m_hover_face != patch || m_hover_edge != edge) {
+        m_hover_face = patch;
+        m_hover_edge = edge;
+        m_lines_dirty = true;
+        set_dirty();
+    }
+}
+
+void GLGizmoFaceEdit::pick(const Vec2d &mouse)
+{
+    const auto operation = m_request.operation;
+    const auto face = hit_face(mouse, m_pick_reference && operation != FE::Operation::Align);
+    if (!face)
+        return;
+    const auto &a = *m_analysis->geometry;
+    const int patch = a.face_patch[*face];
+    invalidate_preview();
+    m_lines_dirty = true;
+    if (m_pick_reference) {
+        if (operation == FE::Operation::Align) {
+            if (patch == m_request.patches.front() ||
+                std::abs(a.patch_normals[patch].dot(a.patch_normals[m_request.patches.front()])) <= 1. - 1e-6) {
+                m_error = FE::Error::Reference;
+                return;
+            }
+            m_request.reference_patch = patch;
+        } else {
+            const int edge_patch = operation == FE::Operation::Rotate ? m_request.patches.front() : patch;
+            m_request.edge = pick_edge(mouse, edge_patch);
+            if (!m_request.edge) {
+                m_error = FE::Error::Reference;
+                return;
+            }
+        }
+        m_pick_reference = false;
+    } else if (hole_operation(operation)) {
+        m_request.hole.reset();
+        start(Job::FindHole, *face);
+    } else if (operation == FE::Operation::Translate) {
+        auto &selected = m_request.patches;
+        const auto it = std::find(selected.begin(), selected.end(), patch);
+        if (it == selected.end())
+            selected.push_back(patch);
+        else
+            selected.erase(it);
+        m_feature_frame = FE::feature_frame(*m_analysis, selected);
+    } else {
+        m_request.patches.assign(1, patch);
+        if (operation == FE::Operation::Offset && !FE::offset_direction(*m_analysis, patch, m_request.offset_axis))
+            m_request.offset_axis = FE::OffsetAxis::Normal;
+        m_request.reference_patch = -1;
+        m_request.edge.reset();
+    }
+}
+
+void GLGizmoFaceEdit::apply()
+{
+    const auto target = selected_target();
+    if (!m_preview.shape || !m_target || !(target == m_target))
+        return;
+    if (!m_preview.hull) {
+        if (!m_worker.valid())
+            start(Job::Hull);
+        return;
+    }
+    Plater *plater = wxGetApp().plater();
+    const int index = m_parent.get_selection().get_object_idx();
+    auto *volume = plater->model().objects[index]->volumes.front();
+    if (volume->is_fdm_support_painted() || volume->is_seam_painted() || volume->is_mm_painted() || volume->is_fuzzy_skin_painted()) {
+        MessageDialog confirm(plater,
+            _L("Applying this edit clears painted supports, seams, materials and fuzzy skin on this part. Continue?"),
+            _L("Face Edit"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING);
+        if (confirm.ShowModal() != wxID_YES || !(selected_target() == target) || !m_preview.shape)
+            return;
+    }
+    Work result = std::move(m_preview);
+    Plater::TakeSnapshot snapshot(plater, _u8L("Face Edit"));
+    auto *object = plater->model().objects[index];
+    volume = object->volumes.front();
+    plater->clear_before_change_mesh(index, _u8L("Surface painting was removed after face editing."));
+    volume->set_mesh_and_convex_hull(std::move(result.mesh), std::move(result.hull));
+    volume->discard_splittable();
+    volume->set_new_unique_id();
+    volume->source = ModelVolume::Source();
+    object->invalidate_bounding_box();
+    plater->changed_mesh(index);
+    wxGetApp().obj_list()->update_info_items(index);
+    wxGetApp().obj_list()->update_item_error_icon(index, -1);
+    sync_target();
+}
+
+bool GLGizmoFaceEdit::replaces_volume(const GLVolume &volume) const
+{
+    return m_preview.shape && m_preview_view != PreviewView::Before && m_target && m_target->id == volume.geometry_id &&
+        m_target->pose.matrix() == volume.world_matrix().matrix();
+}
+
+void GLGizmoFaceEdit::update_lines()
+{
+    const auto &a = *m_analysis->geometry;
+    using Geometry = GLModel::Geometry;
+    const auto lines = Geometry::Format{Geometry::EPrimitiveType::Lines, Geometry::EVertexLayout::P3};
+    const auto triangles = Geometry::Format{Geometry::EPrimitiveType::Triangles, Geometry::EVertexLayout::P3};
+    const auto append = [](Geometry &model, const FE::Vec3 &from, const FE::Vec3 &to) {
+        const Vec3f p = from.cast<float>(), q = to.cast<float>();
+        if (!p.allFinite() || !q.allFinite())
+            return;
+        const auto i = unsigned(model.vertices_count());
+        model.add_vertex(p);
+        model.add_vertex(q);
+        model.add_line(i, i + 1);
+    };
+    const auto put = [](GLModel &model, Geometry &data) {
+        model.reset();
+        if (data.vertices_count())
+            model.init_from(std::move(data));
+    };
+    const auto patch_lines = [&](Geometry &model, int patch) {
+        for (const auto &loop : m_analysis->patches[patch].loops)
+            for (const auto &edge : loop)
+                append(model, a.mesh.vertices[edge.from], a.mesh.vertices[edge.to]);
+    };
+    const auto op = m_request.operation;
+    if (m_lines_dirty) {
+        Geometry selected, reference, hover, selected_fill, reference_fill, hover_fill;
+        selected.format = reference.format = hover.format = lines;
+        selected_fill.format = reference_fill.format = hover_fill.format = triangles;
+        const auto fill = [&](Geometry &model, const std::vector<int> &faces) {
+            for (int face : faces) {
+                const auto i = unsigned(model.vertices_count());
+                for (int id : a.mesh.indices[face])
+                    model.add_vertex(Vec3f(a.mesh.vertices[id].cast<float>()));
+                model.add_triangle(i, i + 1, i + 2);
+            }
+        };
+        const auto fill_patch = [&](Geometry &line, Geometry &surface, int patch) {
+            patch_lines(line, patch);
+            fill(surface, m_analysis->patches[patch].faces);
+        };
+        for (int patch : m_request.patches) {
+            fill_patch(selected, selected_fill, patch);
+            if (op == FE::Operation::Offset || op == FE::Operation::Align)
+                for (const auto &[bevel, backing] : FE::attached_chamfers(*m_analysis, patch))
+                    fill_patch(selected, selected_fill, bevel);
+        }
+        if (m_request.hole) {
+            const auto &hole = *m_request.hole;
+            const std::set<int> selected_hole(hole.faces.begin(), hole.faces.end());
+            fill(selected_fill, hole.faces);
+            for (int patch : hole.openings)
+                for (const auto &loop : m_analysis->patches[patch].loops)
+                    for (const auto &edge : loop)
+                        if (selected_hole.count(edge.outside))
+                            append(selected, a.mesh.vertices[edge.from], a.mesh.vertices[edge.to]);
+        }
+        const auto full_edge = [&](Geometry &model, const std::array<int, 2> &edge) {
+            const auto &p = a.mesh.vertices[edge[0]];
+            const auto &q = a.mesh.vertices[edge[1]];
+            const FE::Vec3 direction = (q - p).normalized();
+            std::set<int> adjacent;
+            for (int f : a.incident[edge[0]])
+                adjacent.insert(a.face_patch[f]);
+            for (int patch : adjacent)
+                for (const auto &loop : m_analysis->patches[patch].loops) {
+                    if (std::none_of(loop.begin(), loop.end(), [&](const FE::BoundaryEdge &e) {
+                        return (e.from == edge[0] && e.to == edge[1]) || (e.from == edge[1] && e.to == edge[0]);
+                    }))
+                        continue;
+                    for (const auto &e : loop) {
+                        const auto &from = a.mesh.vertices[e.from];
+                        const auto &to = a.mesh.vertices[e.to];
+                        if ((from - p).cross(direction).norm() <= a.tolerance &&
+                            (to - p).cross(direction).norm() <= a.tolerance)
+                            append(model, from, to);
+                    }
+                    return;
+                }
+            append(model, p, q);
+        };
+        if (m_request.edge)
+            full_edge(reference, *m_request.edge);
+        if (m_request.reference_patch >= 0)
+            fill_patch(reference, reference_fill, m_request.reference_patch);
+        if (m_hover_edge)
+            full_edge(hover, *m_hover_edge);
+        else if (m_hover_face && std::find(m_request.patches.begin(), m_request.patches.end(), *m_hover_face) == m_request.patches.end() &&
+            *m_hover_face != m_request.reference_patch)
+            fill_patch(hover, hover_fill, *m_hover_face);
+        put(m_selection_lines, selected);
+        put(m_reference_lines, reference);
+        put(m_hover_lines, hover);
+        put(m_selection_fill, selected_fill);
+        put(m_reference_fill, reference_fill);
+        put(m_hover_fill, hover_fill);
+        m_lines_dirty = false;
+    }
+    if (m_guide_dirty) {
+        Geometry guide;
+        guide.format = lines;
+        FE::Vec3 shift = FE::Vec3::Zero(), center = FE::Vec3::Zero();
+        Eigen::AngleAxisd rotation(0., FE::Vec3::UnitZ());
+        if (op == FE::Operation::Offset && !m_request.patches.empty()) {
+            if (const auto direction = FE::offset_direction(*m_analysis, m_request.patches.front(), m_request.offset_axis))
+                shift = m_request.value * *direction;
+        } else if (op == FE::Operation::Translate) {
+            if (const auto &frame = m_feature_frame) {
+                const auto &n = frame->normal;
+                shift = m_request.value * (m_request.direction - m_request.direction.dot(n) * n).normalized();
+                center = frame->center;
+                rotation = Eigen::AngleAxisd(m_request.feature_angle * PI / 180., n);
+            }
+        } else if (op == FE::Operation::MoveHole && (!m_by_edge || m_request.edge)) {
+            if (const auto displacement = FE::hole_displacement(*m_analysis, m_request))
+                shift = *displacement;
+        }
+        const auto moved = [&](const FE::Vec3 &p) -> FE::Vec3 { return center + rotation * (p - center) + shift; };
+        if (shift.norm() > a.tolerance || std::abs(rotation.angle()) > 1e-8) {
+            for (int patch : m_request.patches)
+                for (const auto &loop : m_analysis->patches[patch].loops)
+                    for (const auto &e : loop)
+                        append(guide, moved(a.mesh.vertices[e.from]), moved(a.mesh.vertices[e.to]));
+            if (op == FE::Operation::MoveHole && m_request.hole) {
+                const auto &hole = *m_request.hole;
+                const std::set<int> wall(hole.faces.begin(), hole.faces.end());
+                for (int patch : hole.openings)
+                    for (const auto &loop : m_analysis->patches[patch].loops)
+                        for (const auto &e : loop)
+                            if (wall.count(e.outside))
+                                append(guide, moved(a.mesh.vertices[e.from]), moved(a.mesh.vertices[e.to]));
+            }
+        }
+        put(m_guide_lines, guide);
+        m_guide_dirty = false;
+    }
+}
+
+void GLGizmoFaceEdit::on_render()
+{
+    if (!m_analysis || !(selected_target() == m_target))
+        return;
+    const auto &camera = wxGetApp().plater()->get_camera();
+    if (m_preview.shape && m_preview_view != PreviewView::Before) {
+        auto *shader = wxGetApp().get_shader("gouraud_light");
+        if (!shader)
+            return;
+        if (!m_preview_model.is_initialized()) {
+            m_preview_model.init_from(*m_preview.shape);
+            m_preview_model.set_color(ColorRGBA(.35f, .67f, .86f, 1.f));
+        }
+        const Transform3d view = camera.get_view_matrix() * m_target->pose;
+        const Matrix3d normal = view.linear().inverse().transpose();
+        const bool depth = ::glIsEnabled(GL_DEPTH_TEST);
+        GLint front = GL_CCW;
+        glsafe(::glGetIntegerv(GL_FRONT_FACE, &front));
+        glsafe(::glEnable(GL_DEPTH_TEST));
+        if (m_analysis->geometry->mirrored)
+            glsafe(::glFrontFace(GL_CW));
+        shader->start_using();
+        shader->set_uniform("projection_matrix", camera.get_projection_matrix());
+        shader->set_uniform("view_model_matrix", view);
+        shader->set_uniform("view_normal_matrix", normal);
+        m_preview_model.render();
+        shader->stop_using();
+        glsafe(::glFrontFace(front));
+        if (!depth)
+            glsafe(::glDisable(GL_DEPTH_TEST));
+    }
+    if (m_lines_dirty || m_guide_dirty)
+        update_lines();
+    auto *flat = wxGetApp().get_shader("flat");
+    if (!flat)
+        return;
+    const auto &a = *m_analysis->geometry;
+    Transform3d pose = Transform3d::Identity();
+    pose.linear() = m_target->pose.linear() * a.from_work;
+    pose.translation() = m_target->pose * a.local_origin - .04 * camera.get_inv_zoom() * camera.get_dir_forward();
+    const Transform3d view = camera.get_view_matrix() * pose;
+    const bool depth = ::glIsEnabled(GL_DEPTH_TEST);
+    GLint depth_func = GL_LESS;
+    glsafe(::glGetIntegerv(GL_DEPTH_FUNC, &depth_func));
+    glsafe(::glEnable(GL_DEPTH_TEST));
+    glsafe(::glDepthFunc(GL_LEQUAL));
+    const auto uniforms = [&](GLShaderProgram *shader) {
+        shader->set_uniform("view_model_matrix", view);
+        shader->set_uniform("projection_matrix", camera.get_projection_matrix());
+    };
+    const ColorRGBA orange(1.f, .48f, .06f, 1.f), cyan(.05f, .93f, 1.f, 1.f), yellow(1.f, .87f, .24f, 1.f);
+    const ColorRGBA ink(.07f, .12f, .19f, 1.f);
+    if (!m_preview.shape) {
+        const bool blend = ::glIsEnabled(GL_BLEND), cull = ::glIsEnabled(GL_CULL_FACE);
+        GLint src_rgb, dst_rgb, src_alpha, dst_alpha;
+        GLboolean depth_write;
+        glsafe(::glGetIntegerv(GL_BLEND_SRC_RGB, &src_rgb));
+        glsafe(::glGetIntegerv(GL_BLEND_DST_RGB, &dst_rgb));
+        glsafe(::glGetIntegerv(GL_BLEND_SRC_ALPHA, &src_alpha));
+        glsafe(::glGetIntegerv(GL_BLEND_DST_ALPHA, &dst_alpha));
+        glsafe(::glGetBooleanv(GL_DEPTH_WRITEMASK, &depth_write));
+        glsafe(::glEnable(GL_BLEND));
+        glsafe(::glDisable(GL_CULL_FACE));
+        glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
+        glsafe(::glDepthMask(GL_FALSE));
+        flat->start_using();
+        uniforms(flat);
+        const auto fill = [](GLModel &model, const ColorRGBA &color) {
+            if (model.is_initialized()) {
+                model.set_color(color);
+                model.render();
+            }
+        };
+        fill(m_hover_fill, m_pick_reference ? ColorRGBA(.05f, .93f, 1.f, .25f) : ColorRGBA(1.f, .87f, .24f, .26f));
+        fill(m_selection_fill, ColorRGBA(1.f, .48f, .06f, .54f));
+        fill(m_reference_fill, ColorRGBA(.05f, .93f, 1.f, .48f));
+        flat->stop_using();
+        glsafe(::glDepthMask(depth_write));
+        glsafe(::glBlendFuncSeparate(src_rgb, dst_rgb, src_alpha, dst_alpha));
+        if (!blend)
+            glsafe(::glDisable(GL_BLEND));
+        if (cull)
+            glsafe(::glEnable(GL_CULL_FACE));
+    }
+    auto *thick = wxGetApp().get_shader("dashed_thick_lines");
+    auto *shader = thick ? thick : flat;
+    shader->start_using();
+    uniforms(shader);
+    if (thick) {
+        const auto &viewport = camera.get_viewport();
+        shader->set_uniform("viewport_size", Vec2d(viewport[2], viewport[3]));
+        shader->set_uniform("dash_size", 1.f);
+        shader->set_uniform("gap_size", 0.f);
+    }
+    const auto draw = [&](GLModel &model, float width, const ColorRGBA &color) {
+        if (!model.is_initialized())
+            return;
+        if (thick)
+            shader->set_uniform("width", width * m_imgui->get_style_scaling());
+        model.set_color(color);
+        model.render();
+    };
+    if (!m_preview.shape) {
+        draw(m_selection_lines, 6.f, ink);
+        draw(m_selection_lines, 3.f, orange);
+        draw(m_hover_lines, 7.f, ink);
+        draw(m_hover_lines, 4.f, m_pick_reference ? cyan : yellow);
+        if (thick) {
+            shader->set_uniform("dash_size", 5.f);
+            shader->set_uniform("gap_size", 3.f);
+        }
+        draw(m_guide_lines, 2.5f, ColorRGBA(.41f, 1.f, .62f, 1.f));
+        if (thick)
+            shader->set_uniform("gap_size", 0.f);
+    }
+    if (m_preview.shape && m_preview_view == PreviewView::Overlay) {
+        glsafe(::glDisable(GL_DEPTH_TEST));
+        if (thick) {
+            shader->set_uniform("dash_size", 5.f);
+            shader->set_uniform("gap_size", 3.f);
+        }
+        draw(m_selection_lines, 5.f, ink);
+        draw(m_selection_lines, 2.5f, orange);
+        if (thick)
+            shader->set_uniform("gap_size", 0.f);
+    }
+    if (m_request.edge)
+        glsafe(::glDisable(GL_DEPTH_TEST));
+    draw(m_reference_lines, 9.f, ink);
+    draw(m_reference_lines, 5.f, cyan);
+    shader->stop_using();
+    glsafe(::glDepthFunc(depth_func));
+    if (depth)
+        glsafe(::glEnable(GL_DEPTH_TEST));
+    else
+        glsafe(::glDisable(GL_DEPTH_TEST));
+}
+
+void GLGizmoFaceEdit::on_render_input_window(float x, float y, float bottom_limit)
+{
+    poll();
+    ImGuiPureWrap::begin(get_name(false), ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
+    ImGui::SetWindowPos(ImVec2(x, std::max(0.f, std::min(y, bottom_limit - ImGui::GetWindowHeight()))), ImGuiCond_Always);
+    if (!m_target) {
+        ImGuiPureWrap::text(_u8L("Select one independent model part. Use Set as a Separated Object for shared copies."));
+    } else if (m_analysis_failed) {
+        ImGuiPureWrap::text(error_text(FE::Error::InvalidMesh));
+    } else if (!m_analysis) {
+        ImGuiPureWrap::text(_u8L("Analyzing faces..."));
+    } else {
+        const bool inches = wxGetApp().app_config->get_bool("use_inches");
+        const bool angle = m_request.operation == FE::Operation::Rotate;
+        const double scale = !angle && inches ? 1. / 25.4 : 1.;
+        const char *unit = angle ? u8"°" : (inches ? "in" : "mm");
+        const std::array<std::string, 6> labels{
+            _u8L("Offset Face"), _u8L("Align to Face"), _u8L("Rotate Face"),
+            _u8L("Translate Feature"), _u8L("Resize Hole"), _u8L("Move Hole")
+        };
+        if (ImGui::BeginCombo(_u8L("Operation").c_str(), labels[size_t(m_request.operation)].c_str())) {
+            for (size_t i = 0; i < labels.size(); ++i) {
+                if (i == 0 || i == 4) {
+                    if (i == 4)
+                        ImGui::Separator();
+                    ImGui::TextDisabled("%s", (i == 0 ? _u8L("Edit Faces") : _u8L("Edit Holes")).c_str());
+                }
+                if (ImGui::Selectable(labels[i].c_str(), i == size_t(m_request.operation)) && i != size_t(m_request.operation)) {
+                    reset_selection();
+                    m_request.operation = FE::Operation(i);
+                    m_request.value = 0.;
+                    m_request.opposite = false;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        const auto op = m_request.operation;
+        const bool hole = hole_operation(op);
+        const bool selected = hole ? bool(m_request.hole) : !m_request.patches.empty();
+        if (!selected)
+            ImGuiPureWrap::text(hole ? _u8L("Click the inner wall of a hole.") :
+                (op == FE::Operation::Translate ? _u8L("Click each face of the feature. Click again to remove it.") : _u8L("Click a planar face.")));
+        else if (!hole)
+            ImGui::Text(_u8L("Selected faces: %d").c_str(), int(m_request.patches.size()));
+        else
+            ImGui::Text(_u8L("Selected hole: %d diameter stages").c_str(), int(m_request.hole->diameters.size()));
+
+        const auto help = [&](const std::string &message) {
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 310.f * m_imgui->get_style_scaling());
+            ImGuiPureWrap::text(message);
+            ImGui::PopTextWrapPos();
+        };
+        ImGui::TextColored(ImVec4(1.f, .58f, .18f, 1.f), "%s", _u8L("Orange: editing selection").c_str());
+        if (op == FE::Operation::Offset)
+            help(_u8L("Supported perimeter chamfers follow the selected face."));
+        if (op == FE::Operation::MoveHole && ImGui::Checkbox(_u8L("Set distance to reference edge").c_str(), &m_by_edge)) {
+            m_request.edge.reset();
+            m_pick_reference = false;
+            m_hover_edge.reset();
+            m_lines_dirty = true;
+            invalidate_preview();
+        }
+        const bool needs_ref = op == FE::Operation::Align || op == FE::Operation::Rotate ||
+            (op == FE::Operation::MoveHole && m_by_edge);
+        const bool has_ref = op == FE::Operation::Align ? m_request.reference_patch >= 0 : bool(m_request.edge);
+        if (op == FE::Operation::Align)
+            help(_u8L("Reference face: pick a parallel face to set the perpendicular gap. Flush makes the faces coplanar."));
+        if (op == FE::Operation::Rotate)
+            help(_u8L("Axis edge: pick a straight edge of the selected face. The face rotates around this line."));
+        if (op == FE::Operation::MoveHole && m_by_edge)
+            help(_u8L("Reference edge: pick a straight edge in the hole plane. The entered distance is measured from the hole center perpendicular to the edge. The position along the edge stays fixed."));
+        if (selected && needs_ref) {
+            if (ImGuiPureWrap::button(op == FE::Operation::Align ? _u8L("Pick parallel face") :
+                (op == FE::Operation::Rotate ? _u8L("Pick axis edge") : _u8L("Pick reference edge")))) {
+                invalidate_preview();
+                m_pick_reference = true;
+                m_hover_face.reset();
+                m_hover_edge.reset();
+                m_lines_dirty = true;
+            }
+            ImGui::TextColored(ImVec4(.08f, .93f, 1.f, 1.f), "%s", (m_pick_reference ? _u8L("Click the cyan reference in the viewport.") :
+                (has_ref ? _u8L("Cyan: reference selected") : _u8L("Reference required"))).c_str());
+        }
+        if (op == FE::Operation::Align || (op == FE::Operation::MoveHole && m_by_edge))
+            if (ImGui::Checkbox(_u8L("Opposite side").c_str(), &m_request.opposite))
+                invalidate_preview();
+        if (op == FE::Operation::Offset) {
+            const std::array<std::string, 4> directions{_u8L("Selected face normal"), "X", "Y", "Z"};
+            const int patch = selected ? m_request.patches.front() : -1;
+            if (ImGui::BeginCombo(_u8L("Offset direction").c_str(), directions[size_t(m_request.offset_axis)].c_str())) {
+                for (size_t i = 0; i < directions.size(); ++i) {
+                    const auto axis = FE::OffsetAxis(i);
+                    const bool disabled = i != 0 && !FE::offset_direction(*m_analysis, patch, axis);
+                    m_imgui->disabled_begin(disabled);
+                    if (ImGui::Selectable(directions[i].c_str(), axis == m_request.offset_axis)) {
+                        m_request.offset_axis = axis;
+                        invalidate_preview();
+                    }
+                    m_imgui->disabled_end();
+                }
+                ImGui::EndCombo();
+            }
+            help(_u8L("Positive distance follows the arrow. An axis parallel to the selected face cannot offset it."));
+        }
+        if (op == FE::Operation::Translate) {
+            if (ImGui::BeginCombo(_u8L("Direction in part coordinates").c_str(),
+                (m_direction == 3 ? _u8L("Custom direction") : std::string(1, "XYZ"[m_direction])).c_str())) {
+                for (int axis = 0; axis < 3; ++axis) {
+                    const char name[] = {"XYZ"[axis], '\0'};
+                    if (ImGui::Selectable(name, m_direction == axis)) {
+                        m_direction = axis;
+                        invalidate_preview();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            if (m_direction < 3)
+                m_request.direction = m_analysis->geometry->from_work.inverse() * FE::Vec3::Unit(m_direction);
+        }
+        if (op == FE::Operation::MoveHole && !m_by_edge && m_request.hole) {
+            const auto &normal = m_request.hole->axis;
+            const FE::Vec3 zero = hole_angle_zero(*m_analysis, normal);
+            FE::Vec3 heading = in_hole_plane(m_request.direction, normal);
+            if (heading.squaredNorm() < 1e-8) {
+                heading = zero;
+                m_request.direction = heading;
+            }
+            double degrees = std::atan2(normal.dot(zero.cross(heading)), zero.dot(heading)) * 180. / PI;
+            help(_u8L("Drag X, Y or Z to move in the hole plane. The angle ring turns the direction around the hole axis."));
+            ImGui::SetNextItemWidth(100.f * m_imgui->get_style_scaling());
+            if (ImGui::InputDouble(_u8L("Direction angle (degrees)").c_str(), &degrees, 0., 0., "%.2f") && std::isfinite(degrees)) {
+                m_request.direction = Eigen::AngleAxisd(std::remainder(degrees, 360.) * PI / 180., normal) * zero;
+                m_direction = 3;
+                invalidate_preview();
+            }
+        }
+        if (op == FE::Operation::Diameter && m_request.hole) {
+            const auto &diameters = m_request.hole->diameters;
+            help(_u8L("Set each diameter independently. A countersink keeps its depth and adjusts its slope to join the new rims."));
+            for (size_t i = 0; i < diameters.size(); ++i) {
+                char label[120];
+                const auto format = _u8L("Stage %d: current Ø %.4f %s");
+                std::snprintf(label, sizeof(label), format.c_str(), int(i + 1), diameters[i] * scale, unit);
+                double target = m_request.diameter_targets[i] * scale;
+                ImGui::PushID(int(i));
+                ImGui::SetNextItemWidth(92.f * m_imgui->get_style_scaling());
+                if (ImGui::InputDouble(label, &target, 0., 0., "%.4f")) {
+                    m_request.diameter_targets[i] = target / scale;
+                    invalidate_preview();
+                }
+                ImGui::PopID();
+            }
+        }
+
+        if (op != FE::Operation::Diameter) {
+            double number = m_request.value * scale;
+            const std::string label = (angle ? _u8L("Angle") : (op == FE::Operation::Align || (op == FE::Operation::MoveHole && m_by_edge)
+                ? _u8L("Target distance") : _u8L("Displacement"))) + " (" + unit + ")";
+            ImGui::SetNextItemWidth(100.f * m_imgui->get_style_scaling());
+            if (ImGui::InputDouble(label.c_str(), &number, 0., 0., "%.4f")) {
+                m_request.value = number / scale;
+                invalidate_preview();
+            }
+        }
+        if (selected && op == FE::Operation::Translate && ImGui::InputDouble(_u8L("Feature rotation (degrees)").c_str(),
+            &m_request.feature_angle, 0., 0., "%.2f"))
+            invalidate_preview();
+        if (op == FE::Operation::Align && ImGuiPureWrap::button(_u8L("Make flush"))) {
+            m_request.value = 0.;
+            invalidate_preview();
+        }
+
+        m_imgui->disabled_begin(!selected || (needs_ref && (!has_ref || m_pick_reference)) || m_worker.valid());
+        const bool preview = ImGuiPureWrap::button(_u8L("Preview"));
+        m_imgui->disabled_end();
+        ImGui::SameLine();
+        m_imgui->disabled_begin(!m_preview.shape || m_worker.valid());
+        const bool apply_now = ImGuiPureWrap::button(_u8L("Apply"));
+        m_imgui->disabled_end();
+        ImGui::SameLine();
+        const bool clear = ImGuiPureWrap::button(_u8L("Clear"));
+        if (preview) {
+            invalidate_preview();
+            start(Job::Preview);
+        }
+        if (clear)
+            reset_selection();
+        else if (apply_now)
+            apply();
+        if (m_worker.valid())
+            ImGuiPureWrap::text(m_job == Job::FindHole ? _u8L("Identifying the hole...") :
+                m_job == Job::Hull ? _u8L("Preparing to apply...") : _u8L("Computing preview..."));
+        else if (m_preview.shape) {
+            const std::array<std::string, 3> views{_u8L("Overlay"), _u8L("Before edit"), _u8L("After edit")};
+            if (ImGui::BeginCombo(_u8L("Compare shapes").c_str(), views[size_t(m_preview_view)].c_str())) {
+                for (size_t i = 0; i < views.size(); ++i)
+                    if (ImGui::Selectable(views[i].c_str(), size_t(m_preview_view) == i)) {
+                        m_preview_view = PreviewView(i);
+                        set_dirty();
+                    }
+                ImGui::EndCombo();
+            }
+            if (m_preview_view == PreviewView::Overlay)
+                help(_u8L("Orange dashes: original outline. Blue solid: edited shape."));
+            ImGuiPureWrap::text(_u8L("Preview ready. Apply to update the model."));
+        }
+        if (!m_worker.valid() && m_error != FE::Error::None)
+            help(error_text(m_error));
+    }
+    const bool close = ImGuiPureWrap::button(_u8L("Cancel"));
+    ImGuiPureWrap::end();
+    if (close) {
+        m_parent.get_gizmos_manager().open_gizmo(GLGizmosManager::FaceEdit);
+        return;
+    }
+    render_handles();
+}
+
+void GLGizmoFaceEdit::render_handles()
+{
+    if (!m_analysis || m_pick_reference || !std::isfinite(m_request.value))
+        return;
+    const auto op = m_request.operation;
+    const bool offset = op == FE::Operation::Offset;
+    std::optional<FE::Vec3> offset_vector;
+    const bool feature = op == FE::Operation::Translate;
+    const bool hole = op == FE::Operation::MoveHole;
+    if ((!offset && !feature && !hole) || (hole ? !m_request.hole : m_request.patches.empty()))
+        return;
+
+    const auto &a = *m_analysis->geometry;
+    int patch = m_request.patches.empty() ? -1 : m_request.patches.front();
+    FE::Vec3 center = FE::Vec3::Zero(), normal = FE::Vec3::UnitZ(), shift = FE::Vec3::Zero();
+    if (hole) {
+        center = m_request.hole->center;
+        normal = m_request.hole->axis;
+        if (const auto displacement = FE::hole_displacement(*m_analysis, m_request))
+            shift = *displacement;
+    } else if (feature && m_feature_frame) {
+        const auto &frame = m_feature_frame;
+        center = frame->center;
+        normal = frame->normal;
+        shift = m_request.value * (m_request.direction - normal.dot(m_request.direction) * normal).normalized();
+    } else {
+        const auto &loops = m_analysis->patches[patch].loops;
+        if (loops.empty())
+            return;
+        for (const auto &edge : loops.front())
+            center += a.mesh.vertices[edge.from];
+        center /= double(loops.front().size());
+        if (offset) {
+            normal = a.patch_normals[patch];
+            offset_vector = FE::offset_direction(*m_analysis, patch, m_request.offset_axis);
+            if (!offset_vector)
+                return;
+            shift = m_request.value * *offset_vector;
+        }
+    }
+    const auto &camera = wxGetApp().plater()->get_camera();
+    const auto &viewport = camera.get_viewport();
+    const Matrix4d projection = camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix();
+    const auto screen = [&](const FE::Vec3 &p) -> std::optional<Vec2d> {
+        const Vec3d world = m_target->pose * (a.local_origin + a.from_work * p);
+        const Vec4d projected = projection * Vec4d(world.x(), world.y(), world.z(), 1.);
+        if (!projected.allFinite() || projected.w() <= 0.)
+            return std::nullopt;
+        return Vec2d(viewport[0] + .5 * viewport[2] * (1. + projected.x() / projected.w()),
+            .5 * viewport[3] * (1. - projected.y() / projected.w()));
+    };
+    if (hole) {
+        const FE::Vec3 toward_camera = m_target->pose.linear() * a.from_work * normal;
+        const bool front_is_positive = toward_camera.dot(camera.get_dir_forward()) < 0.;
+        std::optional<double> front_opening;
+        for (int opening : m_request.hole->openings) {
+            const auto &loops = m_analysis->patches[opening].loops;
+            if (loops.empty() || loops.front().empty())
+                continue;
+            const double height = normal.dot(a.mesh.vertices[loops.front().front().from] - center);
+            if (!front_opening || (front_is_positive ? height > *front_opening : height < *front_opening))
+                front_opening = height;
+        }
+        if (front_opening)
+            center += *front_opening * normal;
+    }
+    const FE::Vec3 point = hole && !m_by_edge ? center : FE::Vec3(center + shift);
+    const auto origin = screen(point);
+    if (!origin)
+        return;
+    const double scale = m_imgui->get_style_scaling();
+    const double radius = (hole ? 53. : 34.) * scale;
+    const double margin = (hole ? 87. : 48.) * scale;
+    const Vec2d anchor(std::clamp(origin->x(), margin, std::max(margin, viewport[2] - margin)),
+        std::clamp(origin->y(), margin, std::max(margin, viewport[3] - margin)));
+    const auto to_imgui = [](const Vec2d &v) { return ImVec2(float(v.x()), float(v.y())); };
+    const auto projection_of = [&](const FE::Vec3 &direction) -> Vec2d {
+        const auto step = screen(point + direction);
+        if (step)
+            return *step - *origin;
+        return Vec2d::Zero();
+    };
+
+    const bool by_edge = hole && m_by_edge;
+    const FE::Vec3 u = normal.unitOrthogonal(), v = normal.cross(u);
+    const Vec2d du = projection_of(u), dv = projection_of(v);
+    const double orientation = du.x() * dv.y() - du.y() * dv.x();
+    Vec2d linear(0., -std::max(1., camera.get_zoom()));
+    bool move_enabled = !by_edge || bool(m_request.edge);
+    if (offset_vector) {
+        const Vec2d projected = projection_of(*offset_vector);
+        if (projected.squaredNorm() > .5)
+            linear = projected;
+        else
+            move_enabled = false;
+    }
+    if (by_edge && move_enabled) {
+        FE::Request next = m_request;
+        next.value += 1.;
+        const auto target = FE::hole_displacement(*m_analysis, next);
+        move_enabled = bool(target);
+        if (target && projection_of(*target - shift).squaredNorm() > .5)
+            linear = projection_of(*target - shift);
+    }
+
+    const auto grip = [&](const char *window, const char *label, const Vec2d &at, const std::string &tooltip, bool enabled, ImVec4 color = ImVec4(.14f, .22f, .31f, .96f)) -> Vec2d {
+        ImGui::SetNextWindowPos(to_imgui(at), ImGuiCond_Always, ImVec2(.5f, .5f));
+        ImGui::Begin(window, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoDecoration |
+            ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove |
+            ImGuiWindowFlags_NoFocusOnAppearing);
+        m_imgui->disabled_begin(!enabled);
+        ImGui::PushStyleColor(ImGuiCol_Button, color);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(.16f, .47f, .62f, 1.f));
+        ImGui::Button(label, ImVec2(float(38. * scale), float(29. * scale)));
+        const bool dragging = enabled && ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.f);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s", tooltip.c_str());
+        ImGui::PopStyleColor(2);
+        m_imgui->disabled_end();
+        ImGui::End();
+        const auto delta = ImGui::GetIO().MouseDelta;
+        return dragging ? Vec2d(delta.x, delta.y) : Vec2d::Zero();
+    };
+    if (!offset)
+        ImGui::GetForegroundDrawList()->AddCircle(to_imgui(anchor), float(radius), IM_COL32(53, 212, 236, 160), 40, float(1.8 * scale));
+    if (hole && !by_edge) {
+        const auto to_work = a.from_work.inverse();
+        const std::array<ImVec4, 3> colors{ImVec4(.85f, .21f, .21f, 1.f),
+            ImVec4(.19f, .59f, .27f, 1.f), ImVec4(.24f, .42f, .86f, 1.f)};
+        auto *draw = ImGui::GetForegroundDrawList();
+        const Vec2d move = projection_of(shift);
+        if (move.squaredNorm() > 1.)
+            draw->AddLine(to_imgui(anchor), to_imgui(anchor + move), IM_COL32(241, 187, 64, 235), float(2. * scale));
+        for (int axis = 0; axis < 3; ++axis) {
+            const FE::Vec3 part_axis = to_work * FE::Vec3::Unit(axis);
+            const FE::Vec3 in_plane = in_hole_plane(part_axis, normal);
+            const Vec2d projected = projection_of(in_plane);
+            const bool enabled = in_plane.squaredNorm() > 1e-8 && projected.squaredNorm() > 1e-6;
+            Vec2d screen_axis = enabled ? projected : projection_of(part_axis);
+            if (screen_axis.squaredNorm() < 1e-6) {
+                const double angle = (-90. + 120. * (axis + 1)) * PI / 180.;
+                screen_axis = Vec2d(std::cos(angle), std::sin(angle));
+            }
+            const Vec2d end = (radius + 17. * scale) * screen_axis.normalized();
+            const Vec2d tip = anchor + end - 18. * scale * end.normalized();
+            const Vec2d back = tip - 10. * scale * end.normalized();
+            const Vec2d wing = (5. * scale / end.norm()) * Vec2d(-end.y(), end.x());
+            const ImU32 color = enabled ? ImGui::ColorConvertFloat4ToU32(colors[axis]) : IM_COL32(135, 142, 151, 255);
+            draw->AddLine(to_imgui(anchor), to_imgui(tip), color, float(3. * scale));
+            draw->AddTriangleFilled(to_imgui(tip), to_imgui(back + wing), to_imgui(back - wing), color);
+            const char *id = std::array{"##hole_X", "##hole_Y", "##hole_Z"}[axis];
+            const char label[] = {"XYZ"[axis], '\0'};
+            const Vec2d drag = grip(id, label, anchor + end,
+                enabled ? _u8L("Drag along this axis projected onto the hole plane.") :
+                _u8L("This axis is unavailable in the current hole plane or view."), enabled, colors[axis]);
+            if (drag.squaredNorm() > 0.) {
+                const FE::Vec3 next = shift + (drag.dot(projected) / projected.squaredNorm()) * in_plane;
+                if (next.squaredNorm() > 1e-16)
+                    m_request.direction = next.normalized();
+                m_request.value = next.norm();
+                m_direction = 3;
+                invalidate_preview();
+            }
+        }
+    }
+    Vec2d move_grip = anchor + Vec2d(by_edge ? radius : 0., 0.);
+    if (offset && move_enabled) {
+        const Vec2d arrow = radius * linear.normalized();
+        const Vec2d tip = anchor + arrow;
+        const Vec2d back = tip - 10. * scale * linear.normalized();
+        const Vec2d wing = 5. * scale * Vec2d(-linear.y(), linear.x()).normalized();
+        auto *draw = ImGui::GetForegroundDrawList();
+        const ImU32 color = IM_COL32(77, 226, 181, 255);
+        draw->AddLine(to_imgui(anchor), to_imgui(tip), color, float(3. * scale));
+        draw->AddTriangleFilled(to_imgui(tip), to_imgui(back + wing), to_imgui(back - wing), color);
+        move_grip += arrow + 20. * scale * linear.normalized();
+    }
+    const char *move_label = "Move";
+    if (offset) {
+        static constexpr const char *labels[] = {"N", "X", "Y", "Z"};
+        move_label = labels[size_t(m_request.offset_axis)];
+    }
+    const Vec2d drag = hole && !by_edge ? Vec2d::Zero() : grip("##face_edit_translation", move_label, move_grip,
+        offset ? _u8L("Drag to offset the face. Preview checks the resulting mesh.") :
+        _u8L("Drag to move. A reference edge constrains movement to its perpendicular."), move_enabled);
+    if (drag.squaredNorm() > 0.) {
+        if (offset || by_edge) {
+            m_request.value += drag.dot(linear) / linear.squaredNorm();
+            if (by_edge)
+                m_request.value = std::max(0., m_request.value);
+        } else {
+            FE::Vec3 delta = FE::Vec3::Zero();
+            if (std::abs(orientation) > .5) {
+                delta = ((drag.x() * dv.y() - drag.y() * dv.x()) * u +
+                    (du.x() * drag.y() - du.y() * drag.x()) * v) / orientation;
+            } else if (std::max(du.squaredNorm(), dv.squaredNorm()) > .5) {
+                const bool use_u = du.squaredNorm() > dv.squaredNorm();
+                const Vec2d &d = use_u ? du : dv;
+                delta = (use_u ? u : v) * (drag.dot(d) / d.squaredNorm());
+            }
+            const FE::Vec3 next = shift + delta;
+            if (next.norm() > a.tolerance)
+                m_request.direction = next.normalized();
+            m_request.value = next.norm();
+            m_direction = 3;
+        }
+        invalidate_preview();
+    }
+    if (offset)
+        return;
+
+    const Vec2d ring_grip = hole ? Vec2d(.707, -.707) * radius : Vec2d(0., -radius);
+    const Vec2d turn = grip("##face_edit_rotation", hole ? "Deg" : "Rot", anchor + ring_grip,
+        feature ? _u8L("Drag the ring to rotate the feature on its base.") :
+        by_edge ? _u8L("The reference edge fixes the movement direction.") :
+        _u8L("Drag the ring to turn the hole movement direction in its plane."), !by_edge);
+    if (turn.squaredNorm() > 0.) {
+        const ImVec2 mouse = ImGui::GetIO().MousePos;
+        const Vec2d now = Vec2d(mouse.x, mouse.y) - anchor, before = now - turn;
+        if (now.norm() > 3. && before.norm() > 3.) {
+            const double angle = std::atan2(before.x() * now.y() - before.y() * now.x(), before.dot(now)) *
+                (orientation >= 0. ? 1. : -1.);
+            if (feature) {
+                m_request.feature_angle = std::remainder(m_request.feature_angle + angle * 180. / PI, 360.);
+            } else {
+                const FE::Vec3 heading = m_request.direction - normal.dot(m_request.direction) * normal;
+                const FE::Vec3 direction = heading.norm() > a.tolerance ? FE::Vec3(heading.normalized()) : u;
+                m_request.direction = Eigen::AngleAxisd(angle, normal) * direction;
+                m_direction = 3;
+            }
+            invalidate_preview();
+        }
+    }
+}
+
+} // namespace Slic3r::GUI

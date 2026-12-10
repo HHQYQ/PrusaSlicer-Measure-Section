@@ -89,6 +89,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/Gizmos/GLGizmoCut.hpp
     GUI/Gizmos/GLGizmoEdgeFinish.cpp
     GUI/Gizmos/GLGizmoEdgeFinish.hpp
+    GUI/Gizmos/GLGizmoFaceEdit.cpp
+    GUI/Gizmos/GLGizmoFaceEdit.hpp
     GUI/Gizmos/GLGizmoTransparency.cpp
     GUI/Gizmos/GLGizmoTransparency.hpp
     GUI/Gizmos/GLGizmoHollow.cpp

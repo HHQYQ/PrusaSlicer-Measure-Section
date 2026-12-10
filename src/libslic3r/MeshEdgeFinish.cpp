@@ -406,7 +406,8 @@ void join_rings(Surface &mesh, int count, int first_fan_corner = 0)
 
 } // namespace
 
-std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen::Matrix3d &linear, const Cancelled &cancelled)
+std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen::Matrix3d &linear,
+    const Cancelled &cancelled, bool find_edges)
 {
     if (mesh.indices.size() < 4 || mesh.vertices.size() < 4 || !linear.allFinite() || linear.determinant() == 0.)
         return {};
@@ -446,6 +447,11 @@ std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen:
     if (!topology(out->mesh, neighbors, incident, out->euler) || signed_volume(out->mesh) <= 0. ||
         !planar_patches(*out, neighbors, borders, cancelled))
         return {};
+    if (!find_edges) {
+        out->face_neighbors = std::move(neighbors);
+        out->incident = std::move(incident);
+        return out;
+    }
     std::vector<bool> curved(borders.size(), false);
     rims(*out, borders, curved, cancelled);
     straight_edges(*out, borders, incident, curved, cancelled);

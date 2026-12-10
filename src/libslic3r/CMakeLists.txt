@@ -587,6 +587,7 @@ add_library(libslic3r_cgal STATIC
     IntersectionPoints.hpp IntersectionPoints.cpp
     MeshBoolean.hpp MeshBoolean.cpp
     MeshEdgeFinish.hpp MeshEdgeFinish.cpp MeshEdgeFinishBoolean.cpp
+    MeshFaceEdit.hpp MeshFaceEdit.cpp
     TryCatchSignal.hpp TryCatchSignal.cpp
     Triangulation.hpp Triangulation.cpp
     SLA/SupportIslands/VoronoiDiagramCGAL.hpp SLA/SupportIslands/VoronoiDiagramCGAL.cpp

@@ -10752,7 +10752,7 @@ msgstr "无法选择字体“%1%”。"
 #: src/slic3r/GUI/Gizmos/GLGizmoEmboss.cpp:1914
 #: src/slic3r/GUI/Gizmos/GLGizmoSVG.cpp:1999
 msgid "Operation"
-msgstr ""
+msgstr "操作"
 
 #. TRN EmbossOperation
 #: src/slic3r/GUI/Gizmos/GLGizmoEmboss.cpp:1929
@@ -29783,3 +29783,254 @@ msgstr "开启后，转动视角露出模型底面。把鼠标移到朝下的模
 
 msgid "Left-click to pick. Drag with the left button to rotate, or with the right or middle button to pan. Scroll to zoom."
 msgstr "左键轻点取样，左键拖动旋转，右键或中键拖动平移，滚轮缩放。"
+
+msgid "Select a supported connected face group or round hole."
+msgstr "请选择支持的连通面组或圆孔。"
+
+msgid "Select a compatible reference edge, axis or parallel face."
+msgstr "请选择符合要求的基准边、旋转轴或平行面。"
+
+msgid "Enter a valid dimension. Every hole stage must keep a positive diameter."
+msgstr "请输入有效尺寸。复合孔的各级直径都必须大于零。"
+
+msgid "This rotation would make a hole opening non-circular."
+msgstr "这次旋转会使孔口变成非圆形。"
+
+msgid "The edit crosses a boundary or cannot be joined into a closed mesh. Adjust the selection or dimension."
+msgstr "编辑结果越过边界或无法闭合。请调整选区或尺寸。"
+
+msgid "Face editing requires one closed, connected solid mesh."
+msgstr "面编辑需要一个闭合且连通的实体网格。"
+
+msgid "Face Edit"
+msgstr "面编辑"
+
+msgid "Applying this edit clears painted supports, seams, materials and fuzzy skin on this part. Continue?"
+msgstr "应用后将清除此零件的支撑、接缝、材料和模糊皮肤涂绘。是否继续？"
+
+msgid "Surface painting was removed after face editing."
+msgstr "面编辑后已清除面级涂绘。"
+
+msgid "Analyzing faces..."
+msgstr "正在分析模型面…"
+
+msgid "Offset Face"
+msgstr "偏移面"
+
+msgid "Align to Face"
+msgstr "按基准面定位"
+
+msgid "Rotate Face"
+msgstr "旋转面"
+
+msgid "Translate Feature"
+msgstr "平移特征"
+
+msgid "Resize Hole"
+msgstr "改孔径"
+
+msgid "Move Hole"
+msgstr "移孔"
+
+msgid "Edit Faces"
+msgstr "编辑面"
+
+msgid "Edit Holes"
+msgstr "编辑孔"
+
+msgid "Click the inner wall of a hole."
+msgstr "点击孔的内壁。"
+
+msgid "Click each face of the feature. Click again to remove it."
+msgstr "逐个点击特征面。再次点击可移出选区。"
+
+msgid "Click a planar face."
+msgstr "点击一个平面。"
+
+#, c-format
+msgid "Selected hole: %d diameter stages"
+msgstr "已选孔，共 %d 级直径"
+
+msgid "Set distance to reference edge"
+msgstr "按基准边定位"
+
+msgid "Pick parallel face"
+msgstr "选择平行基准面"
+
+msgid "Pick axis edge"
+msgstr "选择旋转轴边"
+
+msgid "Pick reference edge"
+msgstr "选择基准边"
+
+msgid "Click the reference in the viewport."
+msgstr "请在视口点击基准。"
+
+msgid "Reference selected"
+msgstr "已选基准"
+
+msgid "Reference required"
+msgstr "需要选择基准"
+
+msgid "Opposite side"
+msgstr "定位到另一侧"
+
+msgid "Direction in part coordinates"
+msgstr "零件坐标方向"
+
+msgid "Reference diameter"
+msgstr "基准直径"
+
+msgid "Target diameter"
+msgstr "目标直径"
+
+msgid "Target distance"
+msgstr "目标距离"
+
+msgid "Displacement"
+msgstr "位移"
+
+msgid "Make flush"
+msgstr "设为齐平"
+
+msgid "Identifying the hole..."
+msgstr "正在识别孔…"
+
+msgid "Computing preview..."
+msgstr "正在计算预览…"
+
+msgid "Preview ready. Apply to update the model."
+msgstr "预览就绪。点击「应用」更新模型。"
+
+msgid "Drag to offset the face. Preview checks the resulting mesh."
+msgstr "拖动可偏移面。点击「预览」检查结果网格。"
+
+msgid "Orange: editing selection"
+msgstr "橙色为正在编辑的对象"
+
+msgid "Supported perimeter chamfers follow the selected face."
+msgstr "可识别的外缘倒角会随选中面一起移动。"
+
+msgid "Reference face: pick a parallel face to set the perpendicular gap. Flush makes the faces coplanar."
+msgstr "基准面用于确定两面的法向距离。选择平行面，输入目标间距，或点「设为齐平」把目标面移到同一平面。"
+
+msgid "Axis edge: pick a straight edge of the selected face. The face rotates around this line."
+msgstr "旋转轴边是目标面上的直边。输入角度后，目标面绕这条直线旋转。"
+
+msgid "Reference edge: pick a straight edge in the hole plane. The entered distance is measured from the hole center perpendicular to the edge. The position along the edge stays fixed."
+msgstr "基准边用于按边距定位孔心。选择与孔口平面平行的直边，输入孔心到边的垂直距离。沿边方向的位置保持不变。"
+
+msgid "Click the cyan reference in the viewport."
+msgstr "点击视口中的青色基准。"
+
+msgid "Cyan: reference selected"
+msgstr "青色为已选基准"
+
+msgid "Custom direction"
+msgstr "手柄方向"
+
+msgid "Set each diameter independently. A countersink keeps its depth and adjusts its slope to join the new rims."
+msgstr "各级直径独立输入。锥形沉头保留深度，锥角随两端直径调整。"
+
+#, c-format
+msgid "Stage %d: current Ø %.4f %s"
+msgstr "第 %d 级当前 Ø %.4f %s"
+
+msgid "Feature rotation (degrees)"
+msgstr "特征旋转（°）"
+
+msgid "Preparing to apply..."
+msgstr "正在准备应用…"
+
+msgid "Drag to move. A reference edge constrains movement to its perpendicular."
+msgstr "拖动以移动。使用基准边时，移动方向垂直于基准边。"
+
+msgid "Drag the ring to rotate the feature on its base."
+msgstr "拖动旋转手柄，使特征在底座平面内旋转。"
+
+msgid "The reference edge fixes the movement direction."
+msgstr "基准边已限定移动方向。"
+
+msgid "Drag the ring to turn the hole movement direction in its plane."
+msgstr "拖动旋转手柄，改变孔在平面内的移动方向。"
+
+msgid "Overlay"
+msgstr "叠加对比"
+
+msgid "Before edit"
+msgstr "修改前"
+
+msgid "After edit"
+msgstr "修改后"
+
+msgid "Compare shapes"
+msgstr "形状对比"
+
+msgid "Orange dashes: original outline. Blue solid: edited shape."
+msgstr "橙色虚线是原轮廓，蓝色实体是修改后的形状。"
+
+msgid "Direction angle (degrees)"
+msgstr "方向角（度）"
+
+msgid "Drag X, Y or Z to move in the hole plane. The angle ring turns the direction around the hole axis."
+msgstr "拖动 X、Y 或 Z 轴可在孔口平面内移动。拖动角度环可绕孔轴调整位移方向。"
+
+msgid "Drag along this axis projected onto the hole plane."
+msgstr "沿该轴在孔口平面上的投影方向拖动。"
+
+msgid "This axis is unavailable in the current hole plane or view."
+msgstr "此轴在当前孔口平面或视角下无法拖动。"
+
+msgid "The chosen axis is parallel to the selected face."
+msgstr "所选轴与所选面平行，无法偏移该面。"
+
+msgid "The offset cannot meet the adjoining faces at a shared corner. Reduce the distance."
+msgstr "偏移后无法在共用角点接合相邻面。请减小偏移量。"
+
+msgid "The offset collapses or crosses a face boundary or a hole rim. Reduce the distance."
+msgstr "偏移使面边界或孔口塌缩或相交。请减小偏移量。"
+
+msgid "The offset would intersect the surrounding mesh or leave an invalid solid. Reduce the distance."
+msgstr "偏移会与周围网格相交，或产生无效实体。请减小偏移量。"
+
+msgid "Selected face normal"
+msgstr "所选面法线"
+
+msgid "Offset direction"
+msgstr "偏移方向"
+
+msgid "Positive distance follows the arrow. An axis parallel to the selected face cannot offset it."
+msgstr "正值沿箭头方向移动。与所选面平行的轴无法用于偏移。"
+
+msgid "Could not check for a %1% update."
+msgstr "无法检查 %1% 更新。"
+
+msgid "%1% %2% is available."
+msgstr "%1% 有新版本 %2%。"
+
+msgid "Open project releases"
+msgstr "项目发布页"
+
+msgid "No newer %1% release is available. Latest release: %2%."
+msgstr "暂无更新的 %1% 版本。最新发布版本为 %2%。"
+
+msgid "Circle picking method"
+msgstr "取圆方式"
+
+msgid "Auto-detect circle center"
+msgstr "自动捕捉圆心"
+
+msgid "No circular edge detected. Choose Three-point circle to pick manually."
+msgstr "未检测到圆边。可切换到「三点取圆」手动选点。"
+
+msgid "Notify about project releases"
+msgstr "本项目升级提醒"
+
+msgid "Check for stable releases of this project at startup."
+msgstr "启动时检查本项目的正式版本。"
+
+msgid "Fit circle from three points"
+msgstr "三点取圆"
+
+msgid "Undo last circle pick"
+msgstr "撤销上次取圆"

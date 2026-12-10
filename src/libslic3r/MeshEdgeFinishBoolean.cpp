@@ -1,16 +1,20 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
 #include "MeshEdgeFinish.hpp"
+#include "AABBTreeIndirect.hpp"
 
 #include <CGAL/AABB_face_graph_triangle_primitive.h>
 #include <CGAL/AABB_traits.h>
 #include <CGAL/AABB_tree.h>
 #include <CGAL/Exact_predicates_exact_constructions_kernel.h>
+#include <CGAL/Exact_predicates_inexact_constructions_kernel.h>
 #include <CGAL/Polygon_mesh_processing/connected_components.h>
 #include <CGAL/Polygon_mesh_processing/corefinement.h>
 #include <CGAL/Polygon_mesh_processing/intersection.h>
 #include <CGAL/Polygon_mesh_processing/manifoldness.h>
 #include <CGAL/Polygon_mesh_processing/measure.h>
+#include <CGAL/Polygon_mesh_processing/orientation.h>
 #include <CGAL/Polygon_mesh_processing/self_intersections.h>
+#include <CGAL/Polygon_mesh_processing/shape_predicates.h>
 #include <CGAL/Side_of_triangle_mesh.h>
 #include <CGAL/Surface_mesh.h>
 #include <CGAL/boost/graph/Euler_operations.h>
@@ -19,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <unordered_set>
@@ -29,6 +34,24 @@ using Kernel = CGAL::Exact_predicates_exact_constructions_kernel;
 using Point = Kernel::Point_3;
 using Triangle = Kernel::Triangle_3;
 using ExactMesh = CGAL::Surface_mesh<Point>;
+using CheckMesh = CGAL::Surface_mesh<CGAL::Exact_predicates_inexact_constructions_kernel::Point_3>;
+using BoundsTree = AABBTreeIndirect::Tree<3, double>;
+
+struct TriangleBounds {
+    size_t face;
+    BoundsTree::BoundingBox bounds;
+    size_t idx() const { return face; }
+    BoundsTree::VectorType centroid() const { return bounds.center(); }
+    const BoundsTree::BoundingBox &bbox() const { return bounds; }
+};
+
+BoundsTree::BoundingBox triangle_bounds(const indexed_triangle_set &mesh, size_t face)
+{
+    BoundsTree::BoundingBox bounds;
+    for (int vertex : mesh.indices[face])
+        bounds.extend(mesh.vertices[vertex].cast<double>());
+    return bounds;
+}
 using Face = ExactMesh::Face_index;
 using Vertex = ExactMesh::Vertex_index;
 using Tree = CGAL::AABB_tree<CGAL::AABB_traits<Kernel, CGAL::AABB_face_graph_triangle_primitive<ExactMesh>>>;
@@ -64,15 +87,18 @@ struct CutVisitor : PMP::Corefinement::Default_visitor<ExactMesh> {
 
 Point point(const Vec3 &v) { return {v.x(), v.y(), v.z()}; }
 
-template<class Vertices> ExactMesh make_mesh(const Vertices &vertices, const std::vector<stl_triangle_vertex_indices> &indices)
+template<class Mesh = ExactMesh, class Vertices>
+Mesh make_mesh(const Vertices &vertices, const std::vector<stl_triangle_vertex_indices> &indices)
 {
-    ExactMesh mesh;
-    std::vector<Vertex> handles(vertices.size(), ExactMesh::null_vertex());
+    Mesh mesh;
+    std::vector<typename Mesh::Vertex_index> handles(vertices.size(), Mesh::null_vertex());
     for (const auto &f : indices) {
         for (int i = 0; i < 3; ++i)
-            if (handles[f[i]] == ExactMesh::null_vertex())
-                handles[f[i]] = mesh.add_vertex(point(vertices[f[i]].template cast<double>()));
-        if (mesh.add_face(handles[f[0]], handles[f[1]], handles[f[2]]) == ExactMesh::null_face())
+            if (handles[f[i]] == Mesh::null_vertex()) {
+                const auto &v = vertices[f[i]];
+                handles[f[i]] = mesh.add_vertex(typename Mesh::Point(double(v.x()), double(v.y()), double(v.z())));
+            }
+        if (mesh.add_face(handles[f[0]], handles[f[1]], handles[f[2]]) == Mesh::null_face())
             return {};
     }
     return mesh;
@@ -84,24 +110,32 @@ Triangle triangle(const ExactMesh &mesh, Face face)
     return {mesh.point(mesh.source(he)), mesh.point(mesh.target(he)), mesh.point(mesh.target(mesh.next(he)))};
 }
 
-bool valid_body(ExactMesh &mesh, std::optional<int64_t> euler, Kernel::FT *volume = nullptr)
+template<class Mesh>
+bool valid_surface(Mesh &mesh, std::optional<int64_t> euler)
 {
     if (mesh.number_of_faces() < 4 || !CGAL::is_closed(mesh) || !CGAL::is_triangle_mesh(mesh))
         return false;
     if (euler && int64_t(mesh.number_of_vertices()) - int64_t(mesh.number_of_edges()) +
             int64_t(mesh.number_of_faces()) != *euler)
         return false;
-    auto components = mesh.add_property_map<Face, size_t>("f:edge_finish_component", 0).first;
+    auto components = mesh.template add_property_map<typename Mesh::Face_index, size_t>("f:edge_finish_component", 0).first;
     if (PMP::connected_components(mesh, components) != 1)
         return false;
     mesh.remove_property_map(components);
-    std::vector<ExactMesh::Halfedge_index> non_manifold;
+    std::vector<typename Mesh::Halfedge_index> non_manifold;
     PMP::non_manifold_vertices(mesh, std::back_inserter(non_manifold));
     if (!non_manifold.empty())
         return false;
-    for (Face f : mesh.faces())
-        if (triangle(mesh, f).is_degenerate())
+    for (auto f : mesh.faces())
+        if (PMP::is_degenerate_triangle_face(f, mesh))
             return false;
+    return true;
+}
+
+bool valid_body(ExactMesh &mesh, std::optional<int64_t> euler, Kernel::FT *volume = nullptr)
+{
+    if (!valid_surface(mesh, euler))
+        return false;
     const Kernel::FT signed_volume = PMP::volume(mesh);
     if (volume)
         *volume = signed_volume;
@@ -286,6 +320,139 @@ Result store_result(const Analysis &a, const ExactMesh &mesh, bool thin, size_t 
     return store_checked(a, repaired, thin, edge);
 }
 } // namespace
+
+bool valid_edited_mesh(const indexed_triangle_set &mesh, int64_t euler)
+{
+    // The saved float positions are already final. This path only needs
+    // exact predicates and does not construct Boolean intersection points.
+    auto candidate = make_mesh<CheckMesh>(mesh.vertices, mesh.indices);
+    return valid_surface(candidate, euler) && !PMP::does_self_intersect(candidate) && PMP::is_outward_oriented(candidate);
+}
+
+struct MeshValidationCache {
+    std::mutex mutex;
+    bool first_edit_seen = false;
+    bool initialized = false;
+    CheckMesh original;
+    std::vector<Vec3f> positions;
+    BoundsTree bounds;
+};
+
+std::shared_ptr<MeshValidationCache> make_mesh_validation_cache()
+{
+    return std::make_shared<MeshValidationCache>();
+}
+
+bool valid_edited_mesh(const indexed_triangle_set &mesh, const Analysis &source,
+    const std::vector<int> &vertex_remap, MeshValidationCache &cache)
+{
+    std::unique_lock lock(cache.mutex);
+    const auto full_check = [&] {
+        lock.unlock();
+        return valid_edited_mesh(mesh, source.euler);
+    };
+    if (!cache.first_edit_seen) {
+        // Keep a one-off preview on the original path. Build an index only for reuse.
+        cache.first_edit_seen = true;
+        return full_check();
+    }
+    if (!cache.initialized) {
+        std::vector<Vec3f> positions(mesh.vertices.size());
+        for (size_t id = 0; id < vertex_remap.size(); ++id) {
+            if (vertex_remap[id] < 0)
+                continue;
+            const Vec3 point = source.local_origin + source.from_work * source.mesh.vertices[id];
+            const Vec3f stored = point.cast<float>();
+            if (!stored.allFinite()) {
+                cache.initialized = true;
+                return full_check();
+            }
+            positions[vertex_remap[id]] = stored;
+        }
+        // Avoid a second full validation if the first edit covers a large area.
+        const size_t limit = mesh.indices.size() / 4;
+        size_t changed = 0;
+        for (const auto &triangle : mesh.indices)
+            if ((positions[triangle[0]] != mesh.vertices[triangle[0]] ||
+                 positions[triangle[1]] != mesh.vertices[triangle[1]] ||
+                 positions[triangle[2]] != mesh.vertices[triangle[2]]) && ++changed > limit)
+                return full_check();
+        auto original = make_mesh<CheckMesh>(positions, mesh.indices);
+        if (valid_surface(original, source.euler) && !PMP::does_self_intersect(original) &&
+            PMP::is_outward_oriented(original)) {
+            std::vector<TriangleBounds> bounds;
+            bounds.reserve(mesh.indices.size());
+            for (size_t face = 0; face < mesh.indices.size(); ++face) {
+                BoundsTree::BoundingBox box;
+                for (int vertex : mesh.indices[face])
+                    box.extend(positions[vertex].cast<double>());
+                bounds.push_back({face, box});
+            }
+            cache.bounds.build(std::move(bounds));
+            cache.positions = std::move(positions);
+            cache.original = std::move(original);
+        }
+        cache.initialized = true;
+    }
+    if (cache.positions.size() != mesh.vertices.size())
+        return full_check();
+
+    // Face and vertex indices match the original when the edit kept all triangles.
+    // Only pairs involving a changed face can introduce a new self-intersection.
+    std::vector<char> modified(mesh.vertices.size(), false);
+    std::vector<size_t> changed_vertices;
+    for (size_t i = 0; i < modified.size(); ++i)
+        if (cache.positions[i] != mesh.vertices[i]) {
+            modified[i] = true;
+            changed_vertices.push_back(i);
+        }
+    if (changed_vertices.empty())
+        return true;
+
+    std::vector<char> selected(mesh.indices.size(), false);
+    std::vector<CheckMesh::Face_index> candidates;
+    const size_t limit = mesh.indices.size() / 4;
+    const auto select = [&](size_t face) {
+        if (!selected[face]) {
+            selected[face] = true;
+            candidates.emplace_back(static_cast<CheckMesh::size_type>(face));
+        }
+        return candidates.size() <= limit;
+    };
+    for (size_t face = 0; face < mesh.indices.size(); ++face) {
+        const auto &triangle = mesh.indices[face];
+        if (!modified[triangle[0]] && !modified[triangle[1]] && !modified[triangle[2]])
+            continue;
+        if (!select(face))
+            return full_check();
+    }
+    const size_t changed_faces = candidates.size();
+    for (size_t i = 0; i < changed_faces; ++i) {
+        const size_t face = candidates[i].idx();
+        AABBTreeIndirect::traverse(cache.bounds, AABBTreeIndirect::intersecting(triangle_bounds(mesh, face)),
+            [&](const BoundsTree::Node &node) { return select(node.idx); });
+        if (candidates.size() > limit)
+            return full_check();
+    }
+
+    const auto set_points = [&](const std::vector<Vec3f> &positions) {
+        for (size_t id : changed_vertices) {
+            const Vec3f &p = positions[id];
+            cache.original.point(CheckMesh::Vertex_index(static_cast<CheckMesh::size_type>(id))) =
+                CheckMesh::Point(p.x(), p.y(), p.z());
+        }
+    };
+    set_points(mesh.vertices);
+    bool valid;
+    try {
+        valid = !PMP::does_self_intersect(candidates, cache.original) && PMP::is_outward_oriented(cache.original);
+    } catch (...) {
+        set_points(cache.positions);
+        throw;
+    }
+    set_points(cache.positions);
+    return valid;
+}
 
 Result finish(const Analysis &a, const std::vector<size_t> &edges, Operation operation,
     double size, double reference_wall, const Cancelled &cancelled)

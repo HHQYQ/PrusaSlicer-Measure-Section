@@ -452,7 +452,6 @@ private:
 	bool            check_updates(const bool invoked_automatically);
     void            on_version_read(wxCommandEvent& evt);
     // if the data from version file are already downloaded, shows dialogs to start download of new version of app
-    void            app_updater(bool from_user);
     // inititate read of version file online in separate thread
     void            app_version_check(bool from_user);
 #if defined(__linux__) && !defined(SLIC3R_DESKTOP_INTEGRATION) 

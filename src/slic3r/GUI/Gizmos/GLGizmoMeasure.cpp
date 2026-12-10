@@ -1721,7 +1721,7 @@ void GLGizmoMeasure::set_input_mode(InputMode mode)
     cancel_pending_pick();
     if (measures_circles()) {
         m_snap_circle_vertices = true;
-        m_pick_detected_circle = false;
+        m_pick_detected_circle = mode == InputMode::CircleDistance;
     }
     clear_reference_plane();
     m_mouse_left_down = false;
@@ -2631,7 +2631,17 @@ void GLGizmoMeasure::render_circle_options()
     const bool pair = m_input_mode == InputMode::CircleDistance;
     const bool detection_available = advanced_measurement_available();
     auto& selection = circle_to_pick();
-    if (detection_available && ImGui::Checkbox(_u8L("Pick detected circular edges").c_str(), &m_pick_detected_circle)) {
+    bool method_changed = false;
+    if (pair && detection_available) {
+        int method = m_pick_detected_circle ? 0 : 1;
+        method_changed = ImGuiPureWrap::combo(_u8L("Circle picking method"),
+            {_u8L("Auto-detect circle center"), _u8L("Fit circle from three points")}, method);
+        if (method_changed)
+            m_pick_detected_circle = method == 0;
+    } else if (detection_available) {
+        method_changed = ImGui::Checkbox(_u8L("Pick detected circular edges").c_str(), &m_pick_detected_circle);
+    }
+    if (method_changed) {
         if (!pair || !selection.circle)
             selection = {};
         m_hover_circle.reset();
@@ -2643,7 +2653,8 @@ void GLGizmoMeasure::render_circle_options()
     if (!selection.circle && detection_available && m_pick_detected_circle) {
         ImGuiPureWrap::text(_u8L("Click a highlighted circular edge."));
         if (m_invalid_circle_pick)
-            ImGuiPureWrap::text(_u8L("No circular edge was detected here."));
+            ImGuiPureWrap::text_wrapped(pair ? _u8L("No circular edge detected. Choose Three-point circle to pick manually.") :
+                _u8L("No circular edge was detected here."), 360.0f * m_imgui->get_style_scaling());
     } else if (!m_pick_detected_circle || !detection_available) {
         if (ImGui::Checkbox(_u8L("Snap to mesh vertices").c_str(), &m_snap_circle_vertices))
             m_parent.request_extra_frame();
@@ -2671,7 +2682,7 @@ void GLGizmoMeasure::render_circle_options()
     }
 
     if ((!selection.points.empty() || (pair && !m_first_circle.points.empty())) &&
-        ImGuiPureWrap::button(_u8L("Undo last point"))) {
+        ImGuiPureWrap::button(pair ? _u8L("Undo last circle pick") : _u8L("Undo last point"))) {
         undo_circle_point();
         m_parent.request_extra_frame();
     }

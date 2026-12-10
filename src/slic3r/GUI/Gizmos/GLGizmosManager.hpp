@@ -89,6 +89,7 @@ public:
         Section,
         EdgeFinish,
         Transparency,
+        FaceEdit,
         Undefined
     };
 

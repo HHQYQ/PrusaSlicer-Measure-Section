@@ -38,10 +38,10 @@ std::string error_text(EF::Error error)
     }
 }
 
-double min_z(const TriangleMesh &mesh, const Transform3d &world)
+double min_z(const indexed_triangle_set &mesh, const Transform3d &world)
 {
     double z = std::numeric_limits<double>::infinity();
-    for (const auto &v : mesh.its.vertices)
+    for (const auto &v : mesh.vertices)
         z = std::min(z, world.linear().row(2).dot(v.cast<double>()) + world.translation().z());
     return z;
 }
@@ -168,10 +168,15 @@ void GLGizmoEdgeFinish::poll()
         Work work = m_worker.get();
         const bool cancelled = m_cancel->load();
         m_cancel.reset();
+        m_preparing_apply = false;
         if (!cancelled) {
             if (work.analysis)
                 m_analysis = std::move(work.analysis);
-            else if (work.mesh) {
+            else if (work.hull) {
+                m_preview.mesh = std::move(work.mesh);
+                m_preview.hull = std::move(work.hull);
+                apply();
+            } else if (work.shape) {
                 m_preview = std::move(work);
                 m_show_preview = true;
             } else if (!m_analysis) {
@@ -240,17 +245,10 @@ void GLGizmoEdgeFinish::start_preview()
                     surface.add_vertex(c, normal);
                     surface.add_triangle(first, first + 1, first + 2);
                 }
-                auto mesh = std::make_shared<const TriangleMesh>(std::move(result.mesh));
-                auto hull = std::make_shared<const TriangleMesh>(mesh->convex_hull_3d());
-                if (hull->empty()) {
-                    work.error = EF::Error::BooleanFailed;
-                    return work;
-                }
-                const double before = min_z(*target.mesh, target.pose), after = min_z(*mesh, target.pose);
+                const double before = min_z(target.mesh->its, target.pose), after = min_z(result.mesh, target.pose);
                 if (std::abs(before) <= analysis->tolerance && after > analysis->tolerance)
                     work.dz = -after;
-                work.mesh = std::move(mesh);
-                work.hull = std::move(hull);
+                work.shape = std::make_shared<const indexed_triangle_set>(std::move(result.mesh));
             }
         } catch (const std::exception &) {
             work.error = EF::Error::BooleanFailed;
@@ -269,8 +267,33 @@ void GLGizmoEdgeFinish::close()
 void GLGizmoEdgeFinish::apply()
 {
     const auto target = selected_target();
-    if (!m_preview.mesh || !m_target || !(target == m_target))
+    if (!m_preview.shape || !m_target || !(target == m_target))
         return;
+    if (!m_preview.hull) {
+        if (m_worker.valid())
+            return;
+        m_preparing_apply = true;
+        m_status.clear();
+        m_cancel = std::make_shared<std::atomic_bool>(false);
+        m_worker = std::async(std::launch::async, [shape = m_preview.shape, stop = m_cancel] {
+            Work work;
+            try {
+                work.mesh = std::make_shared<const TriangleMesh>(*shape);
+                if (!stop->load()) {
+                    auto hull = std::make_shared<const TriangleMesh>(work.mesh->convex_hull_3d());
+                    if (!hull->empty())
+                        work.hull = std::move(hull);
+                }
+            } catch (const std::exception &) {
+                // Leave the validated preview available if apply preparation fails.
+            }
+            if (!work.hull)
+                work.error = EF::Error::BooleanFailed;
+            return work;
+        });
+        m_parent.schedule_extra_frame(33);
+        return;
+    }
     Plater *plater = wxGetApp().plater();
     const int idx = m_parent.get_selection().get_object_idx();
     ModelObject *object = plater->model().objects[idx];
@@ -279,7 +302,7 @@ void GLGizmoEdgeFinish::apply()
         MessageDialog dialog(plater,
             _L("Applying this cut clears painted supports, seams, materials and fuzzy skin on this part. Continue?"),
             _L("Chamfer / Fillet"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING);
-        if (dialog.ShowModal() != wxID_YES || !(selected_target() == target) || !m_preview.mesh)
+        if (dialog.ShowModal() != wxID_YES || !(selected_target() == target) || !m_preview.shape)
             return;
     }
     Work result = std::move(m_preview);
@@ -466,7 +489,7 @@ bool GLGizmoEdgeFinish::on_mouse(const wxMouseEvent &event)
 
 bool GLGizmoEdgeFinish::replaces_volume(const GLVolume &volume) const
 {
-    return m_show_preview && m_preview.mesh && m_target && m_target->id == volume.geometry_id &&
+    return m_show_preview && m_preview.shape && m_target && m_target->id == volume.geometry_id &&
         m_target->pose.matrix() == volume.world_matrix().matrix();
 }
 
@@ -492,7 +515,7 @@ void GLGizmoEdgeFinish::on_render()
     if (!m_analysis || !(selected_target() == m_target))
         return;
     const Camera &camera = wxGetApp().plater()->get_camera();
-    if (m_show_preview && m_preview.mesh) {
+    if (m_show_preview && m_preview.shape) {
         GLShaderProgram *shader = wxGetApp().get_shader("gouraud_light");
         if (!shader)
             return;
@@ -656,8 +679,9 @@ void GLGizmoEdgeFinish::on_render_input_window(float x, float y, float bottom_li
         if (!m_status.empty())
             ImGuiPureWrap::text(m_status);
         if (m_worker.valid())
-            ImGuiPureWrap::text(m_cancel->load() ? _u8L("Discarding previous preview...") : _u8L("Calculating preview..."));
-        if (m_preview.mesh) {
+            ImGuiPureWrap::text(m_cancel->load() ? _u8L("Discarding previous preview...") :
+                m_preparing_apply ? _u8L("Preparing to apply...") : _u8L("Calculating preview..."));
+        if (m_preview.shape) {
             ImGui::Checkbox(_u8L("Show result").c_str(), &m_show_preview);
             if (m_preview.thin_wall)
                 ImGuiPureWrap::text(_u8L("A wall near the cut is thinner than the reference extrusion width. Check the sliced toolpaths."));
@@ -668,7 +692,7 @@ void GLGizmoEdgeFinish::on_render_input_window(float x, float y, float bottom_li
         const bool preview = ImGuiPureWrap::button(_u8L("Preview"));
         m_imgui->disabled_end();
         ImGui::SameLine();
-        m_imgui->disabled_begin(!m_preview.mesh);
+        m_imgui->disabled_begin(!m_preview.shape || m_worker.valid());
         const bool apply_now = ImGuiPureWrap::button(_u8L("Apply"));
         m_imgui->disabled_end();
         ImGui::SameLine();

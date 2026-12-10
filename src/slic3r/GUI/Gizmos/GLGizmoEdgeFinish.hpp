@@ -42,6 +42,7 @@ private:
     };
     struct Work {
         std::shared_ptr<const MeshEdgeFinish::Analysis> analysis;
+        std::shared_ptr<const indexed_triangle_set> shape;
         std::shared_ptr<const TriangleMesh> mesh, hull;
         std::array<GLModel::Geometry, 2> preview_surfaces;
         MeshEdgeFinish::Error error = MeshEdgeFinish::Error::None;
@@ -80,6 +81,7 @@ private:
     Work m_preview;
     bool m_analysis_failed = false;
     bool m_show_preview = false;
+    bool m_preparing_apply = false;
     bool m_lines_dirty = true;
     std::optional<Vec2d> m_down;
     std::vector<size_t> m_selected;

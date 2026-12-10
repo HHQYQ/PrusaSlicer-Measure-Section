@@ -52,6 +52,8 @@ struct Analysis {
     int64_t euler = 0;
     std::vector<Vec3> patch_normals;
     std::vector<int> face_patch;
+    std::vector<std::vector<int>> incident; // populated for face editing
+    std::vector<std::array<int, 3>> face_neighbors; // populated for face editing
     std::vector<Edge> edges;
     // Candidate segments touch these facets, including neighboring coplanar facets.
     std::vector<std::vector<std::pair<size_t, size_t>>> facet_segments;
@@ -74,7 +76,13 @@ struct Result {
     std::vector<bool> cut_faces; // one tag per stored triangle
 };
 
-std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen::Matrix3d &linear, const Cancelled &cancelled);
+std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen::Matrix3d &linear,
+    const Cancelled &cancelled, bool find_edges = true);
+bool valid_edited_mesh(const indexed_triangle_set &mesh, int64_t euler);
+struct MeshValidationCache;
+std::shared_ptr<MeshValidationCache> make_mesh_validation_cache();
+bool valid_edited_mesh(const indexed_triangle_set &mesh, const Analysis &source,
+    const std::vector<int> &vertex_remap, MeshValidationCache &cache);
 Limits limits(const Analysis &analysis, const std::vector<size_t> &edges, Operation operation);
 bool points_span_edge(const Analysis &analysis, size_t edge, const std::vector<Vec3> &points);
 Surface make_cutter(const Analysis &analysis, size_t edge, Operation operation, double size,

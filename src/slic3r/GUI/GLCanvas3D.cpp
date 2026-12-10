@@ -54,6 +54,7 @@
 #include "slic3r/GUI/BitmapCache.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoPainterBase.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoEdgeFinish.hpp"
+#include "slic3r/GUI/Gizmos/GLGizmoFaceEdit.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoTransparency.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoMeasure.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
@@ -3859,6 +3860,7 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
     bool any_gizmo_active = m_gizmos.get_current() != nullptr;
     const auto *transparency = dynamic_cast<const GLGizmoTransparency*>(m_gizmos.get_current());
     const bool mesh_feature_picking = m_gizmos.get_current_type() == GLGizmosManager::EdgeFinish ||
+        m_gizmos.get_current_type() == GLGizmosManager::FaceEdit ||
         (transparency && transparency->picking_faces()) || (measure && measure->uses_click_to_pick());
 
     int selected_object_idx = m_selection.get_object_idx();
@@ -6503,6 +6505,11 @@ void GLCanvas3D::_render_objects(GLVolumeCollection::ERenderType type)
     if (shader != nullptr) {
         shader->start_using();
         const auto *edge_preview = dynamic_cast<const GLGizmoEdgeFinish*>(m_gizmos.get_current());
+        const auto *face_preview = dynamic_cast<const GLGizmoFaceEdit*>(m_gizmos.get_current());
+        const auto model_visible = [edge_preview, face_preview](const GLVolume &volume) {
+            return (!edge_preview || !edge_preview->replaces_volume(volume)) &&
+                (!face_preview || !face_preview->replaces_volume(volume));
+        };
         const bool view_transparency = wxGetApp().plater()->canvas3D() == this && current_printer_technology() == ptFFF &&
             !m_layers_editing.is_enabled() && !dynamic_cast<const GLGizmoPainterBase*>(m_gizmos.get_current());
 
@@ -6524,9 +6531,9 @@ void GLCanvas3D::_render_objects(GLVolumeCollection::ERenderType type)
             else {
                 // do not cull backfaces to show broken geometry, if any
                 const Camera& camera = wxGetApp().plater()->get_camera();
-                m_volumes.render(type, m_picking_enabled, trafo, camera.get_projection_matrix(), [this, edge_preview](const GLVolume& volume) {
+                m_volumes.render(type, m_picking_enabled, trafo, camera.get_projection_matrix(), [this, &model_visible](const GLVolume& volume) {
                     return (m_render_sla_auxiliaries || volume.composite_id.volume_id >= 0) &&
-                        (!edge_preview || !edge_preview->replaces_volume(volume));
+                        model_visible(volume);
                     }, view_transparency);
             }
 
@@ -6547,9 +6554,7 @@ void GLCanvas3D::_render_objects(GLVolumeCollection::ERenderType type)
         case GLVolumeCollection::ERenderType::Transparent:
         {
             const Camera& camera = wxGetApp().plater()->get_camera();
-            m_volumes.render(type, false, trafo, camera.get_projection_matrix(), [edge_preview](const GLVolume& volume) {
-                return !edge_preview || !edge_preview->replaces_volume(volume);
-            }, view_transparency);
+            m_volumes.render(type, false, trafo, camera.get_projection_matrix(), model_visible, view_transparency);
             break;
         }
         }

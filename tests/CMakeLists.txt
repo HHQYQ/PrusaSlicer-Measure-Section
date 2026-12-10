@@ -38,6 +38,13 @@ if (WIN32)
 endif ()
 add_test(NAME mesh_edge_finish_tests COMMAND mesh_edge_finish_tests)
 
+add_executable(mesh_face_edit_tests libslic3r/test_mesh_face_edit.cpp)
+target_link_libraries(mesh_face_edit_tests PRIVATE libslic3r)
+if (WIN32)
+    prusaslicer_copy_dlls(mesh_face_edit_tests)
+endif ()
+add_test(NAME mesh_face_edit_tests COMMAND mesh_face_edit_tests)
+
 add_executable(view_transparency_tests libslic3r/test_view_transparency.cpp)
 target_link_libraries(view_transparency_tests PRIVATE libslic3r)
 if (WIN32)

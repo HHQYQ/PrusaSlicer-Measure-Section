@@ -24,6 +24,7 @@
 #include "slic3r/GUI/Gizmos/GLGizmoFuzzySkin.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoCut.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoEdgeFinish.hpp"
+#include "slic3r/GUI/Gizmos/GLGizmoFaceEdit.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoTransparency.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoHollow.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoSeam.hpp"
@@ -91,6 +92,12 @@ std::vector<size_t> GLGizmosManager::get_selectable_idxs() const
             out.erase(edge_finish);
             out.insert(out.begin() + section_idx + 1, size_t(EdgeFinish));
         }
+        const auto face_edit = std::find(out.begin(), out.end(), size_t(FaceEdit));
+        if (face_edit != out.end()) {
+            out.erase(face_edit);
+            const auto anchor = std::find(out.begin(), out.end(), size_t(EdgeFinish));
+            out.insert(anchor == out.end() ? out.end() : anchor + 1, size_t(FaceEdit));
+        }
     }
     return out;
 }
@@ -155,6 +162,7 @@ bool GLGizmosManager::init()
     m_gizmos.emplace_back(new GLSectionViewButton(m_parent));
     m_gizmos.emplace_back(new GLGizmoEdgeFinish(m_parent));
     m_gizmos.emplace_back(new GLGizmoTransparency(m_parent));
+    m_gizmos.emplace_back(new GLGizmoFaceEdit(m_parent));
 
     m_common_gizmos_data.reset(new CommonGizmosDataPool(&m_parent));
 

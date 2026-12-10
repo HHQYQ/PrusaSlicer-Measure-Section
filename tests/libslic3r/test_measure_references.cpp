@@ -1,4 +1,5 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
+#include "libslic3r/ProjectRelease.hpp"
 #include "libslic3r/Measure.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 
@@ -88,6 +89,16 @@ int main()
         const Vec3d world_normal = (vertices[face[1]] - vertices[face[0]]).cast<double>().cross(
             (vertices[face[2]] - vertices[face[0]]).cast<double>());
         require(close(overhang_slope(world_normal).value(), PI / 4.), "derive the slope in world space with mirrored winding");
+
+        using ProjectRelease::parse_version;
+        const auto local = parse_version("2.9.7.13");
+        const auto old = parse_version("v2.9.7.12-three-point-circle");
+        const auto update = parse_version("v2.9.7.14-three-point-circle");
+        require(local && old && update && *old < *local && *update > *local, "compare all four version components");
+        require(parse_version("v2.9.7.13") == local, "plain release tag matches the local version");
+        require(!parse_version("2.9.7") && !parse_version("v2.9.7.14-alpha") &&
+            !parse_version("v2.9.7.14.") && !parse_version("2.9.7.99999999999999999"),
+            "reject upstream, prerelease and malformed versions");
 
         std::cout << "Measurement reference and slope checks passed\n";
         return 0;

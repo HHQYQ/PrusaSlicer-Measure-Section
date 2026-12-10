@@ -14,7 +14,8 @@
 #include <boost/nowide/fstream.hpp>
 #include <boost/nowide/convert.hpp>
 #include <boost/nowide/cstdio.hpp>
-#include <boost/property_tree/ini_parser.hpp>
+#include <boost/property_tree/json_parser.hpp>
+#include <sstream>
 #include <curl/curl.h>
 
 #include "slic3r/GUI/format.hpp"
@@ -25,6 +26,7 @@
 #include "slic3r/Utils/Http.hpp"
 
 #include "libslic3r/Utils.hpp"
+#include "libslic3r/ProjectRelease.hpp"
 
 #ifdef _WIN32
 #include <shellapi.h>
@@ -130,12 +132,6 @@ struct AppUpdater::priv {
 	bool run_downloaded_file(boost::filesystem::path path);
 	// gets version file via http
 	void version_check(const std::string& version_check_url);
-#if 0
-	// parsing of Prusaslicer.version2
-	void parse_version_string_old(const std::string& body) const;
-#endif
-	// parses ini tree of version file, saves to m_online_version_data and queue event(s) to UI
-	void parse_version_string(const std::string& body);
 	// thread
 	std::thread				m_thread;
 	std::atomic_bool        m_cancel;
@@ -335,19 +331,40 @@ void AppUpdater::priv::version_check(const std::string& version_check_url)
 {
 	assert(!version_check_url.empty());
 	std::string error_message;
-	bool res = http_get_file(version_check_url, 1024
+	bool res = http_get_file(version_check_url, 1024 * 1024
 		// on_progress
 		, [](Http::Progress progress) { return true; }
 		// on_complete
 		, [&](std::string body, std::string& error_message) {
-			boost::trim(body);
-			parse_version_string(body);
-			return true;
+            try {
+                boost::property_tree::ptree release;
+                std::istringstream input(body);
+                boost::property_tree::read_json(input, release);
+                const std::string tag = release.get<std::string>("tag_name");
+                const auto version = ProjectRelease::parse_version(tag);
+                if (release.get<bool>("draft") || release.get<bool>("prerelease") || !version) {
+                    error_message = "Invalid stable project release.";
+                    return false;
+                }
+                const auto &v = *version;
+                const auto number = GUI::format("%1%.%2%.%3%.%4%", v[0], v[1], v[2], v[3]);
+                if (wxApp::GetInstance() != nullptr && !m_cancel) {
+                    auto *event = new wxCommandEvent(EVT_SLIC3R_VERSION_ONLINE);
+                    event->SetString(GUI::from_u8(number));
+                    GUI::wxGetApp().QueueEvent(event);
+                }
+                return true;
+            } catch (const boost::property_tree::ptree_error &error) {
+                error_message = error.what();
+                return false;
+            }
 		}
 		, error_message
 	);
-	if (!res) {
-		std::string message = GUI::format("Downloading %1% version file has failed:\n%2%", SLIC3R_APP_NAME, error_message);
+	if (!res && !m_cancel) {
+		std::string message = GUI::format(_u8L("Could not check for a %1% update."), MEASURE_SECTION_NAME);
+		if (!error_message.empty())
+			message += "\n" + error_message;
 		BOOST_LOG_TRIVIAL(error) << message;
 		if (m_triggered_by_user && wxApp::GetInstance() != nullptr) {
 			wxCommandEvent* evt = new wxCommandEvent(EVT_SLIC3R_APP_DOWNLOAD_FAILED);
@@ -356,202 +373,6 @@ void AppUpdater::priv::version_check(const std::string& version_check_url)
 		}
 	}
 }
-
-void AppUpdater::priv::parse_version_string(const std::string& body)
-{
-	size_t start = body.find('[');
-	if (start == std::string::npos) {
-#if 0
-		BOOST_LOG_TRIVIAL(error) << "Could not find property tree in version file. Starting old parsing.";
-		parse_version_string_old(body);
-		return;
-#endif // 0
-		BOOST_LOG_TRIVIAL(error) << "Could not find property tree in version file. Checking for application update has failed.";
-		// Lets send event with current version, this way if user triggered this check, it will notify him about no new version online.
-		std::string version = Semver().to_string();
-        if (wxApp::GetInstance() != nullptr) {
-            wxCommandEvent *evt = new wxCommandEvent(EVT_SLIC3R_VERSION_ONLINE);
-            evt->SetString(GUI::from_u8(version));
-            GUI::wxGetApp().QueueEvent(evt);
-        }
-        return;
-	}
-	std::string tree_string = body.substr(start);
-	boost::property_tree::ptree tree;
-	std::stringstream ss(tree_string);
-	try {
-		boost::property_tree::read_ini(ss, tree);
-	} catch (const boost::property_tree::ini_parser::ini_parser_error& err) {
-		//throw Slic3r::RuntimeError(format("Failed reading version file property tree Error: \"%1%\" at line %2%. \nTree:\n%3%", err.message(), err.line(), tree_string).c_str());
-		BOOST_LOG_TRIVIAL(error) << format("Failed reading version file property tree Error: \"%1%\" at line %2%. \nTree:\n%3%", err.message(), err.line(), tree_string);
-		return;
-	}
-
-	DownloadAppData new_data;
-
-	for (const auto& section : tree) {
-		std::string section_name = section.first;
-
-		// online release version info
-		if (section_name ==
-#ifdef _WIN32
-			"release:win64"
-#elif __APPLE__
-			"release:osx"
-#else
-			"release:linux"
-#endif
-			) {
-			for (const auto& data : section.second) {
-				if (data.first == "url") {
-					new_data.url = data.second.data();
-					new_data.target_path = m_default_dest_folder / AppUpdater::get_filename_from_url(new_data.url);
-					BOOST_LOG_TRIVIAL(info) << format("parsing version string: url: %1%", new_data.url);
-				} else if (data.first == "size") {
-					new_data.size = std::stoi(data.second.data());
-					BOOST_LOG_TRIVIAL(info) << format("parsing version string: expected size: %1%", new_data.size);
-				} else if (data.first == "action") {
-                    std::string action = data.second.data();
-                    if (action == "browser") {
-                        new_data.action = AppUpdaterURLAction::AUUA_OPEN_IN_BROWSER;
-                    }
-                }
-			}
-		}
-
-		// released versions - to be send to UI layer
-		if (section_name == "common") {
-			std::vector<std::string> prerelease_versions;
-			for (const auto& data : section.second) {
-				// release version - save and send to UI layer
-				if (data.first == "release") {
-					std::string version = data.second.data();
-					boost::optional<Semver> release_version = Semver::parse(version);
-					if (!release_version) {
-						BOOST_LOG_TRIVIAL(error) << format("Received invalid contents from version file: Not a correct semver: `%1%`", version);
-						return;
-					}
-					new_data.version = release_version;
-					// Send after all data is read
-					/*
-					BOOST_LOG_TRIVIAL(info) << format("Got %1% online version: `%2%`. Sending to GUI thread...", SLIC3R_APP_NAME, version);
-					wxCommandEvent* evt = new wxCommandEvent(EVT_SLIC3R_VERSION_ONLINE);
-					evt->SetString(GUI::from_u8(version));
-					GUI::wxGetApp().QueueEvent(evt);
-					*/
-				// prerelease versions - write down to be sorted and send to UI layer
-				} else if (data.first == "alpha") {
-					prerelease_versions.emplace_back(data.second.data());
-				} else if (data.first == "beta") {
-					prerelease_versions.emplace_back(data.second.data());
-				} else if (data.first == "rc") {
-					prerelease_versions.emplace_back(data.second.data());
-				}
-			}
-			// find recent version that is newer than last full release.
-			boost::optional<Semver> recent_version;
-			std::string				version_string;
-			for (const std::string& ver_string : prerelease_versions) {
-				boost::optional<Semver> ver = Semver::parse(ver_string);
-				if (ver && *new_data.version < *ver && ((recent_version && *recent_version < *ver) || !recent_version)) {
-					recent_version = ver;
-					version_string = ver_string;
-				}
-			}
-			// send prerelease version to UI layer
-			if (recent_version && wxApp::GetInstance() != nullptr) {
-				BOOST_LOG_TRIVIAL(info) << format("Got %1% online version: `%2%`. Sending to GUI thread...", SLIC3R_APP_NAME, version_string);
-				wxCommandEvent* evt = new wxCommandEvent(EVT_SLIC3R_EXPERIMENTAL_VERSION_ONLINE);
-				evt->SetString(GUI::from_u8(version_string));
-				GUI::wxGetApp().QueueEvent(evt);
-			}
-		}
-	}
-	assert(!new_data.url.empty());
-	assert(new_data.version);
-	// save
-	set_app_data(new_data);
-	// send
-	std::string version = new_data.version.get().to_string();
-	BOOST_LOG_TRIVIAL(info) << format("Got %1% online version: `%2%`. Sending to GUI thread...", SLIC3R_APP_NAME, version);
-    if (wxApp::GetInstance() != nullptr) {
-        wxCommandEvent *evt = new wxCommandEvent(EVT_SLIC3R_VERSION_ONLINE);
-        evt->SetString(GUI::from_u8(version));
-        GUI::wxGetApp().QueueEvent(evt);
-    }
-}
-
-#if 0 //lm:is this meant to be ressurected? //dk: it is code that parses PrusaSlicer.version2 in 2.4.0, It was deleted from PresetUpdater.cpp and I would keep it here for possible reference.
-void AppUpdater::priv::parse_version_string_old(const std::string& body) const
-{
-
-	// release version
-	std::string version;
-	const auto first_nl_pos = body.find_first_of("\n\r");
-	if (first_nl_pos != std::string::npos)
-		version = body.substr(0, first_nl_pos);
-	else
-		version = body;
-	boost::optional<Semver> release_version = Semver::parse(version);
-	if (!release_version) {
-		BOOST_LOG_TRIVIAL(error) << format("Received invalid contents from `%1%`: Not a correct semver: `%2%`", SLIC3R_APP_NAME, version);
-		return;
-	}
-	BOOST_LOG_TRIVIAL(info) << format("Got %1% online version: `%2%`. Sending to GUI thread...", SLIC3R_APP_NAME, version);
-    if (wxApp::GetInstance() != nullptr) {
-        wxCommandEvent* evt = new wxCommandEvent(EVT_SLIC3R_VERSION_ONLINE);
-        evt->SetString(GUI::from_u8(version));
-        GUI::wxGetApp().QueueEvent(evt);
-    }
-
-	// alpha / beta version
-	std::vector<std::string> prerelease_versions;
-	size_t nexn_nl_pos = first_nl_pos;
-	while (nexn_nl_pos != std::string::npos && body.size() > nexn_nl_pos + 1) {
-		const auto last_nl_pos = nexn_nl_pos;
-		nexn_nl_pos = body.find_first_of("\n\r", last_nl_pos + 1);
-		std::string line;
-		if (nexn_nl_pos == std::string::npos)
-			line = body.substr(last_nl_pos + 1);
-		else
-			line = body.substr(last_nl_pos + 1, nexn_nl_pos - last_nl_pos - 1);
-
-		// alpha
-		if (line.substr(0, 6) == "alpha=") {
-			version = line.substr(6);
-			if (!Semver::parse(version)) {
-				BOOST_LOG_TRIVIAL(error) << format("Received invalid contents for alpha release from `%1%`: Not a correct semver: `%2%`", SLIC3R_APP_NAME, version);
-				return;
-			}
-			prerelease_versions.emplace_back(version);
-			// beta
-		}
-		else if (line.substr(0, 5) == "beta=") {
-			version = line.substr(5);
-			if (!Semver::parse(version)) {
-				BOOST_LOG_TRIVIAL(error) << format("Received invalid contents for beta release from `%1%`: Not a correct semver: `%2%`", SLIC3R_APP_NAME, version);
-				return;
-			}
-			prerelease_versions.emplace_back(version);
-		}
-	}
-	// find recent version that is newer than last full release.
-	boost::optional<Semver> recent_version;
-	for (const std::string& ver_string : prerelease_versions) {
-		boost::optional<Semver> ver = Semver::parse(ver_string);
-		if (ver && *release_version < *ver && ((recent_version && *recent_version < *ver) || !recent_version)) {
-			recent_version = ver;
-			version = ver_string;
-		}
-	}
-	if (recent_version && wxApp::GetInstance() != nullptr) {
-		BOOST_LOG_TRIVIAL(info) << format("Got %1% online version: `%2%`. Sending to GUI thread...", SLIC3R_APP_NAME, version);
-		wxCommandEvent* evt = new wxCommandEvent(EVT_SLIC3R_EXPERIMENTAL_VERSION_ONLINE);
-		evt->SetString(GUI::from_u8(version));
-		GUI::wxGetApp().QueueEvent(evt);
-	}
-}
-#endif // 0
 
 DownloadAppData AppUpdater::priv::get_app_data()
 {

@@ -124,7 +124,7 @@ void PreferencesDialog::show(const std::string& highlight_opt_key /*= std::strin
 
 	// set Field for notify_release to its value
 	if (m_optgroup_gui && m_optgroup_gui->get_field("notify_release") != nullptr) {
-		boost::any val = s_keys_map_NotifyReleaseMode.at(wxGetApp().app_config->get("notify_release"));
+		boost::any val = int(wxGetApp().app_config->get("notify_release") == "none" ? NotifyReleaseNone : NotifyReleaseOnly);
 		m_optgroup_gui->get_field("notify_release")->set_value(val, false);
 	}
 	
@@ -572,11 +572,10 @@ void PreferencesDialog::build()
 			app_config->get_bool("show_hints"));
 
 		append_enum_option<NotifyReleaseMode>(m_optgroup_gui, "notify_release",
-			L("Notify about new releases"),
-			L("You will be notified about new release after startup acordingly: All = Regular release and alpha / beta releases. Release only = regular release."),
-			new ConfigOptionEnum<NotifyReleaseMode>(static_cast<NotifyReleaseMode>(s_keys_map_NotifyReleaseMode.at(app_config->get("notify_release")))),
-			{ { "all", L("All") },
-			  { "release", L("Release only") },
+			L("Notify about project releases"),
+			L("Check for stable releases of this project at startup."),
+			new ConfigOptionEnum<NotifyReleaseMode>(app_config->get("notify_release") == "none" ? NotifyReleaseNone : NotifyReleaseOnly),
+			{ { "release", L("Release only") },
 			  { "none", L("None") }
 			});
 
