@@ -4,12 +4,18 @@
 
 ## Windows x64 下载
 
-**本次更新为 2.9.7.13**。覆盖安装支持从 2.9.7.12 保留打印机预设。使用便携版时，解压后运行 `prusa-slicer.exe`。应用内更新提示链接到本项目的 GitHub Releases。Windows 安装和覆盖升级验证通过后，下列版本下载链接生效。
+**当前正式版为 2.9.7.14**。从 2.9.7.13 覆盖安装可保留打印机预设。使用便携版时，解压后运行 `prusa-slicer.exe`。应用内更新提示链接到本项目的 GitHub Releases。
 
-- [Windows x64 安装包](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v2.9.7.13-three-point-circle/PrusaSlicer-2.9.7.13-Three-Point-Circle-x64-Setup.exe)
-- [便携版 ZIP](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v2.9.7.13-three-point-circle/PrusaSlicer-2.9.7.13-Portable.zip)
-- [正式发布说明、对应源码和 SHA-256 校验](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/tag/v2.9.7.13-three-point-circle)
+- [Windows x64 安装包](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v2.9.7.14-three-point-circle/PrusaSlicer-2.9.7.14-Three-Point-Circle-x64-Setup.exe)
+- [便携版 ZIP](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v2.9.7.14-three-point-circle/PrusaSlicer-2.9.7.14-Portable.zip)
+- [正式发布说明、对应源码和 SHA-256 校验](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/tag/v2.9.7.14-three-point-circle)
 - [最近一次已发布的正式版](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/latest)
+
+## 2.9.7.14 更新内容
+
+- **测量**修正了点到圆边、两条空间线段和两个平行圆之间的最短距离，改善了长直边的识别。
+- **面编辑**改进了细分网格的偏移和旋转，移孔时会跳过沿孔轴的侧棱。面编辑、倒角和圆角会复用网格校验数据，加快重复预览。
+- **透明度**改进了缩放或镜像后的孔壁拾取，替换或重载模型时保留体级透明度。
 
 ## 主要功能
 
