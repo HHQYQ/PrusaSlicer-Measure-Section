@@ -2834,8 +2834,7 @@ bool Plater::priv::replace_volume_with_stl(int object_idx, int volume_idx, const
         new_volume->mm_segmentation_facets.assign(old_volume->mm_segmentation_facets);
         new_volume->fuzzy_skin_facets.assign(old_volume->fuzzy_skin_facets);
     }
-    std::swap(old_model_object->volumes[volume_idx], old_model_object->volumes.back());
-    old_model_object->delete_volume(old_model_object->volumes.size() - 1);
+    old_model_object->replace_volume_with_last(volume_idx);
     if (!sinking)
         old_model_object->ensure_on_bed();
     old_model_object->sort_volumes(get_config_bool("order_volumes"));
@@ -3120,8 +3119,7 @@ void Plater::priv::reload_from_disk()
                     ModelProcessing::convert_from_imperial_units(new_volume);
                 else if (old_volume->source.is_converted_from_meters)
                     ModelProcessing::convert_from_meters(new_volume);
-                std::swap(old_model_object->volumes[vol_idx], old_model_object->volumes.back());
-                old_model_object->delete_volume(old_model_object->volumes.size() - 1);
+                old_model_object->replace_volume_with_last(vol_idx);
                 if (!sinking)
                     old_model_object->ensure_on_bed();
                 old_model_object->sort_volumes(get_config_bool("order_volumes"));

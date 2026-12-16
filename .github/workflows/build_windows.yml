@@ -208,6 +208,18 @@ jobs:
             "setup=$previous" >> $env:GITHUB_OUTPUT
             return
           }
+          if ($env:PROJECT_VERSION -eq '2.9.7.14') {
+            $previousDir = Join-Path $env:RUNNER_TEMP 'PrusaThreePointPrevious'
+            $asset = 'PrusaSlicer-2.9.7.13-Three-Point-Circle-x64-Setup.exe'
+            gh release download v2.9.7.13-three-point-circle --repo $env:GITHUB_REPOSITORY --pattern $asset --dir $previousDir
+            if ($LASTEXITCODE -ne 0) { throw 'The 2.9.7.13 upgrade baseline is required.' }
+            $previous = Join-Path $previousDir $asset
+            if ((Get-FileHash -LiteralPath $previous -Algorithm SHA256).Hash -ne 'a1d45cc2a33382d9160f6f5fc15496628bc84048a77110defcce508e99f4e1b9') {
+              throw 'The 2.9.7.13 installer does not match the recorded checksum.'
+            }
+            "setup=$previous" >> $env:GITHUB_OUTPUT
+            return
+          }
           $runId = gh run list --workflow build_windows.yml --branch $env:GITHUB_REF_NAME `
             --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty'
           if ($LASTEXITCODE -ne 0 -or !$runId) { return }

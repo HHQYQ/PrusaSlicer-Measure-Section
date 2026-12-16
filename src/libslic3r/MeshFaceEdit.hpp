@@ -11,7 +11,7 @@ using MeshEdgeFinish::Cancelled;
 
 enum class Operation { Offset, Align, Rotate, Translate, Diameter, MoveHole };
 enum class Error { None, Cancelled, Selection, Reference, RoundOpening, InvalidSize, Boundary, InvalidMesh,
-    OffsetDirection, OffsetSupport, OffsetBoundary, OffsetIntersection };
+    OffsetDirection, OffsetSupport, OffsetBoundary, OffsetIntersection, Precision };
 enum class OffsetAxis { Normal, X, Y, Z };
 
 struct BoundaryEdge {

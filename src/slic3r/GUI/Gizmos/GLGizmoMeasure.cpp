@@ -23,8 +23,6 @@
 
 #include <GL/glew.h>
 
-#include <tbb/parallel_for.h>
-
 #include <wx/clipbrd.h>
 #include <wx/glcanvas.h>
 #include <wx/settings.h>
@@ -817,6 +815,7 @@ void GLGizmoMeasure::on_set_state()
         m_editing_distance = false;
         m_is_editing_distance_first_frame = true;
         m_measuring.reset();
+        m_plane_models_cache.clear();
         m_raycaster.reset();
         m_volumes_cache.clear();
         m_facet_sources.clear();
@@ -1201,11 +1200,11 @@ void GLGizmoMeasure::on_render()
             case Measure::SurfaceFeatureType::Plane:
             {
                 const auto& [idx, normal, pt] = feature.get_plane();
-                assert(idx < m_plane_models_cache.size());
                 set_matrix_uniforms(Transform3d::Identity());
                 set_emission_uniform(colors.front(), hover);
-                m_plane_models_cache[idx].set_color(colors.front());
-                m_plane_models_cache[idx].render();
+                GLModel& model = plane_model(idx);
+                model.set_color(colors.front());
+                model.render();
                 if (update_raycasters_transform) {
                     auto it = m_raycasters.find(PLANE_ID);
                     if (it != m_raycasters.end() && it->second != nullptr)
@@ -1650,7 +1649,7 @@ void GLGizmoMeasure::render_perpendicular()
             shader->start_using();
             shader->set_uniform("projection_matrix", camera.get_projection_matrix());
             shader->set_uniform("view_model_matrix", camera.get_view_matrix());
-            GLModel& model = m_plane_models_cache[plane_idx];
+            GLModel& model = plane_model(plane_idx);
             model.set_color({0.25f, 0.75f, 0.75f, 0.45f});
             model.render();
             shader->stop_using();
@@ -1741,6 +1740,15 @@ void GLGizmoMeasure::set_input_mode(InputMode mode)
     m_parent.request_extra_frame();
 }
 
+GLModel& GLGizmoMeasure::plane_model(int index)
+{
+    assert(index >= 0 && index < m_measuring->get_num_of_planes());
+    auto [it, inserted] = m_plane_models_cache.try_emplace(index);
+    if (inserted)
+        it->second.init_from(init_plane_data(m_measuring->get_its(), m_measuring->get_plane_triangle_indices(index)));
+    return it->second;
+}
+
 void GLGizmoMeasure::update_if_needed()
 {
     const auto planes = m_parent.section_planes();
@@ -1748,23 +1756,6 @@ void GLGizmoMeasure::update_if_needed()
     const bool caps_visible = m_parent.section_caps_visible();
     const bool planes_changed = planes != m_section_planes;
     const bool section_changed = planes_changed || caps_visible != m_section_caps_visible;
-
-    auto update_plane_models_cache = [this](const indexed_triangle_set& its) {
-        m_plane_models_cache.clear();
-        m_plane_models_cache.resize(m_measuring->get_num_of_planes(), GLModel());
-
-        auto& plane_models_cache = m_plane_models_cache;
-        const auto& measuring = m_measuring;
-
-        //for (int idx = 0; idx < m_measuring->get_num_of_planes(); ++idx) {
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, m_measuring->get_num_of_planes()),
-        [&plane_models_cache, &measuring, &its](const tbb::blocked_range<size_t>& range) {
-            for (size_t idx = range.begin(); idx != range.end(); ++idx) {
-                GLModel::Geometry init_data = init_plane_data(its, measuring->get_plane_triangle_indices(idx));
-                plane_models_cache[idx].init_from(std::move(init_data));
-            }
-        });
-    };
 
     auto do_update = [&](const std::vector<VolumeCacheItem>& volumes_cache) {
         const bool geometry_changed = m_volumes_cache != volumes_cache;
@@ -1837,7 +1828,7 @@ void GLGizmoMeasure::update_if_needed()
         }
 
         m_measuring = std::make_unique<Measure::Measuring>(composite_mesh, section_active);
-        update_plane_models_cache(m_measuring->get_its());
+        m_plane_models_cache.clear();
         m_raycaster.reset();
         if (!composite_mesh.indices.empty())
             m_raycaster = std::make_unique<MeshRaycaster>(std::make_shared<const TriangleMesh>(std::move(composite_mesh)));
@@ -1914,6 +1905,7 @@ void GLGizmoMeasure::update_if_needed()
         m_volumes_cache.clear();
         m_facet_sources.clear();
         m_measuring.reset();
+        m_plane_models_cache.clear();
         m_raycaster.reset();
         return;
     }

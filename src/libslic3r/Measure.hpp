@@ -200,7 +200,7 @@ inline bool are_parallel(const Vec3d& v1, const Vec3d& v2) { return std::abs(std
 inline bool are_perpendicular(const Vec3d& v1, const Vec3d& v2) { return std::abs(v1.dot(v2)) < EPSILON; }
 
 inline bool are_parallel(const std::pair<Vec3d, Vec3d>& e1, const std::pair<Vec3d, Vec3d>& e2) {
-    return are_parallel(e1.second - e1.first, e2.second - e2.first);
+    return are_parallel(edge_direction(e1), edge_direction(e2));
 }
 inline bool are_parallel(const SurfaceFeature& f1, const SurfaceFeature& f2) {
     if (f1.get_type() == SurfaceFeatureType::Edge && f2.get_type() == SurfaceFeatureType::Edge)

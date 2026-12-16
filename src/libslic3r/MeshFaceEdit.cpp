@@ -17,28 +17,42 @@ using Faces = std::vector<stl_triangle_vertex_indices>;
 using Loops = std::vector<std::vector<BoundaryEdge>>;
 constexpr double parallel = 1. - 1e-6;
 
-Loops ordered_loops(std::vector<BoundaryEdge> edges)
+Loops ordered_loops(const std::vector<BoundaryEdge> &edges, std::vector<int> &next_table)
 {
-    std::map<int, size_t> next;
-    for (size_t i = 0; i < edges.size(); ++i)
-        if (!next.emplace(edges[i].from, i).second)
+    for (const auto &e : edges)
+        next_table[e.from] = -1;
+    for (size_t i = 0; i < edges.size(); ++i) {
+        if (next_table[edges[i].from] != -1) {
+            for (const auto &e : edges)
+                next_table[e.from] = -1;
             return {};
+        }
+        next_table[edges[i].from] = int(i);
+    }
     Loops loops;
-    while (!next.empty()) {
-        const int start = next.begin()->first;
+    for (size_t i = 0; i < edges.size(); ++i) {
+        const int start = edges[i].from;
+        if (next_table[start] < 0)
+            continue;
         int vertex = start;
         auto &loop = loops.emplace_back();
         do {
-            const auto it = next.find(vertex);
-            if (it == next.end())
+            const int idx = next_table[vertex];
+            if (idx < 0) {
+                for (const auto &e : edges)
+                    next_table[e.from] = -1;
                 return {};
-            const auto &edge = edges[it->second];
+            }
+            next_table[vertex] = -1;
+            const auto &edge = edges[idx];
             loop.push_back(edge);
-            next.erase(it);
             vertex = edge.to;
         } while (vertex != start);
-        if (loop.size() < 3)
+        if (loop.size() < 3) {
+            for (const auto &e : edges)
+                next_table[e.from] = -1;
             return {};
+        }
     }
     return loops;
 }
@@ -50,6 +64,18 @@ double signed_area(const std::vector<BoundaryEdge> &loop, const std::vector<Vec3
     for (const auto &edge : loop)
         area += (verts[edge.from] - origin).cross(verts[edge.to] - origin).dot(normal);
     return area / 2.;
+}
+
+// A straight seam may have tessellation points. Only junctions with another patch are corners.
+bool seam_corner(const MeshEdgeFinish::Analysis &a, int patch, const std::vector<BoundaryEdge> &loop, size_t i)
+{
+    const auto &edge = loop[i];
+    const int outside = a.face_patch[edge.outside];
+    if (a.face_patch[loop[(i + loop.size() - 1) % loop.size()].outside] != outside)
+        return true;
+    return std::any_of(a.incident[edge.from].begin(), a.incident[edge.from].end(), [&](int face) {
+        return a.face_patch[face] != patch && a.face_patch[face] != outside;
+    });
 }
 
 struct Ring {
@@ -132,35 +158,50 @@ bool internal_cap(const Analysis &data, int patch, const Vec3 &center, const Vec
     return outer;
 }
 
+struct HoleTrace {
+    std::vector<char> included;
+    std::vector<int8_t> cap;
+    std::vector<int> faces, tested_caps;
+};
+
 std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const Vec3 &axis, int seed, int required_wall,
-    const Cancelled &cancelled)
+    HoleTrace &trace, const Cancelled &cancelled)
 {
     const auto &a = *data.geometry;
-    auto hole = std::make_shared<Hole>();
-    hole->center = ring.center;
-    hole->axis = axis;
-    std::vector<char> included(a.mesh.indices.size(), false);
-    std::vector<int8_t> cap(a.patch_normals.size(), -1);
-    hole->faces.push_back(seed);
+    // Each candidate has a different axis or center. Reset only its predecessor's visited entries.
+    auto &[included, cap, faces, tested_caps] = trace;
+    if (included.empty()) {
+        included.resize(a.mesh.indices.size(), false);
+        cap.resize(a.patch_normals.size(), -1);
+    }
+    for (int face : faces)
+        included[face] = false;
+    for (int patch : tested_caps)
+        cap[patch] = -1;
+    faces.clear();
+    tested_caps.clear();
+    faces.push_back(seed);
     included[seed] = true;
-    for (size_t i = 0; i < hole->faces.size(); ++i) {
+    for (size_t i = 0; i < faces.size(); ++i) {
         if (i % 256 == 0 && cancelled())
             return {};
-        for (int f : a.face_neighbors[hole->faces[i]]) {
+        for (int f : a.face_neighbors[faces[i]]) {
             if (included[f])
                 continue;
             const int patch = a.face_patch[f];
             bool add;
             if (std::abs(a.patch_normals[patch].dot(axis)) >= parallel) {
-                if (cap[patch] == -1)
+                if (cap[patch] == -1) {
                     cap[patch] = internal_cap(data, patch, ring.center, axis);
+                    tested_caps.push_back(patch);
+                }
                 add = cap[patch] > 0;
             } else {
                 add = wall(a, f, ring.center, axis);
             }
             if (add) {
                 included[f] = true;
-                hole->faces.push_back(f);
+                faces.push_back(f);
             }
         }
     }
@@ -170,7 +211,7 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
     std::set<int> openings, planar;
     std::vector<int> wall_faces;
     std::vector<std::pair<double, double>> profile;
-    for (int f : hole->faces) {
+    for (int f : faces) {
         const int patch = a.face_patch[f];
         if (cap[patch] > 0) {
             planar.insert(patch);
@@ -262,6 +303,10 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
     std::sort(stages.begin(), stages.end(), [](const Stage &x, const Stage &y) {
         return std::tie(x.diameter, x.depth) < std::tie(y.diameter, y.depth);
     });
+    auto hole = std::make_shared<Hole>();
+    hole->center = ring.center;
+    hole->axis = axis;
+    hole->faces = std::move(faces);
     for (auto &stage : stages) {
         hole->diameters.push_back(stage.diameter);
         hole->diameter_vertices.push_back(std::move(stage.vertices));
@@ -449,8 +494,9 @@ bool trim_exterior_bevel(const Analysis &data, const Request &request, std::vect
     cap_edges.reserve(boundary.size());
     for (const auto &[from, to] : boundary)
         cap_edges.push_back({to, from, -1});
+    std::vector<int> next_table(verts.size(), -1);
     Patch cap;
-    cap.loops = ordered_loops(std::move(cap_edges));
+    cap.loops = ordered_loops(cap_edges, next_table);
     return cap.loops.size() == 1 && triangulate_patch(cap, verts, normal, faces);
 }
 
@@ -480,10 +526,11 @@ Error change_plane(const Analysis &data, const Request &r, std::vector<Vec3> &ve
                 return (e.from == from && e.to == to) || (e.to == from && e.from == to);
             });
         });
-        if (!on_boundary || std::abs(r.value) >= 180.)
+        const Vec3 edge_vec = verts[to] - verts[from];
+        if (!on_boundary || std::abs(r.value) >= 180. || edge_vec.norm() <= a.tolerance)
             return Error::Reference;
         point = verts[from];
-        next = Eigen::AngleAxisd(r.value * PI / 180., (verts[to] - point).normalized()) * normal;
+        next = Eigen::AngleAxisd(r.value * PI / 180., edge_vec.normalized()) * normal;
         if (patch.loops.size() > 1 && next.cross(normal).norm() > 1e-8)
             return Error::RoundOpening;
     } else {
@@ -493,14 +540,14 @@ Error change_plane(const Analysis &data, const Request &r, std::vector<Vec3> &ve
         point += normal * (normal.dot(*direction) * r.value);
     }
 
-    std::map<int, double> carried;
+    std::map<int, Vec3> carried;
     if (r.operation != Operation::Rotate) {
         const double distance = normal.dot(point - point_on_patch(a, patch));
         for (const auto &[bevel, backing] : attached_chamfers(data, selected)) {
             const Vec3 &side = a.patch_normals[backing];
             const double tilt = normal.dot(side);
             const Vec3 advance = distance * (normal - tilt * side) / (1. - tilt * tilt);
-            carried.emplace(bevel, a.patch_normals[bevel].dot(advance));
+            carried.emplace(bevel, advance);
         }
     }
     std::vector<int> vertices;
@@ -526,10 +573,14 @@ Error change_plane(const Analysis &data, const Request &r, std::vector<Vec3> &ve
         };
         const auto shift = [&](int support) {
             const auto it = carried.find(support);
-            return support == selected ? next.dot(point - start) : it == carried.end() ? 0. : it->second;
+            return support == selected ? next.dot(point - start) :
+                it == carried.end() ? 0. : a.patch_normals[support].dot(it->second);
         };
         if (supports.size() == 1) {
-            verts[id] += plane_normal(supports.front()) * shift(supports.front());
+            if (supports.front() == selected)
+                verts[id] += next * shift(selected);
+            else
+                verts[id] += carried.at(supports.front());
             continue;
         }
         Eigen::Matrix3d system = Eigen::Matrix3d::Zero();
@@ -555,22 +606,13 @@ Error change_plane(const Analysis &data, const Request &r, std::vector<Vec3> &ve
     const auto update_seams = [&](int patch_id) {
         for (const auto &loop : data.patches[patch_id].loops) {
             const size_t count = loop.size();
-            const auto corner = [&](size_t i) {
-                const auto &edge = loop[i];
-                const int outside = a.face_patch[edge.outside];
-                if (a.face_patch[loop[(i + count - 1) % count].outside] != outside)
-                    return true;
-                return std::any_of(a.incident[edge.from].begin(), a.incident[edge.from].end(), [&](int face) {
-                    return a.face_patch[face] != patch_id && a.face_patch[face] != outside;
-                });
-            };
             size_t first = 0;
-            while (first < count && !corner(first))
+            while (first < count && !seam_corner(a, patch_id, loop, first))
                 ++first;
             if (first == count)
                 continue;
             for (size_t start = first, finish = first + 1; finish <= first + count; ++finish) {
-                if (!corner(finish % count))
+                if (!seam_corner(a, patch_id, loop, finish % count))
                     continue;
                 const int from = loop[start % count].from, to = loop[finish % count].from;
                 const Vec3 segment = a.mesh.vertices[to] - a.mesh.vertices[from];
@@ -585,8 +627,8 @@ Error change_plane(const Analysis &data, const Request &r, std::vector<Vec3> &ve
             }
         }
     };
-    if (r.operation == Operation::Offset) {
-        update_seams(selected);
+    update_seams(selected);
+    if (r.operation != Operation::Rotate) {
         for (const auto &[bevel, shift] : carried)
             update_seams(bevel);
     }
@@ -624,9 +666,10 @@ Error move_feature(const Analysis &data, const Request &r, std::vector<Vec3> &ve
     if (r.edge)
         direction = verts[(*r.edge)[1]] - verts[(*r.edge)[0]];
     direction -= direction.dot(n) * n;
-    if (std::abs(r.value) > a.tolerance && direction.norm() <= a.tolerance)
+    const double dir_norm = direction.norm();
+    if (std::abs(r.value) > a.tolerance && dir_norm <= a.tolerance)
         return Error::Reference;
-    const Vec3 shift = r.value * direction.normalized();
+    const Vec3 shift = dir_norm > a.tolerance ? Vec3(r.value * (direction / dir_norm)) : Vec3::Zero();
     const Eigen::AngleAxisd rotation(r.feature_angle * PI / 180., n);
     for (int id : vertices) {
         for (int f : a.incident[id])
@@ -716,8 +759,10 @@ std::vector<std::pair<int, int>> attached_chamfers(const Analysis &data, int pat
         const auto upper = [&](int id) { return std::abs(relative_height(id)) <= tolerance; };
         int backing = -1;
         bool complete = true;
-        for (const auto &edge : loops.front()) {
-            if ((!upper(edge.from) && !lower(edge.from)) || (!upper(edge.to) && !lower(edge.to))) {
+        const auto &loop = loops.front();
+        for (size_t i = 0; i < loop.size(); ++i) {
+            const auto &edge = loop[i];
+            if (!upper(edge.from) && !lower(edge.from) && seam_corner(a, candidate, loop, i)) {
                 complete = false;
                 break;
             }
@@ -834,8 +879,9 @@ std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen:
         return {};
     auto data = std::make_shared<Analysis>();
     data->geometry = geometry;
-    if (mesh.indices.size() >= 8192)
-        data->validation_cache = MeshEdgeFinish::make_mesh_validation_cache();
+    if (!geometry->validation_cache)
+        geometry->validation_cache = MeshEdgeFinish::make_mesh_validation_cache();
+    data->validation_cache = geometry->validation_cache;
     data->patches.resize(geometry->patch_normals.size());
     std::vector<std::vector<BoundaryEdge>> edges(data->patches.size());
     for (int f = 0; f < int(geometry->mesh.indices.size()); ++f) {
@@ -850,11 +896,12 @@ std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen:
                 edges[patch].push_back({t[slot], t[(slot + 1) % 3], outside});
         }
     }
+    std::vector<int> next_table(geometry->mesh.vertices.size(), -1);
     for (size_t i = 0; i < edges.size(); ++i) {
         if (i % 128 == 0 && cancelled())
             return {};
         auto &loops = data->patches[i].loops;
-        loops = ordered_loops(std::move(edges[i]));
+        loops = ordered_loops(edges[i], next_table);
         if (loops.size() < 2)
             continue;
         const auto &axis = geometry->patch_normals[i];
@@ -874,6 +921,7 @@ std::shared_ptr<Hole> find_hole(const Analysis &data, int face, const Cancelled 
     const auto &a = *data.geometry;
     if (face < 0 || face >= int(a.mesh.indices.size()))
         return {};
+    HoleTrace trace;
     // Keep the patch and loop order stable when a through-hole has two entrances.
     for (const HoleRim &rim : data.hole_rims) {
         if (cancelled())
@@ -881,7 +929,7 @@ std::shared_ptr<Hole> find_hole(const Analysis &data, int face, const Cancelled 
         const auto &axis = a.patch_normals[rim.patch];
         if (!wall(a, face, rim.center, axis))
             continue;
-        if (auto hole = trace_hole(data, {rim.center, rim.radius}, axis, face, rim.wall_face, cancelled))
+        if (auto hole = trace_hole(data, {rim.center, rim.radius}, axis, face, rim.wall_face, trace, cancelled))
             return hole;
     }
     return {};
@@ -921,6 +969,7 @@ Result edit(const Analysis &data, const Request &request, const Cancelled &cance
         return {{}, error};
 
     Faces faces;
+    bool trimmed_bevel = false;
     if (!rebuild.empty()) {
         faces.reserve(a.mesh.indices.size());
         for (size_t i = 0; i < a.mesh.indices.size(); ++i)
@@ -933,11 +982,69 @@ Result edit(const Analysis &data, const Request &request, const Cancelled &cance
                 return {{}, Error::Boundary};
             if (!trim_exterior_bevel(data, request, verts, faces, cancelled))
                 return {{}, cancelled() ? Error::Cancelled : Error::OffsetBoundary};
+            trimmed_bevel = true;
             break;
         }
     }
     if (cancelled())
         return {{}, Error::Cancelled};
+
+    const size_t orig_vcount = a.original_vertices.size();
+    const Eigen::Matrix3d to_work = a.from_work.inverse();
+    const double tol_sq = a.tolerance * a.tolerance;
+    std::vector<char> vert_changed(verts.size(), false);
+    std::vector<size_t> moved_orig_verts;
+    for (size_t id = 0; id < verts.size(); ++id) {
+        if (id >= orig_vcount || verts[id] != a.mesh.vertices[id]) {
+            vert_changed[id] = true;
+            if (id < orig_vcount)
+                moved_orig_verts.push_back(id);
+        }
+    }
+
+    auto to_stored_vertex = [&](size_t id, Vec3f &stored) -> Error {
+        if (!vert_changed[id]) {
+            stored = a.original_vertices[id];
+            return Error::None;
+        }
+        const Vec3 p = a.local_origin + a.from_work * verts[id];
+        stored = p.cast<float>();
+        if (!stored.allFinite())
+            return Error::InvalidMesh;
+        if ((to_work * (stored.cast<double>() - a.local_origin) - verts[id]).squaredNorm() > tol_sq)
+            return Error::Precision;
+        return Error::None;
+    };
+
+    // Fast path: topology unchanged and all source vertices referenced.
+    // Avoids full-mesh index remapping and preserves unmodified float coordinates bit-exactly.
+    if (rebuild.empty() && a.all_vertices_used) {
+        indexed_triangle_set mesh;
+        mesh.vertices = a.original_vertices;
+        mesh.indices = a.mesh.indices;
+        for (size_t id : moved_orig_verts) {
+            const Error err = to_stored_vertex(id, mesh.vertices[id]);
+            if (err != Error::None)
+                return {{}, err};
+        }
+        std::vector<char> excluded_faces(a.mesh.indices.size(), false);
+        std::vector<size_t> changed_faces;
+        for (size_t id : moved_orig_verts) {
+            for (int f : a.incident[id]) {
+                if (!excluded_faces[f]) {
+                    excluded_faces[f] = true;
+                    changed_faces.push_back(size_t(f));
+                }
+            }
+        }
+        const bool valid = MeshEdgeFinish::valid_edited_mesh_incremental(
+            mesh, a, changed_faces, excluded_faces, nullptr, true, data.validation_cache.get());
+        if (!valid)
+            return {{}, request.operation == Operation::Offset ? Error::OffsetIntersection : Error::Boundary};
+        if (cancelled())
+            return {{}, Error::Cancelled};
+        return {std::move(mesh), Error::None};
+    }
 
     indexed_triangle_set mesh;
     const Faces &output = rebuild.empty() ? a.mesh.indices : faces;
@@ -948,10 +1055,10 @@ Result edit(const Analysis &data, const Request &request, const Cancelled &cance
         for (int &id : f) {
             int &index = remap[id];
             if (index == -1) {
-                const Vec3 p = a.local_origin + a.from_work * verts[id];
-                const Vec3f stored = p.cast<float>();
-                if (!stored.allFinite())
-                    return {{}, Error::InvalidMesh};
+                Vec3f stored;
+                const Error err = to_stored_vertex(size_t(id), stored);
+                if (err != Error::None)
+                    return {{}, err};
                 index = int(mesh.vertices.size());
                 mesh.vertices.push_back(stored);
             }
@@ -959,9 +1066,31 @@ Result edit(const Analysis &data, const Request &request, const Cancelled &cance
         }
         mesh.indices.push_back(f);
     }
-    const bool valid = rebuild.empty() && data.validation_cache
-        ? MeshEdgeFinish::valid_edited_mesh(mesh, a, remap, *data.validation_cache)
-        : MeshEdgeFinish::valid_edited_mesh(mesh, a.euler);
+
+    bool valid = false;
+    if (!trimmed_bevel && !rebuild.empty()) {
+        std::vector<char> excluded_source(a.mesh.indices.size(), false);
+        std::vector<size_t> changed_output;
+        size_t out_idx = 0;
+        for (size_t i = 0; i < a.mesh.indices.size(); ++i) {
+            if (rebuild.count(a.face_patch[i])) {
+                excluded_source[i] = true;
+            } else {
+                const auto &t = a.mesh.indices[i];
+                if (vert_changed[t[0]] || vert_changed[t[1]] || vert_changed[t[2]]) {
+                    excluded_source[i] = true;
+                    changed_output.push_back(out_idx);
+                }
+                ++out_idx;
+            }
+        }
+        while (out_idx < mesh.indices.size())
+            changed_output.push_back(out_idx++);
+        valid = MeshEdgeFinish::valid_edited_mesh_incremental(
+            mesh, a, changed_output, excluded_source, &remap, false, data.validation_cache.get());
+    } else {
+        valid = MeshEdgeFinish::valid_edited_mesh(mesh, a.euler, data.validation_cache.get());
+    }
     if (!valid)
         return {{}, request.operation == Operation::Offset ? Error::OffsetIntersection : Error::Boundary};
     if (cancelled())

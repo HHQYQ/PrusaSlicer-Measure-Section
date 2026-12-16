@@ -29799,6 +29799,9 @@ msgstr "这次旋转会使孔口变成非圆形。"
 msgid "The edit crosses a boundary or cannot be joined into a closed mesh. Adjust the selection or dimension."
 msgstr "编辑结果越过边界或无法闭合。请调整选区或尺寸。"
 
+msgid "The requested change is smaller than single-precision STL accuracy at this distance from the origin."
+msgstr "模型离原点较远，STL 单精度无法准确保存本次改动。"
+
 msgid "Face editing requires one closed, connected solid mesh."
 msgstr "面编辑需要一个闭合且连通的实体网格。"
 

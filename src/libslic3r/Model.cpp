@@ -582,9 +582,39 @@ ModelVolume* ModelObject::insert_volume(size_t idx, const ModelVolume& other, Tr
     return v;
 }
 
+static void remap_volume_transparency(ModelObject &object, size_t previous_id, const ModelVolume &volume)
+{
+    std::optional<uint64_t> signature;
+    for (ModelInstance *instance : object.instances) {
+        auto &bodies = instance->view_transparency.bodies;
+        auto entry = bodies.extract(previous_id);
+        if (entry.empty())
+            continue;
+        if (entry.mapped().detailed() && volume.mesh_ptr()) {
+            if (!signature)
+                signature = ViewTransparency::mesh_signature(volume.mesh().its);
+            entry.mapped().discard_stale_details(*signature);
+        }
+        if (!entry.mapped().empty()) {
+            entry.key() = volume.id().id;
+            bodies.insert(std::move(entry));
+        }
+    }
+}
+
+void ModelObject::replace_volume_with_last(size_t idx)
+{
+    assert(idx + 1 < volumes.size() && volumes[idx]->id() != volumes.back()->id());
+    remap_volume_transparency(*this, volumes[idx]->id().id, *volumes.back());
+    std::swap(volumes[idx], volumes.back());
+    delete_volume(volumes.size() - 1);
+}
+
 void ModelObject::delete_volume(size_t idx)
 {
     ModelVolumePtrs::iterator i = this->volumes.begin() + idx;
+    for (ModelInstance *instance : instances)
+        instance->view_transparency.bodies.erase((*i)->id().id);
     delete *i;
     this->volumes.erase(i);
 
@@ -609,6 +639,8 @@ void ModelObject::delete_volume(size_t idx)
 
 void ModelObject::clear_volumes()
 {
+    for (ModelInstance *instance : instances)
+        instance->view_transparency.bodies.clear();
     for (ModelVolume *v : this->volumes)
         delete v;
     this->volumes.clear();
@@ -1469,15 +1501,7 @@ void ModelVolume::set_new_unique_id()
     mm_segmentation_facets.set_new_unique_id();
     fuzzy_skin_facets.set_new_unique_id();
     if (object)
-        for (ModelInstance *instance : object->instances) {
-            auto entry = instance->view_transparency.bodies.extract(previous_id);
-            if (!entry.empty()) {
-                if (entry.mapped().detailed() && mesh_ptr())
-                    entry.mapped().discard_stale_details(ViewTransparency::mesh_signature(mesh().its));
-                entry.key() = id().id;
-                instance->view_transparency.bodies.insert(std::move(entry));
-            }
-        }
+        remap_volume_transparency(*object, previous_id, *this);
 }
 
 void ModelVolume::rotate(double angle, Axis axis)

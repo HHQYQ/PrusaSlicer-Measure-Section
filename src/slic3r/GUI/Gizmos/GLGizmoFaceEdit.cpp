@@ -52,6 +52,7 @@ std::string error_text(FE::Error error)
     case FE::Error::OffsetIntersection: return _u8L("The offset would intersect the surrounding mesh or leave an invalid solid. Reduce the distance.");
     case FE::Error::Boundary: return _u8L("The edit crosses a boundary or cannot be joined into a closed mesh. Adjust the selection or dimension.");
     case FE::Error::InvalidMesh: return _u8L("Face editing requires one closed, connected solid mesh.");
+    case FE::Error::Precision: return _u8L("The requested change is smaller than single-precision STL accuracy at this distance from the origin.");
     default: return {};
     }
 }
@@ -304,8 +305,16 @@ std::optional<std::array<int, 2>> GLGizmoFaceEdit::pick_edge(const Vec2d &mouse,
     };
     double distance = 18. * m_imgui->get_style_scaling();
     std::optional<std::array<int, 2>> best;
+    const bool filter_hole_plane = m_request.operation == FE::Operation::MoveHole && m_request.hole;
     for (const auto &loop : m_analysis->patches[patch].loops)
         for (const auto &edge : loop) {
+            if (filter_hole_plane) {
+                const FE::Vec3 join = a.mesh.vertices[edge.to] - a.mesh.vertices[edge.from];
+                const FE::Vec3 &axis = m_request.hole->axis;
+                const FE::Vec3 along = join - join.dot(axis) * axis;
+                if (along.norm() <= a.tolerance || std::abs(join.normalized().dot(axis)) > 1e-5)
+                    continue;
+            }
             const auto a2 = screen(edge.from), b2 = screen(edge.to);
             if (!a2 || !b2)
                 continue;
@@ -356,9 +365,10 @@ void GLGizmoFaceEdit::hover(const Vec2d &mouse)
     if (const auto face = hit_face(mouse, edge_pick)) {
         const auto &a = *m_analysis->geometry;
         const int hit_patch = a.face_patch[*face];
-        if (edge_pick)
-            edge = pick_edge(mouse, op == FE::Operation::Rotate ? m_request.patches.front() : hit_patch);
-        else if (!m_pick_reference || (hit_patch != m_request.patches.front() &&
+        if (edge_pick) {
+            if (op != FE::Operation::Rotate || !m_request.patches.empty())
+                edge = pick_edge(mouse, op == FE::Operation::Rotate ? m_request.patches.front() : hit_patch);
+        } else if (!m_pick_reference || (!m_request.patches.empty() && hit_patch != m_request.patches.front() &&
             std::abs(a.patch_normals[hit_patch].dot(a.patch_normals[m_request.patches.front()])) > 1. - 1e-6))
             patch = hit_patch;
     }
@@ -382,13 +392,17 @@ void GLGizmoFaceEdit::pick(const Vec2d &mouse)
     m_lines_dirty = true;
     if (m_pick_reference) {
         if (operation == FE::Operation::Align) {
-            if (patch == m_request.patches.front() ||
+            if (m_request.patches.empty() || patch == m_request.patches.front() ||
                 std::abs(a.patch_normals[patch].dot(a.patch_normals[m_request.patches.front()])) <= 1. - 1e-6) {
                 m_error = FE::Error::Reference;
                 return;
             }
             m_request.reference_patch = patch;
         } else {
+            if (operation == FE::Operation::Rotate && m_request.patches.empty()) {
+                m_error = FE::Error::Reference;
+                return;
+            }
             const int edge_patch = operation == FE::Operation::Rotate ? m_request.patches.front() : patch;
             m_request.edge = pick_edge(mouse, edge_patch);
             if (!m_request.edge) {
@@ -569,7 +583,9 @@ void GLGizmoFaceEdit::update_lines()
         } else if (op == FE::Operation::Translate) {
             if (const auto &frame = m_feature_frame) {
                 const auto &n = frame->normal;
-                shift = m_request.value * (m_request.direction - m_request.direction.dot(n) * n).normalized();
+                const FE::Vec3 in_plane = m_request.direction - m_request.direction.dot(n) * n;
+                if (in_plane.norm() > a.tolerance)
+                    shift = m_request.value * in_plane.normalized();
                 center = frame->center;
                 rotation = Eigen::AngleAxisd(m_request.feature_angle * PI / 180., n);
             }
@@ -842,19 +858,36 @@ void GLGizmoFaceEdit::on_render_input_window(float x, float y, float bottom_limi
             help(_u8L("Positive distance follows the arrow. An axis parallel to the selected face cannot offset it."));
         }
         if (op == FE::Operation::Translate) {
+            const auto to_work = m_analysis->geometry->from_work.inverse();
+            const auto axis_valid = [&](int axis) {
+                if (!m_feature_frame)
+                    return true;
+                const FE::Vec3 dir = to_work * FE::Vec3::Unit(axis);
+                return (dir - dir.dot(m_feature_frame->normal) * m_feature_frame->normal).norm() > m_analysis->geometry->tolerance;
+            };
+            if (m_direction < 3 && !axis_valid(m_direction)) {
+                for (int axis = 0; axis < 3; ++axis)
+                    if (axis_valid(axis)) {
+                        m_direction = axis;
+                        break;
+                    }
+            }
             if (ImGui::BeginCombo(_u8L("Direction in part coordinates").c_str(),
                 (m_direction == 3 ? _u8L("Custom direction") : std::string(1, "XYZ"[m_direction])).c_str())) {
                 for (int axis = 0; axis < 3; ++axis) {
                     const char name[] = {"XYZ"[axis], '\0'};
-                    if (ImGui::Selectable(name, m_direction == axis)) {
+                    const bool valid = axis_valid(axis);
+                    m_imgui->disabled_begin(!valid);
+                    if (ImGui::Selectable(name, m_direction == axis) && valid) {
                         m_direction = axis;
                         invalidate_preview();
                     }
+                    m_imgui->disabled_end();
                 }
                 ImGui::EndCombo();
             }
             if (m_direction < 3)
-                m_request.direction = m_analysis->geometry->from_work.inverse() * FE::Vec3::Unit(m_direction);
+                m_request.direction = to_work * FE::Vec3::Unit(m_direction);
         }
         if (op == FE::Operation::MoveHole && !m_by_edge && m_request.hole) {
             const auto &normal = m_request.hole->axis;
@@ -979,7 +1012,9 @@ void GLGizmoFaceEdit::render_handles()
         const auto &frame = m_feature_frame;
         center = frame->center;
         normal = frame->normal;
-        shift = m_request.value * (m_request.direction - normal.dot(m_request.direction) * normal).normalized();
+        const FE::Vec3 in_plane = m_request.direction - normal.dot(m_request.direction) * normal;
+        if (in_plane.norm() > a.tolerance)
+            shift = m_request.value * in_plane.normalized();
     } else {
         const auto &loops = m_analysis->patches[patch].loops;
         if (loops.empty())

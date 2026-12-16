@@ -98,6 +98,36 @@ int main()
         replaced->set_new_unique_id();
         auto &after = reopened->instances[0]->view_transparency.bodies.at(replaced->id().id);
         require(after.percent == 40 && !after.detailed(), "mesh replacement retains body transparency and drops old faces");
+
+        const size_t original_id = body->id().id;
+        auto &first_view = instance->view_transparency;
+        auto &second_view = copy->view_transparency;
+        second_view.bodies.at(original_id).percent = VT::Inherit;
+        const size_t reloaded_id = part->add_volume(TriangleMesh(mesh))->id().id;
+        part->replace_volume_with_last(0);
+        require(!first_view.bodies.count(original_id) && !second_view.bodies.count(original_id) &&
+            first_view.bodies.at(reloaded_id).faces.at(0) == 100 && second_view.bodies.at(reloaded_id).shells.at(solids[0][0]) == 85,
+            "reloading an identical volume preserves each instance's detailed transparency");
+
+        auto changed = mesh;
+        changed.vertices[0].x() += 0.25f;
+        const size_t changed_id = part->add_volume(TriangleMesh(changed))->id().id;
+        part->replace_volume_with_last(0);
+        require(first_view.bodies.size() == 1 && first_view.bodies.at(changed_id).percent == 40 &&
+            !first_view.bodies.at(changed_id).detailed() && second_view.bodies.size() == 1 &&
+            second_view.bodies.at(other_body->id().id).percent == 35,
+            "changed vertices invalidate detailed settings without losing body overrides or leaving empty entries");
+
+        part->delete_volume(1);
+        require(second_view.bodies.empty() && second_view.percent == 20 &&
+            first_view.bodies.at(part->volumes.front()->id().id).percent == 40,
+            "deleting a volume drops its overrides and remaps the remaining volume");
+        part->add_volume(TriangleMesh(box(0)));
+        part->replace_volume_with_last(0);
+        require(first_view.bodies.size() == 1 && first_view.bodies.at(part->volumes.front()->id().id).percent == 40,
+            "replacing the only volume keeps the override after its final ID change");
+        part->clear_volumes();
+        require(first_view.bodies.empty() && first_view.percent == 65, "clearing volumes preserves the instance setting only");
         std::filesystem::remove(archive);
         std::cout << "Transparency and 3MF checks passed\n";
         return 0;

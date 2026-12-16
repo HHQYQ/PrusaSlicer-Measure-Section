@@ -25,75 +25,133 @@ double signed_volume(const Surface &mesh)
     return volume / 6.;
 }
 
-bool topology(const Surface &mesh, Neighbors &neighbors, std::vector<std::vector<int>> &incident, int64_t &euler)
+bool topology(const Surface &mesh, Neighbors &neighbors, FlatAdjacency &incident, int64_t &euler, bool &all_vertices_used)
 {
-    struct Use { int face, slot, from; bool paired = false; };
-    std::unordered_map<uint64_t, Use> uses;
-    uses.reserve(mesh.indices.size() * 2);
-    neighbors.assign(mesh.indices.size(), {{-1, -1, -1}});
-    incident.resize(mesh.vertices.size());
-    for (int f = 0; f < int(mesh.indices.size()); ++f) {
+    const int num_faces = int(mesh.indices.size());
+    const int num_verts = int(mesh.vertices.size());
+    incident.offsets.assign(size_t(num_verts) + 1, 0);
+    std::vector<int> bucket_offsets(size_t(num_verts) + 1, 0);
+    for (int f = 0; f < num_faces; ++f) {
         const auto &v = mesh.indices[f];
-        if (v.minCoeff() < 0 || size_t(v.maxCoeff()) >= mesh.vertices.size() ||
+        if (v[0] < 0 || v[1] < 0 || v[2] < 0 || v[0] >= num_verts || v[1] >= num_verts || v[2] >= num_verts ||
             v[0] == v[1] || v[1] == v[2] || v[2] == v[0])
             return false;
+        ++incident.offsets[v[0] + 1];
+        ++incident.offsets[v[1] + 1];
+        ++incident.offsets[v[2] + 1];
+        ++bucket_offsets[std::min(v[0], v[1]) + 1];
+        ++bucket_offsets[std::min(v[1], v[2]) + 1];
+        ++bucket_offsets[std::min(v[2], v[0]) + 1];
+    }
+    int64_t used_vertices = 0;
+    for (int i = 1; i <= num_verts; ++i) {
+        if (incident.offsets[i] > 0)
+            ++used_vertices;
+        incident.offsets[i] += incident.offsets[i - 1];
+        bucket_offsets[i] += bucket_offsets[i - 1];
+    }
+    all_vertices_used = (used_vertices == num_verts);
+
+    struct HalfEdgeEntry {
+        int hi;
+        int face;
+        uint8_t slot;
+        uint8_t forward;
+    };
+    incident.data.resize(size_t(num_faces) * 3);
+    std::vector<HalfEdgeEntry> buckets(size_t(num_faces) * 3);
+    std::vector<int> inc_cursor = incident.offsets;
+    std::vector<int> bkt_cursor = bucket_offsets;
+    for (int f = 0; f < num_faces; ++f) {
+        const auto &v = mesh.indices[f];
         for (int i = 0; i < 3; ++i) {
             const int a = v[i], b = v[(i + 1) % 3];
-            incident[a].push_back(f);
-            const uint64_t key = (uint64_t(std::min(a, b)) << 32) | uint32_t(std::max(a, b));
-            auto [it, inserted] = uses.emplace(key, Use{f, i, a});
-            if (inserted)
-                continue;
-            Use &first = it->second;
-            if (first.paired || first.from == a)
-                return false;
-            first.paired = true;
-            neighbors[f][i] = first.face;
-            neighbors[first.face][first.slot] = f;
+            incident.data[inc_cursor[a]++] = f;
+            const int lo = std::min(a, b), hi = std::max(a, b);
+            buckets[bkt_cursor[lo]++] = {hi, f, uint8_t(i), uint8_t(a == lo)};
         }
     }
-    for (const auto &n : neighbors)
-        if (std::find(n.begin(), n.end(), -1) != n.end())
-            return false;
 
-    std::vector<int> queue{0};
-    std::vector<int> seen(neighbors.size(), -2);
-    seen[0] = -1;
+    neighbors.assign(num_faces, {{-1, -1, -1}});
+    int64_t num_edges = 0;
+    for (int u = 0; u < num_verts; ++u) {
+        const int begin = bucket_offsets[u], end = bucket_offsets[u + 1];
+        const int count = end - begin;
+        if (count == 0)
+            continue;
+        if ((count & 1) != 0)
+            return false;
+        HalfEdgeEntry *span = buckets.data() + begin;
+        if (count <= 24) {
+            for (int i = 0; i < count; ++i) {
+                if (span[i].hi < 0)
+                    continue;
+                int match = -1;
+                for (int j = i + 1; j < count; ++j) {
+                    if (span[j].hi == span[i].hi) {
+                        if (match >= 0 || span[j].forward == span[i].forward)
+                            return false;
+                        match = j;
+                    }
+                }
+                if (match < 0)
+                    return false;
+                neighbors[span[i].face][span[i].slot] = span[match].face;
+                neighbors[span[match].face][span[match].slot] = span[i].face;
+                span[match].hi = -1;
+                ++num_edges;
+            }
+        } else {
+            std::sort(span, span + count, [](const HalfEdgeEntry &x, const HalfEdgeEntry &y) { return x.hi < y.hi; });
+            for (int i = 0; i < count; i += 2) {
+                if (span[i].hi != span[i + 1].hi || span[i].forward == span[i + 1].forward ||
+                    (i + 2 < count && span[i + 2].hi == span[i].hi))
+                    return false;
+                neighbors[span[i].face][span[i].slot] = span[i + 1].face;
+                neighbors[span[i + 1].face][span[i + 1].slot] = span[i].face;
+                ++num_edges;
+            }
+        }
+    }
+
+    std::vector<int> queue;
+    queue.reserve(num_faces);
+    queue.push_back(0);
+    std::vector<uint8_t> seen(num_faces, 0);
+    seen[0] = 1;
     for (size_t i = 0; i < queue.size(); ++i)
         for (int next : neighbors[queue[i]])
-            if (seen[next] == -2) {
-                seen[next] = -1;
+            if (!seen[next]) {
+                seen[next] = 1;
                 queue.push_back(next);
             }
-    if (queue.size() != neighbors.size())
+    if (int(queue.size()) != num_faces)
         return false;
 
-    int64_t used_vertices = 0;
-    for (int vertex = 0; vertex < int(incident.size()); ++vertex) {
-        if (incident[vertex].empty())
+    // On a closed edge-manifold surface, the link of every vertex decomposes into
+    // disjoint cycles. Walking the unique successor around vertex visits the full
+    // incident fan iff the vertex is manifold.
+    for (int vertex = 0; vertex < num_verts; ++vertex) {
+        const auto fan = incident[vertex];
+        if (fan.empty())
             continue;
-        ++used_vertices;
-        queue.assign(1, incident[vertex].front());
-        seen[queue.front()] = vertex;
-        for (size_t i = 0; i < queue.size(); ++i) {
-            const int face = queue[i];
-            const auto &f = mesh.indices[face];
-            for (int slot = 0; slot < 3; ++slot) {
-                const int next = neighbors[face][slot];
-                if ((f[slot] == vertex || f[(slot + 1) % 3] == vertex) && seen[next] != vertex) {
-                    seen[next] = vertex;
-                    queue.push_back(next);
-                }
-            }
-        }
-        if (queue.size() != incident[vertex].size())
+        const int start_face = fan.front();
+        int cur = start_face;
+        size_t steps = 0;
+        do {
+            const auto &f = mesh.indices[cur];
+            const int slot = f[0] == vertex ? 2 : (f[1] == vertex ? 0 : 1);
+            cur = neighbors[cur][slot];
+            ++steps;
+        } while (cur != start_face && steps <= fan.size());
+        if (cur != start_face || steps != fan.size())
             return false; // disconnected fans sharing a vertex
     }
-    euler = used_vertices - int64_t(uses.size()) + int64_t(mesh.indices.size());
+    euler = used_vertices - num_edges + int64_t(num_faces);
     return true;
 }
 
-bool planar_patches(Analysis &out, const Neighbors &neighbors, Borders &borders, const Cancelled &cancelled)
+bool planar_patches(Analysis &out, const Neighbors &neighbors, Borders *borders, const Cancelled &cancelled)
 {
     const auto &mesh = out.mesh;
     std::vector<Vec3> normals;
@@ -130,13 +188,15 @@ bool planar_patches(Analysis &out, const Neighbors &neighbors, Borders &borders,
                 }
             }
     }
-    borders.resize(out.patch_normals.size());
-    for (int face = 0; face < int(mesh.indices.size()); ++face)
-        for (int slot = 0; slot < 3; ++slot) {
-            const int other = neighbors[face][slot], patch = out.face_patch[face];
-            if (out.face_patch[other] != patch)
-                borders[patch].push_back({mesh.indices[face][slot], mesh.indices[face][(slot + 1) % 3], face, other});
-        }
+    if (borders) {
+        borders->resize(out.patch_normals.size());
+        for (int face = 0; face < int(mesh.indices.size()); ++face)
+            for (int slot = 0; slot < 3; ++slot) {
+                const int other = neighbors[face][slot], patch = out.face_patch[face];
+                if (out.face_patch[other] != patch)
+                    (*borders)[patch].push_back({mesh.indices[face][slot], mesh.indices[face][(slot + 1) % 3], face, other});
+            }
+    }
     return true;
 }
 
@@ -292,7 +352,7 @@ void rims(Analysis &out, const Borders &borders, std::vector<bool> &curved, cons
     }
 }
 
-void straight_edges(Analysis &out, const Borders &borders, const std::vector<std::vector<int>> &incident,
+void straight_edges(Analysis &out, const Borders &borders, const FlatAdjacency &incident,
     const std::vector<bool> &curved, const Cancelled &cancelled)
 {
     const auto &v = out.mesh.vertices;
@@ -428,7 +488,9 @@ std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen:
     if (!out->from_work.allFinite())
         return {};
     out->mirrored = linear.determinant() < 0.;
+    out->original_vertices = mesh.vertices;
     out->mesh.indices = mesh.indices;
+    out->mesh.vertices.reserve(mesh.vertices.size());
     Vec3 lower = Vec3::Zero(), upper = Vec3::Zero();
     for (const stl_vertex &v : mesh.vertices) {
         const Vec3 p = metric * (v.cast<double>() - out->local_origin);
@@ -442,19 +504,18 @@ std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen:
     if (!std::isfinite(out->tolerance))
         return {};
     Neighbors neighbors;
-    std::vector<std::vector<int>> incident;
+    FlatAdjacency incident;
     Borders borders;
-    if (!topology(out->mesh, neighbors, incident, out->euler) || signed_volume(out->mesh) <= 0. ||
-        !planar_patches(*out, neighbors, borders, cancelled))
+    if (!topology(out->mesh, neighbors, incident, out->euler, out->all_vertices_used) || signed_volume(out->mesh) <= 0. ||
+        !planar_patches(*out, neighbors, find_edges ? &borders : nullptr, cancelled))
         return {};
-    if (!find_edges) {
-        out->face_neighbors = std::move(neighbors);
-        out->incident = std::move(incident);
+    out->face_neighbors = std::move(neighbors);
+    out->incident = std::move(incident);
+    if (!find_edges)
         return out;
-    }
     std::vector<bool> curved(borders.size(), false);
     rims(*out, borders, curved, cancelled);
-    straight_edges(*out, borders, incident, curved, cancelled);
+    straight_edges(*out, borders, out->incident, curved, cancelled);
     if (cancelled())
         return {};
     const double extent = (upper - lower).norm();
@@ -466,7 +527,7 @@ std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen:
             const Segment &s = out->edges[i].segments[j];
             for (int f : {s.face, s.other_face}) {
                 out->facet_segments[f].emplace_back(i, j);
-                for (int next : neighbors[f])
+                for (int next : out->face_neighbors[f])
                     out->facet_segments[next].emplace_back(i, j);
             }
         }

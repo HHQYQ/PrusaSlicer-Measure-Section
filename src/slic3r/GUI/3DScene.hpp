@@ -26,6 +26,7 @@
 #include "GLModel.hpp"
 #include "MeshUtils.hpp"
 
+#include <chrono>
 #include <functional>
 #include <optional>
 
@@ -418,12 +419,13 @@ private:
     struct MMPaintCachePerVolume {
         size_t extruder_id;
         std::unique_ptr<GUI::TriangleSelectorMmGui> triangle_selector_mm;
-        std::chrono::system_clock::time_point time_used;
+        std::chrono::steady_clock::time_point time_used;
         uint64_t mm_timestamp;
     };
     struct MMPaintCache {
         std::vector<ColorRGBA> extruders_colors;
         std::map<ObjectID, MMPaintCachePerVolume> volume_data;
+        std::chrono::steady_clock::time_point last_cleanup = std::chrono::steady_clock::now();
     };
     mutable MMPaintCache m_mm_paint_cache;
 

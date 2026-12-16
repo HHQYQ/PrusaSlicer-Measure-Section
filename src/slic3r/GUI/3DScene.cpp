@@ -906,7 +906,7 @@ void GLVolumeCollection::render(GLVolumeCollection::ERenderType type, bool disab
         m_mm_paint_cache.extruders_colors = extruders_colors;
         m_mm_paint_cache.volume_data.clear();
     }
-    auto time_now = std::chrono::system_clock::now();
+    const auto time_now = std::chrono::steady_clock::now();
 
 
 
@@ -976,7 +976,7 @@ void GLVolumeCollection::render(GLVolumeCollection::ERenderType type, bool disab
                 ts = ts_uptr.get();
                 ts->deserialize(model_volume.mm_segmentation_facets.get_data(), true);
                 ts->request_update_render_data();
-                m_mm_paint_cache.volume_data[vol_id] = MMPaintCachePerVolume{ extruder_idx, std::move(ts_uptr), std::chrono::system_clock::now(), timestamp };
+                m_mm_paint_cache.volume_data[vol_id] = MMPaintCachePerVolume{ extruder_idx, std::move(ts_uptr), time_now, timestamp };
             }
             else {
                 ts = it->second.triangle_selector_mm.get();
@@ -1044,13 +1044,14 @@ void GLVolumeCollection::render(GLVolumeCollection::ERenderType type, bool disab
     // Purge the painted triangles cache from everything that was not used for some time.
     // Only do this occasionally (once a second).
     using namespace std::chrono_literals;
-    static auto time_since_last_check = time_now;
-    if (time_now - time_since_last_check > 1000ms)
+    if (time_now - m_mm_paint_cache.last_cleanup >= 1s) {
+        m_mm_paint_cache.last_cleanup = time_now;
         for (auto it = m_mm_paint_cache.volume_data.begin(); it != m_mm_paint_cache.volume_data.end(); ) {
-            auto it_delete = it; // The iterator to the deleted element will be invalidated, the others will not.
-            ++it;
-            if (time_now - it_delete->second.time_used > 5000ms)
-                m_mm_paint_cache.volume_data.erase(it_delete);
+            if (time_now - it->second.time_used > 5s)
+                it = m_mm_paint_cache.volume_data.erase(it);
+            else
+                ++it;
+        }
     }
 
 

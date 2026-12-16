@@ -125,7 +125,8 @@ class GLGizmoMeasure : public GLGizmoBase
     // difference in how the mesh is updated
     std::unique_ptr<MeshRaycaster> m_raycaster;
 
-    std::vector<GLModel> m_plane_models_cache;
+    std::map<int, GLModel> m_plane_models_cache;
+    GLModel& plane_model(int index);
     std::map<int, std::shared_ptr<SceneRaycasterItem>> m_raycasters;
     // used to keep the raycasters for point/center spheres
     std::vector<std::shared_ptr<SceneRaycasterItem>> m_selected_sphere_raycasters;

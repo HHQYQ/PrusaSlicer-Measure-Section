@@ -43,8 +43,29 @@ struct Surface {
     std::vector<stl_triangle_vertex_indices> indices;
 };
 
+struct FlatAdjacency {
+    std::vector<int> offsets;
+    std::vector<int> data;
+    struct Span {
+        const int *first = nullptr, *last = nullptr;
+        const int *begin() const { return first; }
+        const int *end() const { return last; }
+        size_t size() const { return size_t(last - first); }
+        bool empty() const { return first == last; }
+        int front() const { return *first; }
+        int operator[](size_t i) const { return first[i]; }
+    };
+    Span operator[](size_t v) const { return {data.data() + offsets[v], data.data() + offsets[v + 1]}; }
+    size_t size() const { return offsets.empty() ? 0 : offsets.size() - 1; }
+    bool empty() const { return size() == 0; }
+};
+
+struct MeshValidationCache;
+
 struct Analysis {
     Surface mesh; // centered in the instance's metric, with outward winding
+    std::vector<stl_vertex> original_vertices;
+    bool all_vertices_used = false;
     Vec3 local_origin = Vec3::Zero();
     Eigen::Matrix3d from_work = Eigen::Matrix3d::Identity();
     bool mirrored = false;
@@ -52,11 +73,12 @@ struct Analysis {
     int64_t euler = 0;
     std::vector<Vec3> patch_normals;
     std::vector<int> face_patch;
-    std::vector<std::vector<int>> incident; // populated for face editing
+    FlatAdjacency incident; // populated for face editing
     std::vector<std::array<int, 3>> face_neighbors; // populated for face editing
     std::vector<Edge> edges;
     // Candidate segments touch these facets, including neighboring coplanar facets.
     std::vector<std::vector<std::pair<size_t, size_t>>> facet_segments;
+    mutable std::shared_ptr<MeshValidationCache> validation_cache;
 };
 
 struct Limits {
@@ -78,11 +100,11 @@ struct Result {
 
 std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen::Matrix3d &linear,
     const Cancelled &cancelled, bool find_edges = true);
-bool valid_edited_mesh(const indexed_triangle_set &mesh, int64_t euler);
-struct MeshValidationCache;
 std::shared_ptr<MeshValidationCache> make_mesh_validation_cache();
-bool valid_edited_mesh(const indexed_triangle_set &mesh, const Analysis &source,
-    const std::vector<int> &vertex_remap, MeshValidationCache &cache);
+bool valid_edited_mesh(const indexed_triangle_set &mesh, int64_t euler, MeshValidationCache *cache = nullptr);
+bool valid_edited_mesh_incremental(const indexed_triangle_set &mesh, const Analysis &source,
+    const std::vector<size_t> &changed_output_faces, const std::vector<char> &excluded_source_faces,
+    const std::vector<int> *source_to_output_vertex, bool topology_unchanged, MeshValidationCache *cache);
 Limits limits(const Analysis &analysis, const std::vector<size_t> &edges, Operation operation);
 bool points_span_edge(const Analysis &analysis, size_t edge, const std::vector<Vec3> &points);
 Surface make_cutter(const Analysis &analysis, size_t edge, Operation operation, double size,

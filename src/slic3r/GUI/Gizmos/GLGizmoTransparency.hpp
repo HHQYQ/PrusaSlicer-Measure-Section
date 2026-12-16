@@ -43,6 +43,7 @@ private:
         std::unique_ptr<ViewTransparency::Regions> regions;
         std::optional<std::vector<std::vector<size_t>>> solids;
         std::shared_ptr<const MeshEdgeFinish::Analysis> holes;
+        Eigen::Matrix3d holes_linear = Eigen::Matrix3d::Zero();
         bool checked_holes = false;
         uint64_t signature = 0;
     };

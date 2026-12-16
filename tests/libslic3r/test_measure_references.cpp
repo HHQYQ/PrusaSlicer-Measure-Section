@@ -58,6 +58,35 @@ int main()
             close(sample_result.normal_angle, sample_tilt) && close(sample_reversed.normal_angle, sample_tilt),
             "separate signed world-axis dimensions from the winding-independent normal angle");
         require(!circle_from_three_points({0, 0, 0}, {1, 0, 0}, {2, 0, 0}), "reject collinear picks");
+        const Vec3d above_center(0., 0., 12.);
+        const auto axial = get_measurement(SurfaceFeature(above_center), *reference).distance_strict;
+        require(axial && close(axial->dist, 13.) && axial->from.isApprox(above_center) &&
+            close(axial->to.norm(), 5.) && close(axial->to.z(), 0.), "include axial height in point-to-rim distance");
+        const SurfaceFeature offset_rim(SurfaceFeatureType::Circle, {6, 0, 8}, {0, 0, -1}, std::nullopt, 5.);
+        const auto rim_gap = get_measurement(*reference, offset_rim).distance_infinite;
+        require(rim_gap && close(rim_gap->dist, 8.) && close(rim_gap->from.norm(), 5.) &&
+            close((rim_gap->to - Vec3d(6, 0, 8)).norm(), 5.) && (rim_gap->to - rim_gap->from).isApprox(Vec3d(0, 0, 8)) &&
+            close(compare_circles(*reference, offset_rim).center_distance, 10.), "distinguish overlapping rim projections from center distance");
+
+        const SurfaceFeature horizontal(SurfaceFeatureType::Edge, {-4, 0, 0}, {4, 0, 0});
+        const SurfaceFeature skew(SurfaceFeatureType::Edge, {1, -2, 3}, {1, 5, 3});
+        const auto nearest = get_measurement(horizontal, skew).distance_infinite;
+        require(nearest && close(nearest->dist, 3.) && nearest->from.isApprox(Vec3d(1, 0, 0)) &&
+            nearest->to.isApprox(Vec3d(1, 0, 3)), "measure the common perpendicular inside both edges");
+        const SurfaceFeature crossing(SurfaceFeatureType::Edge, {1, -2, 0}, {1, 5, 0});
+        require(close(get_measurement(horizontal, crossing).distance_infinite->dist, 0.), "crossing edges have zero separation");
+        const SurfaceFeature beyond_end(SurfaceFeatureType::Edge, {7, -2, 0}, {7, 5, 0});
+        require(close(get_measurement(horizontal, beyond_end).distance_infinite->dist, 3.),
+            "an intersection on an extension does not shorten the distance between finite edges");
+        const auto point_edge = get_measurement(SurfaceFeature(Vec3d(7, 4, 0)), horizontal);
+        require(close(point_edge.distance_infinite->dist, 4.) && close(point_edge.distance_strict->dist, 5.),
+            "point-to-line projection and point-to-segment distance remain distinct");
+        const SurfaceFeature reversed(SurfaceFeatureType::Edge, {3, 2, 0}, {1, 2, 0});
+        const SurfaceFeature unit(SurfaceFeatureType::Edge, {0, 0, 0}, {1, 0, 0});
+        const SurfaceFeature diagonal(SurfaceFeatureType::Edge, {0, 0, 0}, {1, 1, 0});
+        require(are_parallel(horizontal.get_edge(), reversed.get_edge()) &&
+            !are_parallel(unit.get_edge(), diagonal.get_edge()),
+            "parallelism is independent of edge length and winding");
 
         indexed_triangle_set patch;
         patch.vertices = {{0, 0, 0}, {2, 0, 0}, {2, 2, 0}, {0, 2, 0}};
@@ -66,6 +95,27 @@ int main()
         const auto plane = measuring.get_plane(1);
         require(plane && measuring.get_plane_triangle_indices(std::get<0>(plane->get_plane())).size() == 2 &&
             !measuring.get_plane(2), "reuse the full coplanar patch");
+        const Measuring open_patch(patch);
+        const auto fallback = open_patch.get_feature(0, {1, 1, 0});
+        require(fallback && fallback->get_type() == SurfaceFeatureType::Plane &&
+            std::get<2>(fallback->get_plane()).allFinite(), "keep a finite plane anchor when no closed border is available");
+        patch.vertices.emplace_back(1, 1, 0);
+        patch.indices = {{0, 1, 4}, {1, 2, 4}, {2, 3, 4}, {3, 0, 4}};
+        const Measuring fan(patch, true);
+        require(fan.get_num_of_planes() == 1 && fan.get_plane_triangle_indices(0) == std::vector<int>{0, 1, 2, 3},
+            "visit each facet once when coplanar neighbors form a cycle");
+
+        // Subdivided straight edge crossing the first border vertex must merge into one full edge.
+        indexed_triangle_set split_edge_rect;
+        split_edge_rect.vertices = {{1, 0, 0}, {2, 0, 0}, {2, 2, 0}, {0, 2, 0}, {0, 0, 0}};
+        split_edge_rect.indices = {{0, 1, 2}, {0, 2, 3}, {4, 0, 3}};
+        const Measuring split_measuring(split_edge_rect, true);
+        const auto& rect_features = split_measuring.get_plane_features(0);
+        int edge_count = 0;
+        for (const auto& feat : rect_features)
+            if (feat.get_type() == SurfaceFeatureType::Edge)
+                ++edge_count;
+        require(edge_count == 4, "merge collinear border segments across the loop start vertex");
         const auto measure = [&](const Vec3d& point) {
             return get_measurement(SurfaceFeature(point), *plane).distance_infinite.value();
         };

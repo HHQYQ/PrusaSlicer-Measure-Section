@@ -137,10 +137,13 @@ public:
 
 private:
     void update_planes(bool allow_open_boundaries);
+    void extract_plane_borders(size_t plane_id);
     void extract_features(int plane_idx);
     
     std::vector<PlaneData> m_planes;
     std::vector<size_t>    m_face_to_plane;
+    std::vector<Vec3i>     m_face_neighbors;
+    bool                   m_allow_open_boundaries = false;
     indexed_triangle_set   m_its;
 };
 
@@ -168,13 +171,11 @@ void MeasuringImpl::update_planes(bool allow_open_boundaries)
     // Now we'll go through all the facets and append Points of facets sharing the same normal.
     // This part is still performed in mesh coordinate system.
     const size_t             num_of_facets = m_its.indices.size();
-    m_face_to_plane.resize(num_of_facets, size_t(-1));
+    m_allow_open_boundaries = allow_open_boundaries;
+    m_face_to_plane.assign(num_of_facets, size_t(-1));
     const std::vector<Vec3f> face_normals = its_face_normals(m_its);
-    const std::vector<Vec3i> face_neighbors = its_face_neighbors(m_its);
-    std::vector<int>         facet_queue(num_of_facets, 0);
-    int                      facet_queue_cnt = 0;
-    const stl_normal*        normal_ptr      = nullptr;
-    size_t seed_facet_idx = 0;
+    m_face_neighbors = its_face_neighbors(m_its);
+    const auto& face_neighbors = m_face_neighbors;
 
     auto is_same_normal = [](const stl_normal& a, const stl_normal& b) -> bool {
         return (std::abs(a(0) - b(0)) < 0.001 && std::abs(a(1) - b(1)) < 0.001 && std::abs(a(2) - b(2)) < 0.001);
@@ -188,145 +189,138 @@ void MeasuringImpl::update_planes(bool allow_open_boundaries)
     // detected on the model, it will contain list of facets that are part of it.
     // We will also fill in m_face_to_plane, which contains index into m_planes
     // for each of the source facets.
-    while (1) {
-        // Find next unvisited triangle:
-        for (; seed_facet_idx < num_of_facets; ++ seed_facet_idx)
-            if (m_face_to_plane[seed_facet_idx] == size_t(-1)) {
-                facet_queue[facet_queue_cnt ++] = seed_facet_idx;
-                normal_ptr = &face_normals[seed_facet_idx];
-                m_face_to_plane[seed_facet_idx] = m_planes.size();
-                m_planes.emplace_back();
-                break;
-            }
-        if (seed_facet_idx == num_of_facets)
-            break; // Everything was visited already
-
-        while (facet_queue_cnt > 0) {
-            int facet_idx = facet_queue[-- facet_queue_cnt];
-            const stl_normal& this_normal = face_normals[facet_idx];
-            if (is_same_normal(this_normal, *normal_ptr)) {
-//                const Vec3i& face = m_its.indices[facet_idx];
-
-                m_face_to_plane[facet_idx] = m_planes.size() - 1;
-                m_planes.back().facets.emplace_back(facet_idx);
-                for (int j = 0; j < 3; ++ j)
-                    if (int neighbor_idx = face_neighbors[facet_idx][j]; neighbor_idx >= 0 && m_face_to_plane[neighbor_idx] == size_t(-1))
-                        facet_queue[facet_queue_cnt ++] = neighbor_idx;
+    for (size_t seed = 0; seed < num_of_facets; ++seed) {
+        if (m_face_to_plane[seed] != size_t(-1))
+            continue;
+        const size_t plane_idx = m_planes.size();
+        PlaneData& plane = m_planes.emplace_back();
+        plane.normal = face_normals[seed].cast<double>().normalized();
+        plane.facets.push_back(int(seed));
+        m_face_to_plane[seed] = plane_idx;
+        // Mark on enqueue so two paths around a hole cannot add the same facet twice.
+        for (size_t i = 0; i < plane.facets.size(); ++i) {
+            const Vec3i& neighbors = face_neighbors[plane.facets[i]];
+            for (int j = 0; j < 3; ++j) {
+                const int neighbor = neighbors[j];
+                if (neighbor >= 0 && m_face_to_plane[neighbor] == size_t(-1) &&
+                    is_same_normal(face_normals[neighbor], face_normals[seed])) {
+                    m_face_to_plane[neighbor] = plane_idx;
+                    plane.facets.push_back(neighbor);
+                }
             }
         }
-
-        m_planes.back().normal = normal_ptr->cast<double>();
-        std::sort(m_planes.back().facets.begin(), m_planes.back().facets.end());
+        std::sort(plane.facets.begin(), plane.facets.end());
     }
     
     // Check that each facet is part of one of the planes.
     assert(std::none_of(m_face_to_plane.begin(), m_face_to_plane.end(), [](size_t val) { return val == size_t(-1); }));
+    m_planes.shrink_to_fit();
+}
 
-    // Now we will walk around each of the planes and save vertices which form the border.
-    const SurfaceMesh sm(m_its);
+void MeasuringImpl::extract_plane_borders(size_t plane_id)
+{
+    const auto& facets = m_planes[plane_id].facets;
+    auto& borders = m_planes[plane_id].borders;
+    borders.clear();
+    std::vector<std::array<bool, 3>> visited(facets.size(), {false, false, false});
 
-    const auto& face_to_plane = m_face_to_plane;
-    auto& planes = m_planes;
+    struct HalfEdge {
+        int face = -1;
+        int side = -1;
+        bool is_invalid() const { return face < 0; }
+        bool operator==(const HalfEdge& o) const { return face == o.face && side == o.side; }
+        bool operator!=(const HalfEdge& o) const { return !(*this == o); }
+    };
+    const auto next_he = [](HalfEdge h) -> HalfEdge { return {h.face, (h.side + 1) % 3}; };
+    const auto source_v = [this](HalfEdge h) -> int { return m_its.indices[h.face][h.side]; };
+    const auto opposite_he = [this](HalfEdge h) -> HalfEdge {
+        const int opp_face = m_face_neighbors[h.face][h.side];
+        if (opp_face < 0)
+            return {};
+        const int src = m_its.indices[h.face][h.side];
+        const int tgt = m_its.indices[h.face][(h.side + 1) % 3];
+        const Vec3i& ot = m_its.indices[opp_face];
+        for (int s = 0; s < 3; ++s) {
+            if (ot[s] == tgt && ot[(s + 1) % 3] == src && m_face_neighbors[opp_face][s] == h.face)
+                return {opp_face, s};
+        }
+        return {};
+    };
 
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, m_planes.size()),
-        [&planes, &face_to_plane, &face_neighbors, &sm, allow_open_boundaries](const tbb::blocked_range<size_t>& range) {
-            for (size_t plane_id = range.begin(); plane_id != range.end(); ++plane_id) {
+    for (int face_id = 0; face_id < int(facets.size()); ++face_id) {
+        assert(m_face_to_plane[facets[face_id]] == plane_id);
 
-        const auto& facets = planes[plane_id].facets;
-        planes[plane_id].borders.clear();
-        std::vector<std::array<bool, 3>> visited(facets.size(), {false, false, false});
-        
-        for (int face_id=0; face_id<int(facets.size()); ++face_id) {
-            assert(face_to_plane[facets[face_id]] == plane_id);
+        for (int edge_id = 0; edge_id < 3; ++edge_id) {
+            const int neighbor_idx = m_face_neighbors[facets[face_id]][edge_id];
+            if (neighbor_idx == -1 && !m_allow_open_boundaries) {
+                borders.clear();
+                return;
+            }
+            if (visited[face_id][edge_id] || (neighbor_idx >= 0 && m_face_to_plane[neighbor_idx] == plane_id)) {
+                visited[face_id][edge_id] = true;
+                continue;
+            }
 
-            for (int edge_id=0; edge_id<3; ++edge_id) {
-                // Every facet's edge which has a neighbor from a different plane is
-                // part of an edge that we want to walk around. Skip the others.
-                int neighbor_idx = face_neighbors[facets[face_id]][edge_id];
-                if (neighbor_idx == -1 && !allow_open_boundaries)
-                    goto PLANE_FAILURE;
-                if (visited[face_id][edge_id] || (neighbor_idx >= 0 && face_to_plane[neighbor_idx] == plane_id)) {
-                    visited[face_id][edge_id] = true;
-                    continue;
-                }
+            HalfEdge he{facets[face_id], edge_id};
+            const HalfEdge he_start = he;
+            borders.emplace_back();
+            std::vector<Vec3d>& last_border = borders.back();
+            last_border.reserve(4);
+            last_border.emplace_back(m_its.vertices[source_v(he)].cast<double>());
+            visited[face_id][he.side] = true;
 
-                Halfedge_index he = sm.halfedge(Face_index(facets[face_id]));
-                while (he.side() != edge_id)
-                    he = sm.next(he);
-            
-                // he is the first halfedge on the border. Now walk around and append the points.
-                //const Halfedge_index he_orig = he;
-                planes[plane_id].borders.emplace_back();
-                std::vector<Vec3d>& last_border = planes[plane_id].borders.back();
-                last_border.reserve(4);
-                last_border.emplace_back(sm.point(sm.source(he)).cast<double>());
-                //Vertex_index target = sm.target(he);
-                const Halfedge_index he_start = he;
-                
-                Face_index fi = he.face();
-                auto face_it = std::lower_bound(facets.begin(), facets.end(), int(fi));
-                assert(face_it != facets.end());
-                assert(*face_it == int(fi));
-                visited[face_it - facets.begin()][he.side()] = true;
-
-                do {
-                    const Halfedge_index he_orig = he;
-                    // Follow only coplanar neighbors around the target vertex. The next
-                    // edge belongs to this border if it meets a different plane or an opening.
-                    boost::container::small_vector<Halfedge_index, 10> he_seen;
-                    for (;;) {
-                        const Halfedge_index next = sm.next(he);
-                        const Halfedge_index opposite = sm.opposite(next);
-                        if (opposite.is_invalid()) {
-                            if (!allow_open_boundaries || face_neighbors[next.face()][next.side()] >= 0)
-                                goto PLANE_FAILURE;
-                            he = next;
-                            break;
+            do {
+                const HalfEdge he_orig = he;
+                boost::container::small_vector<HalfEdge, 10> he_seen;
+                for (;;) {
+                    const HalfEdge next = next_he(he);
+                    const HalfEdge opposite = opposite_he(next);
+                    if (opposite.is_invalid()) {
+                        if (!m_allow_open_boundaries || m_face_neighbors[next.face][next.side] >= 0) {
+                            borders.clear();
+                            return;
                         }
-                        if (face_to_plane[opposite.face()] != plane_id || opposite == he_orig) {
-                            he = next;
-                            break;
-                        }
-                        if (std::find(he_seen.begin(), he_seen.end(), opposite) != he_seen.end())
-                            goto PLANE_FAILURE;
-                        he_seen.emplace_back(opposite);
-                        he = opposite;
-                    }
-                    
-                    Face_index fi = he.face();
-                    auto face_it = std::lower_bound(facets.begin(), facets.end(), int(fi));
-                    if (face_it == facets.end() || *face_it != int(fi)) // This indicates a broken mesh.
-                        goto PLANE_FAILURE;
-
-                    if (visited[face_it - facets.begin()][he.side()] && he != he_start) {
-                        last_border.resize(1);
+                        he = next;
                         break;
                     }
-                    visited[face_it - facets.begin()][he.side()] = true;
-
-                    last_border.emplace_back(sm.point(sm.source(he)).cast<double>());
-
-                    // In case of broken meshes, this loop might be infinite. Break
-                    // out in case it is clearly going bad.
-                    if (last_border.size() > 3*facets.size()+1)
-                        goto PLANE_FAILURE;
-
-                } while (he != he_start);
-
-                if (last_border.size() == 1)
-                    planes[plane_id].borders.pop_back();
-                else {
-                    assert(last_border.front() == last_border.back());
-                    last_border.pop_back();
+                    if (m_face_to_plane[opposite.face] != plane_id || opposite == he_orig) {
+                        he = next;
+                        break;
+                    }
+                    if (std::find(he_seen.begin(), he_seen.end(), opposite) != he_seen.end()) {
+                        borders.clear();
+                        return;
+                    }
+                    he_seen.emplace_back(opposite);
+                    he = opposite;
                 }
+
+                auto face_it = std::lower_bound(facets.begin(), facets.end(), he.face);
+                if (face_it == facets.end() || *face_it != he.face) {
+                    borders.clear();
+                    return;
+                }
+                if (visited[face_it - facets.begin()][he.side] && he != he_start) {
+                    last_border.resize(1);
+                    break;
+                }
+                visited[face_it - facets.begin()][he.side] = true;
+                last_border.emplace_back(m_its.vertices[source_v(he)].cast<double>());
+
+                if (last_border.size() > 3 * facets.size() + 1) {
+                    borders.clear();
+                    return;
+                }
+            } while (he != he_start);
+
+            if (last_border.size() == 1)
+                borders.pop_back();
+            else {
+                assert(last_border.front() == last_border.back());
+                last_border.pop_back();
             }
         }
-        continue; // There was no failure.
-
-        PLANE_FAILURE:
-            planes[plane_id].borders.clear();
-    }});
-    m_planes.shrink_to_fit();
+    }
 }
 
 
@@ -338,6 +332,7 @@ void MeasuringImpl::extract_features(int plane_idx)
 {
     assert(! m_planes[plane_idx].features_extracted);
 
+    extract_plane_borders(size_t(plane_idx));
     PlaneData& plane = m_planes[plane_idx];
     plane.surface_features.clear();
     const Vec3d& normal = plane.normal;
@@ -501,10 +496,11 @@ void MeasuringImpl::extract_features(int plane_idx)
 
             // We have the circles. Now go around again and pick edges, while jumping over circles.
             if (circles_idxs.empty()) {
-                // Just add all edges.
+                // Just add all edges in consistent loop order, including the closing segment.
+                edges.reserve(border.size());
                 for (int i=1; i<int(border.size()); ++i)
                     edges.emplace_back(SurfaceFeature(SurfaceFeatureType::Edge, border[i-1], border[i]));
-                edges.emplace_back(SurfaceFeature(SurfaceFeatureType::Edge, border[0], border[border.size()-1]));
+                edges.emplace_back(SurfaceFeature(SurfaceFeatureType::Edge, border[border.size()-1], border[0]));
             } else if (circles_idxs.size() > 1 || circles_idxs.front().first != circles_idxs.front().second) {
                 // There is at least one circular segment. Start at its end and add edges until the start of the next one.
                 int i = circles_idxs.front().second;
@@ -521,19 +517,34 @@ void MeasuringImpl::extract_features(int plane_idx)
                 }
             }
 
-            // Merge adjacent edges where needed.
+            // Merge adjacent collinear edges in O(N), including across the loop wrap-around.
             assert(std::all_of(edges.begin(), edges.end(),
                             [](const SurfaceFeature& f) { return f.get_type() == SurfaceFeatureType::Edge; }));
-            for (int i=edges.size()-1; i>=0; --i) {
-                const auto& [first_start, first_end] = edges[i==0 ? edges.size()-1 : i-1].get_edge();
-                const auto& [second_start, second_end] =   edges[i].get_edge();
-
-                if (Slic3r::is_approx(first_end, second_start)
-                    && Slic3r::is_approx((first_end-first_start).normalized().dot((second_end-second_start).normalized()), 1.)) {
-                    // The edges have the same direction and share a point. Merge them.
-                    edges[i==0 ? edges.size()-1 : i-1] = SurfaceFeature(SurfaceFeatureType::Edge, first_start, second_end);
-                    edges.erase(edges.begin() + i);
+            auto can_merge_edges = [](const SurfaceFeature& prev, const SurfaceFeature& curr) {
+                const auto& [first_start, first_end] = prev.get_edge();
+                const auto& [second_start, second_end] = curr.get_edge();
+                return Slic3r::is_approx(first_end, second_start) &&
+                    Slic3r::is_approx((first_end - first_start).normalized().dot((second_end - second_start).normalized()), 1.);
+            };
+            if (edges.size() > 1) {
+                std::vector<SurfaceFeature> merged;
+                merged.reserve(edges.size());
+                for (const SurfaceFeature& edge : edges) {
+                    if (!merged.empty() && can_merge_edges(merged.back(), edge)) {
+                        const auto& [s, _] = merged.back().get_edge();
+                        const auto& [__, e] = edge.get_edge();
+                        merged.back() = SurfaceFeature(SurfaceFeatureType::Edge, s, e);
+                    } else {
+                        merged.push_back(edge);
+                    }
                 }
+                if (merged.size() > 1 && can_merge_edges(merged.back(), merged.front())) {
+                    const auto& [s, _] = merged.back().get_edge();
+                    const auto& [__, e] = merged.front().get_edge();
+                    merged.front() = SurfaceFeature(SurfaceFeatureType::Edge, s, e);
+                    merged.pop_back();
+                }
+                edges = std::move(merged);
             }
 
             // Now move the circles and edges into the feature list for the plane.
@@ -559,7 +570,10 @@ void MeasuringImpl::extract_features(int plane_idx)
             ++counter;
         }
     }
-    cog /= double(counter);
+    if (counter > 0)
+        cog /= double(counter);
+    else
+        cog = m_its.vertices[m_its.indices[plane.facets.front()][0]].cast<double>();
     plane.surface_features.emplace_back(SurfaceFeature(SurfaceFeatureType::Plane,
         plane.normal, cog, std::optional<Vec3d>(), plane_idx + 0.0001));
 
@@ -925,19 +939,10 @@ MeasurementResult get_measurement(const SurfaceFeature& a, const SurfaceFeature&
             const auto [c, radius, n] = f2.get_circle();
             const Eigen::Hyperplane<double, 3> circle_plane(n, c);
             const Vec3d proj = circle_plane.projection(f1.get_point());
-            if (proj.isApprox(c)) {
-                const Vec3d p_on_circle = c + radius * get_orthogonal(n, true);
-                result.distance_strict = std::make_optional(DistAndPoints{ radius, c, p_on_circle });
-            }
-            else {
-                const Eigen::Hyperplane<double, 3> circle_plane(n, c);
-                const Vec3d proj = circle_plane.projection(f1.get_point());
-                const double dist = std::sqrt(std::pow((proj - c).norm() - radius, 2.) +
-                    (f1.get_point() - proj).squaredNorm());
-
-                const Vec3d p_on_circle = c + radius * (proj - c).normalized();
-                result.distance_strict = std::make_optional(DistAndPoints{ dist, f1.get_point(), p_on_circle }); // TODO
-            }
+            const Vec3d radial = proj - c;
+            const Vec3d direction = radial.isZero() ? get_orthogonal(n, true) : Vec3d(radial.normalized());
+            const Vec3d p_on_circle = c + radius * direction;
+            result.distance_strict.emplace((f1.get_point() - p_on_circle).norm(), f1.get_point(), p_on_circle);
     ///////////////////////////////////////////////////////////////////////////
         } else if (f2.get_type() == SurfaceFeatureType::Plane) {
             const auto [idx, normal, pt] = f2.get_plane();
@@ -975,6 +980,21 @@ MeasurementResult get_measurement(const SurfaceFeature& a, const SurfaceFeature&
             add_point_edge_distance(e1.second, e2);
             add_point_edge_distance(e2.first, e1);
             add_point_edge_distance(e2.second, e1);
+            // For crossing or skew edges both closest points may lie in the interiors.
+            const Vec3d u = e1.second - e1.first;
+            const Vec3d v = e2.second - e2.first;
+            const Vec3d cross = u.cross(v);
+            const double denom = cross.squaredNorm();
+            if (denom > std::numeric_limits<double>::epsilon() * u.squaredNorm() * v.squaredNorm()) {
+                const Vec3d delta = e2.first - e1.first;
+                const double s = delta.cross(v).dot(cross) / denom;
+                const double t = delta.cross(u).dot(cross) / denom;
+                if (s > 0. && s < 1. && t > 0. && t < 1.) {
+                    const Vec3d p = e1.first + s * u;
+                    const Vec3d q = e2.first + t * v;
+                    distances.emplace_back((q - p).norm(), p, q);
+                }
+            }
             auto it = std::min_element(distances.begin(), distances.end(),
                 [](const DistAndPoints& item1, const DistAndPoints& item2) {
                     return item1.dist < item2.dist;
@@ -1202,7 +1222,7 @@ MeasurementResult get_measurement(const SurfaceFeature& a, const SurfaceFeature&
             else {
                 ClosestInfo& info = candidates[0];
             
-                double N0dD = n0.dot(D);
+                const double N0dD = n0.dot(D);
                 const Vec3d normProj = N0dD * n0;
                 const Vec3d compProj = D - normProj;
                 Vec3d U = compProj;
@@ -1260,10 +1280,12 @@ MeasurementResult get_measurement(const SurfaceFeature& a, const SurfaceFeature&
                         }
                     }
                     else {
-                        distance = (c1 - c0).norm();
-                        info.circle0Closest = c0;
-                        info.circle1Closest = c1;
-                        N0dD = 0.0;
+                        // The projected rims intersect. Only their axial separation remains.
+                        const double x = (d * d + (r0 - r1) * (r0 + r1)) / (2. * d);
+                        const double y = std::sqrt(std::max(0., r0 * r0 - x * x));
+                        distance = 0.;
+                        info.circle0Closest = c0 + x * U + y * n0.cross(U);
+                        info.circle1Closest = info.circle0Closest + normProj;
                     }
                 }
 

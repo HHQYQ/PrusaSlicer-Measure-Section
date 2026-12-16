@@ -246,9 +246,11 @@ void GLGizmoTransparency::pick_face(const Vec2d &mouse)
             cache.regions = std::make_unique<VT::Regions>(cache.mesh->its);
         facets = cache.regions->face(cache.mesh->its, seed);
     } else {
-        if (!cache.checked_holes) {
+        const Eigen::Matrix3d instance_linear = best->world_matrix().linear();
+        if (!cache.checked_holes || !cache.holes_linear.isApprox(instance_linear, 1e-12)) {
             cache.checked_holes = true;
-            cache.holes = MeshEdgeFinish::analyze(cache.mesh->its, Eigen::Matrix3d::Identity(), [] { return false; });
+            cache.holes_linear = instance_linear;
+            cache.holes = MeshEdgeFinish::analyze(cache.mesh->its, instance_linear, [] { return false; });
         }
         if (cache.holes && seed < cache.holes->face_patch.size()) {
             const auto &patches = cache.holes->face_patch;

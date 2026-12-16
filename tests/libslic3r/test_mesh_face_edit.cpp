@@ -221,6 +221,8 @@ void hole_cases(const std::filesystem::path &directory)
     }
 }
 
+void subdivide(indexed_triangle_set &mesh, int rounds);
+
 void planar_cases(const std::filesystem::path &directory)
 {
     const auto original = boss();
@@ -238,6 +240,20 @@ void planar_cases(const std::filesystem::path &directory)
     result = edit(*a, r, run);
     check(result.error == Error::None, "negative offset");
     near(7., top(result.mesh), "negative cap offset");
+
+    auto distant = original;
+    for (auto &vertex : distant.vertices)
+        vertex.z() += 10000000.f;
+    const auto distant_analysis = prepare(distant);
+    Request small_move;
+    small_move.patches = {planar(*distant_analysis, Vec3::UnitZ(), 10000008.)};
+    small_move.value = .25;
+    check(edit(*distant_analysis, small_move, run).error == Error::Precision, "reject a displacement lost to float rounding");
+    small_move.value = 1.;
+    const auto exact_move = edit(*distant_analysis, small_move, run);
+    check(exact_move.error == Error::None, "representable offset far from the origin");
+    near(10000009., top(exact_move.mesh), "stored offset far from the origin");
+
     r.operation = Operation::Align;
     r.reference_patch = bottom;
     r.value = 12.;
@@ -341,6 +357,41 @@ void planar_cases(const std::filesystem::path &directory)
             near(std::abs(p.x()) > 9.5 ? 9. + displacement : 10. + displacement, p.z(), "preserve chamfer width and angle");
         }
     }
+
+    subdivide(chamfered, 1);
+    const auto refined = prepare(chamfered);
+    const int refined_top = planar(*refined, Vec3::UnitZ(), 10.);
+    check(attached_chamfers(*refined, refined_top).size() == 4, "subdivided bevel seams are still straight");
+    r.patches = {refined_top};
+    r.value = 2.;
+    result = edit(*refined, r, run);
+    check(result.error == Error::None, "move subdivided chamfers with the top face");
+    near(12., top(result.mesh), "raised subdivided plate");
+    for (const auto &v : result.mesh.vertices) {
+        const double extent = std::max(std::abs(v.x()), std::abs(v.y()));
+        if (extent >= 9. && v.z() > 8.)
+            near(21., extent + v.z(), "preserve the 1 mm bevel after subdivision");
+    }
+    r.operation = Operation::Align;
+    r.reference_patch = planar(*refined, -Vec3::UnitZ(), 0.);
+    r.value = 12.;
+    const auto aligned = edit(*refined, r, run);
+    check(aligned.error == Error::None && aligned.mesh.vertices == result.mesh.vertices,
+        "alignment carries the same subdivided bevel as an equivalent offset");
+
+    // Rotating a subdivided planar face with sloped neighbors must keep seam subdivisions ordered.
+    auto subdivided_wedge = wedge;
+    subdivide(subdivided_wedge, 2);
+    const auto refined_wedge = prepare(subdivided_wedge);
+    const int wedge_top = planar(*refined_wedge, Vec3::UnitZ(), 10.);
+    Request rot_req;
+    rot_req.operation = Operation::Rotate;
+    rot_req.patches = {wedge_top};
+    const auto &wedge_pivot = refined_wedge->patches[wedge_top].loops.front().front();
+    rot_req.edge = std::array{wedge_pivot.from, wedge_pivot.to};
+    rot_req.value = 12.;
+    check(edit(*refined_wedge, rot_req, run).error == Error::None,
+        "rotate subdivided face on sloped walls without seam folding");
 }
 void subdivide(indexed_triangle_set &mesh, int rounds)
 {
@@ -369,24 +420,29 @@ void subdivide(indexed_triangle_set &mesh, int rounds)
     }
 }
 
-indexed_triangle_set dense_base()
+void refine_quad(indexed_triangle_set &mesh, size_t first)
 {
-    auto mesh = boss();
-    decltype(mesh.indices) bottom{mesh.indices[24], mesh.indices[25]};
-    mesh.indices.erase(mesh.indices.begin() + 24, mesh.indices.begin() + 26);
+    decltype(mesh.indices) region{mesh.indices[first], mesh.indices[first + 1]};
+    mesh.indices.erase(mesh.indices.begin() + first, mesh.indices.begin() + first + 2);
     for (int round = 0; round < 8; ++round) {
         decltype(mesh.indices) refined;
-        refined.reserve(bottom.size() * 3);
-        for (const auto &face : bottom) {
+        refined.reserve(region.size() * 3);
+        for (const auto &face : region) {
             const int center = int(mesh.vertices.size());
             const Slic3r::Vec3f point = (mesh.vertices[face[0]] + mesh.vertices[face[1]] + mesh.vertices[face[2]]) / 3.f;
             mesh.vertices.push_back(point);
             for (int i = 0; i < 3; ++i)
                 refined.emplace_back(face[i], face[(i + 1) % 3], center);
         }
-        bottom.swap(refined);
+        region.swap(refined);
     }
-    mesh.indices.insert(mesh.indices.end(), bottom.begin(), bottom.end());
+    mesh.indices.insert(mesh.indices.end(), region.begin(), region.end());
+}
+
+indexed_triangle_set dense_base()
+{
+    auto mesh = boss();
+    refine_quad(mesh, 24);
     return mesh;
 }
 
@@ -407,6 +463,26 @@ void cached_validation_cases()
         if (actual.error == Error::None) {
             check(actual.mesh.indices == reference.mesh.indices, "identical indices after local validation");
             check(actual.mesh.vertices == reference.mesh.vertices, "identical positions after local validation");
+        }
+    }
+
+    // Lower the blind hole floor through the base without folding any wall triangles.
+    // Refining a distant side keeps this edit small enough to use the local check.
+    auto blind = plate({{10.f, 2.5f}, {2.f, 2.5f}}, false);
+    refine_quad(blind, 0);
+    const auto cached_hole = prepare(blind);
+    const auto full_hole = prepare(blind);
+    full_hole->validation_cache.reset();
+    edit_request.patches = {planar(*cached_hole, Vec3::UnitZ(), 2.)};
+    for (const double amount : {-3., 1., -4., -.5, 1., -2., 2.}) {
+        edit_request.value = amount;
+        const auto reference = edit(*full_hole, edit_request, run);
+        const auto actual = edit(*cached_hole, edit_request, run);
+        check(reference.error == actual.error, "cached and full validation agree after crossing the base");
+        check(actual.error == (amount <= -2. ? Error::OffsetIntersection : Error::None), "reject a pierced blind hole");
+        if (actual.error == Error::None) {
+            check(actual.mesh.indices == reference.mesh.indices, "unchanged topology after a rejected preview");
+            check(actual.mesh.vertices == reference.mesh.vertices, "restore cached positions after a rejected preview");
         }
     }
 }
