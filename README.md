@@ -4,18 +4,20 @@
 
 ## Windows x64 下载
 
-**当前正式版为 2.9.7.14**。从 2.9.7.13 覆盖安装可保留打印机预设。使用便携版时，解压后运行 `prusa-slicer.exe`。应用内更新提示链接到本项目的 GitHub Releases。
+**当前正式版为 1.0.0（基于 PrusaSlicer 2.9.7，PE 文件版本 1.0.0.0）**。覆盖安装可保留打印机预设。使用便携版时，解压后运行 `prusa-slicer.exe`。已移除启动自动检查应用更新，可按需手动检查本项目 GitHub Releases。
 
-- [Windows x64 安装包](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v2.9.7.14-three-point-circle/PrusaSlicer-2.9.7.14-Three-Point-Circle-x64-Setup.exe)
-- [便携版 ZIP](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v2.9.7.14-three-point-circle/PrusaSlicer-2.9.7.14-Portable.zip)
-- [正式发布说明、对应源码和 SHA-256 校验](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/tag/v2.9.7.14-three-point-circle)
+- [Windows x64 安装包](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v1.0.0.0/PrusaSlicer-1.0.0.0-Three-Point-Circle-x64-Setup.exe)
+- [便携版 ZIP](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v1.0.0.0/PrusaSlicer-1.0.0.0-Portable.zip)
+- [正式发布说明、对应源码和 SHA-256 校验](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/tag/v1.0.0.0)
 - [最近一次已发布的正式版](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/latest)
 
-## 2.9.7.14 更新内容
+## 1.0.0 更新内容
 
-- **测量**修正了点到圆边、两条空间线段和两个平行圆之间的最短距离，改善了长直边的识别。
-- **面编辑**改进了细分网格的偏移和旋转，移孔时会跳过沿孔轴的侧棱。面编辑、倒角和圆角会复用网格校验数据，加快重复预览。
-- **透明度**改进了缩放或镜像后的孔壁拾取，替换或重载模型时保留体级透明度。
+- **独立版本号与界面统一**：采用独立主版本号 `1.0.0`（PE `1.0.0.0`），启动画面、标题栏、“关于”、“系统信息”及文件属性统一标注基于 PrusaSlicer `2.9.7`；内部预设兼容版本保持 `2.9.7`。
+- **独立孔编辑入口**：新增左侧工具栏「孔编辑」工具，支持批量改孔径（目标直径 / ΔØ 偏置）、平行批量移孔（保持孔心距）以及逐孔核对与排除。
+- **贴床底边倒角优化**：「一键选贴床底边」支持任意 N 边闭合平面直边轮廓并显著加快预览；「包含底孔口」默认不勾选，避免浅边孔口限制默认 0.4 mm 倒角。
+- **圆角直接测量与倒角识别测量**：圆测量支持不剖切直接点击圆角曲面中段并修复偏置网格拟合误差；新增「倒角测量」模式，自动识别直边倒角与圆孔/外圆锥面倒角。
+- **自动识圆与更新策略**：倒角/圆角工具新增「自动识圆」模式；移除启动自动检查应用更新，仅保留手动检查。
 
 ## 主要功能
 
