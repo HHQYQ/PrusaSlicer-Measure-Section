@@ -30037,3 +30037,132 @@ msgstr "三点取圆"
 
 msgid "Undo last circle pick"
 msgstr "撤销上次取圆"
+
+msgid "Single hole"
+msgstr "单孔"
+
+msgid "Parallel matches"
+msgstr "同向同规格"
+
+msgid "All directions"
+msgstr "全向同规格"
+
+msgid "Selected holes: %d / %d"
+msgstr "已选孔数：%d / %d"
+
+msgid "Skipped openings: %d coarse, %d irregular"
+msgstr "跳过孔口：粗网格 %d，不规则 %d"
+
+msgid "Review matching holes"
+msgstr "逐孔核对与排除"
+
+msgid "Diameter offset (ΔØ)"
+msgstr "直径偏置 (ΔØ)"
+
+msgid "Select bed edges"
+msgstr "一键选贴床底边"
+
+msgid "Include hole rims"
+msgstr "包含底孔口"
+
+msgid "Place a flat face on the bed at Z = 0."
+msgstr "请将平面贴合热床（Z = 0）。"
+
+msgid "Skipped: %d coarse, %d non-circular, %d too small"
+msgstr "已跳过：粗网格 %d，非圆形 %d，余量不足 %d"
+
+msgid "Print preset: elephant foot %.3f mm, XY %+.3f mm"
+msgstr "打印预设：象脚补偿 %.3f mm，XY 补偿 %+.3f mm"
+
+msgid "Nominal inset at Z=0 with chamfer: %+.3f mm per side"
+msgstr "叠加倒角后 Z=0 名义单侧内缩 %+.3f mm"
+
+msgid "Reference hole: %d sides, estimated inscribed Ø %.4f %s"
+msgstr "基准孔：%d 边，估算内切净空 Ø %.4f %s"
+
+msgid "Auto circle"
+msgstr "自动识圆"
+
+msgid "Outer rim Ø %.3f mm"
+msgstr "外圆 Ø %.3f mm"
+
+msgid "Hole rim Ø %.3f mm"
+msgstr "孔口 Ø %.3f mm"
+
+msgid "Click a circular edge to select the entire rim."
+msgstr "悬停查看直径，单击圆边选中整圈。"
+
+msgid "No supported straight or circular edges were found."
+msgstr "未找到可加工的直边或圆边。"
+
+msgid "Pick points on the same straight or circular edge."
+msgstr "请在同一直边或圆边上取点。"
+
+msgid "Hole Edit"
+msgstr "孔编辑"
+
+msgid "Move selected parallel holes together, keeping their spacing."
+msgstr "选中孔一起平移，保持原有孔间距。"
+
+msgid "Auto-detect circles and fillet arcs"
+msgstr "自动识别整圆和圆角弧"
+
+msgid "Click the middle of a rounded surface to measure its fillet, or click a circular edge. If no circle appears, section through the axis and pick the arc on the filled cut."
+msgstr "点击圆角曲面中段可直接测圆角，或点击圆边测整圆。若未出现拟合圆，请沿轴线剖切后点击橙色剖面上的圆弧。"
+
+msgid "Section radius. An offset or oblique cut can change the result. For a round hole, cut through its axis."
+msgstr "此为剖面半径；偏心或斜切会改变读数。测量圆孔圆角请通过其轴线剖切。"
+
+msgid "Fitted to the mesh. Tessellation can affect the measured radius."
+msgstr "基于网格拟合，三角化精度会影响测量半径。"
+
+msgid "Chamfer measurement"
+msgstr "倒角测量"
+
+msgid "Hover over a flat bevel or conical hole chamfer face and click to lock its dimensions."
+msgstr "将鼠标悬停在直边倒角斜面或圆孔倒角锥面上，单击即可锁定尺寸。"
+
+msgid "No chamfer face was detected here. Use Circle measurement for rounded fillets."
+msgstr "此处未检测到倒角面。圆角请切换至“圆测量”。"
+
+msgid "Conical chamfer"
+msgstr "圆锥倒角（孔口/外圆）"
+
+msgid "Outer diameter"
+msgstr "外径"
+
+msgid "Inner diameter"
+msgstr "内径"
+
+msgid "Radial setback"
+msgstr "径向退让"
+
+msgid "Axial depth"
+msgstr "轴向深度"
+
+msgid "Slant width"
+msgstr "斜面宽度"
+
+msgid "Angle to face"
+msgstr "与端面夹角"
+
+msgid "Included cone angle"
+msgstr "锥角（夹角）"
+
+msgid "Setback A"
+msgstr "侧边 A 退让"
+
+msgid "Setback B"
+msgstr "侧边 B 退让"
+
+msgid "Angle A / B"
+msgstr "夹角 A / B"
+
+msgid "Corner angle"
+msgstr "相邻面夹角"
+
+msgid "Edge length"
+msgstr "倒角长度"
+
+msgid "based on PrusaSlicer"
+msgstr "基于 PrusaSlicer"

@@ -1,5 +1,6 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
 #include "MeshEdgeFinish.hpp"
+#include "MeshFaceEdit.hpp"
 #include "AABBTreeIndirect.hpp"
 
 #include <CGAL/AABB_face_graph_triangle_primitive.h>
@@ -22,6 +23,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -72,31 +74,41 @@ using Vertex = ExactMesh::Vertex_index;
 using Tree = CGAL::AABB_tree<CGAL::AABB_traits<Kernel, CGAL::AABB_face_graph_triangle_primitive<ExactMesh>>>;
 namespace PMP = CGAL::Polygon_mesh_processing;
 using CutFaces = ExactMesh::Property_map<Face, bool>;
+using SourceFacets = ExactMesh::Property_map<Face, uint32_t>;
 constexpr char cut_property[] = "f:edge_finish_cut";
+constexpr char source_property[] = "f:edge_finish_src";
 
 struct CutVisitor : PMP::Corefinement::Default_visitor<ExactMesh> {
     const ExactMesh &cutter;
     CutFaces input, tool, output;
+    SourceFacets input_src, tool_src, output_src;
     bool splitting_cut_face = false;
+    uint32_t splitting_src_face = UINT32_MAX;
 
-    CutVisitor(const ExactMesh &cutter, CutFaces input, CutFaces tool, CutFaces output)
-        : cutter(cutter), input(input), tool(tool), output(output) {}
+    CutVisitor(const ExactMesh &cutter, CutFaces input, CutFaces tool, CutFaces output,
+        SourceFacets input_src, SourceFacets tool_src, SourceFacets output_src)
+        : cutter(cutter), input(input), tool(tool), output(output),
+          input_src(input_src), tool_src(tool_src), output_src(output_src) {}
 
     CutFaces &tags(const ExactMesh &mesh) { return &mesh == &cutter ? tool : input; }
+    SourceFacets &sources(const ExactMesh &mesh) { return &mesh == &cutter ? tool_src : input_src; }
 
     void before_subface_creations(Face old_face, ExactMesh &mesh)
     {
         splitting_cut_face = tags(mesh)[old_face];
+        splitting_src_face = sources(mesh)[old_face];
     }
 
     void after_subface_created(Face new_face, ExactMesh &mesh)
     {
         tags(mesh)[new_face] = splitting_cut_face;
+        sources(mesh)[new_face] = splitting_src_face;
     }
 
     void after_face_copy(Face old_face, const ExactMesh &mesh, Face new_face, ExactMesh &)
     {
         output[new_face] = tags(mesh)[old_face];
+        output_src[new_face] = sources(mesh)[old_face];
     }
 };
 
@@ -1051,24 +1063,61 @@ ExactMesh tagged_cutter(const Surface &surface, const std::pair<size_t, size_t> 
     ExactMesh cutter = make_mesh(surface.vertices, surface.indices);
     if (cutter.number_of_faces() != 0) {
         auto tags = cutter.add_property_map<Face, bool>(cut_property, false).first;
+        cutter.add_property_map<Face, uint32_t>(source_property, UINT32_MAX);
         for (size_t f = profile_faces.first; f < profile_faces.second; ++f)
             tags[Face(static_cast<ExactMesh::size_type>(f))] = true;
     }
     return cutter;
 }
 
-bool subtract(ExactMesh &body, ExactMesh &tool, ExactMesh &out)
+void append_cutter_mesh(ExactMesh &dst, const ExactMesh &src)
 {
-    const auto body_tags = body.add_property_map<Face, bool>(cut_property, false).first;
-    const auto tool_tags = tool.property_map<Face, bool>(cut_property).first;
-    const auto out_tags = out.add_property_map<Face, bool>(cut_property, false).first;
-    CutVisitor visitor(tool, body_tags, tool_tags, out_tags);
-    return PMP::corefine_and_compute_difference(body, tool, out, CGAL::parameters::visitor(visitor));
+    auto dst_cut = dst.add_property_map<Face, bool>(cut_property, false).first;
+    auto dst_src = dst.add_property_map<Face, uint32_t>(source_property, UINT32_MAX).first;
+    const auto [src_cut, has_cut] = src.property_map<Face, bool>(cut_property);
+    std::vector<Vertex> vmap(src.num_vertices(), ExactMesh::null_vertex());
+    for (Vertex v : src.vertices())
+        vmap[v.idx()] = dst.add_vertex(src.point(v));
+    for (Face f : src.faces()) {
+        const auto he = src.halfedge(f);
+        const Face nf = dst.add_face(
+            vmap[src.source(he).idx()],
+            vmap[src.target(he).idx()],
+            vmap[src.target(src.next(he)).idx()]);
+        if (nf != ExactMesh::null_face()) {
+            dst_cut[nf] = has_cut ? src_cut[f] : false;
+            dst_src[nf] = UINT32_MAX;
+        }
+    }
 }
 
 Kernel::Iso_cuboid_3 expanded_box(const CGAL::Bbox_3 &b, double d)
 {
     return {Point(b.xmin() - d, b.ymin() - d, b.zmin() - d), Point(b.xmax() + d, b.ymax() + d, b.zmax() + d)};
+}
+
+CGAL::Bbox_3 expanded_mesh_bbox(const ExactMesh &mesh, double d)
+{
+    auto vit = mesh.vertices().begin();
+    const auto vend = mesh.vertices().end();
+    if (vit == vend)
+        return {};
+    CGAL::Bbox_3 box = mesh.point(*vit).bbox();
+    for (++vit; vit != vend; ++vit)
+        box += mesh.point(*vit).bbox();
+    return expanded_box(box, d).bbox();
+}
+
+bool subtract(ExactMesh &body, ExactMesh &tool, ExactMesh &out)
+{
+    const auto body_tags = body.add_property_map<Face, bool>(cut_property, false).first;
+    const auto tool_tags = tool.add_property_map<Face, bool>(cut_property, false).first;
+    const auto out_tags = out.add_property_map<Face, bool>(cut_property, false).first;
+    const auto body_src = body.add_property_map<Face, uint32_t>(source_property, UINT32_MAX).first;
+    const auto tool_src = tool.add_property_map<Face, uint32_t>(source_property, UINT32_MAX).first;
+    const auto out_src = out.add_property_map<Face, uint32_t>(source_property, UINT32_MAX).first;
+    CutVisitor visitor(tool, body_tags, tool_tags, out_tags, body_src, tool_src, out_src);
+    return PMP::corefine_and_compute_difference(body, tool, out, CGAL::parameters::visitor(visitor));
 }
 
 bool near_triangles(const Triangle &a, const Triangle &b, const Kernel::FT &distance_sq)
@@ -1183,7 +1232,8 @@ std::array<uint32_t, 3> float_bits_key(const stl_vertex &v)
     return bits;
 }
 
-indexed_triangle_set store_mesh(const Analysis &a, const ExactMesh &mesh, CutFaces tags, std::vector<bool> &cut_faces)
+indexed_triangle_set store_mesh(const Analysis &a, const ExactMesh &mesh, CutFaces tags,
+    const SourceFacets *src_tags, std::vector<bool> &cut_faces, std::vector<uint32_t> &source_facets)
 {
     indexed_triangle_set result;
     result.vertices.reserve(mesh.number_of_vertices());
@@ -1204,13 +1254,17 @@ indexed_triangle_set store_mesh(const Analysis &a, const ExactMesh &mesh, CutFac
             result.vertices.push_back(local);
         index[v.idx()] = it->second;
     }
+    const uint32_t num_orig_facets = static_cast<uint32_t>(a.mesh.indices.size());
     for (Face f : mesh.faces()) {
         const auto he = mesh.halfedge(f);
         const int i0 = index[mesh.source(he).idx()], i1 = index[mesh.target(he).idx()], i2 = index[mesh.target(mesh.next(he)).idx()];
         // Two exact intersections may round to the same stored coordinate.
         if (i0 != i1 && i1 != i2 && i0 != i2) {
             result.indices.emplace_back(i0, i1, i2);
-            cut_faces.push_back(tags[f]);
+            const bool is_cut = tags[f];
+            cut_faces.push_back(is_cut);
+            const uint32_t sf = (!is_cut && src_tags) ? (*src_tags)[f] : UINT32_MAX;
+            source_facets.push_back(sf < num_orig_facets ? sf : UINT32_MAX);
         }
     }
     return result;
@@ -1242,62 +1296,140 @@ bool valid_cutter_body(ExactMesh &mesh, int64_t euler)
     return valid_surface_exact(mesh, euler) && PMP::volume(mesh) > 0 && !PMP::does_self_intersect(mesh);
 }
 
+bool workspace_frame_triangles_valid(const indexed_triangle_set &stored, const Eigen::Matrix3d &metric,
+    const Vec3 &origin, bool check_positive_volume)
+{
+    if (stored.vertices.size() < 4 || stored.indices.size() < 4)
+        return false;
+    std::vector<Vec3> work_verts;
+    work_verts.reserve(stored.vertices.size());
+    for (const stl_vertex &v : stored.vertices) {
+        const Vec3 p = metric * (v.cast<double>() - origin);
+        if (!p.allFinite())
+            return false;
+        work_verts.push_back(p);
+    }
+    double vol6 = 0.;
+    for (const auto &f : stored.indices) {
+        const Vec3 &p0 = work_verts[f[0]], &p1 = work_verts[f[1]], &p2 = work_verts[f[2]];
+        const Vec3 cross = (p1 - p0).cross(p2 - p0);
+        if (!cross.allFinite() || cross.squaredNorm() <= 0.)
+            return false;
+        if (check_positive_volume)
+            vol6 += p0.dot(p1.cross(p2));
+    }
+    return !check_positive_volume || (std::isfinite(vol6) && vol6 > 0.);
+}
+
+bool all_workspace_triangles_valid(const Analysis &a, const indexed_triangle_set &stored)
+{
+    if (stored.vertices.empty() || stored.indices.empty())
+        return false;
+    const Eigen::Matrix3d to_work = a.from_work.inverse();
+    if (!to_work.allFinite())
+        return false;
+    if (!workspace_frame_triangles_valid(stored, to_work, a.local_origin, true))
+        return false;
+    const Vec3 new_origin = stored.vertices.front().cast<double>();
+    if ((new_origin - a.local_origin).squaredNorm() > 0. &&
+        !workspace_frame_triangles_valid(stored, to_work, new_origin, true))
+        return false;
+    if ((to_work - Eigen::Matrix3d::Identity()).squaredNorm() > 1e-24 &&
+        !workspace_frame_triangles_valid(stored, Eigen::Matrix3d::Identity(), new_origin, true))
+        return false;
+    return true;
+}
+
 Result store_checked(const Analysis &a, const ExactMesh &mesh, bool thin, size_t edge)
 {
     std::vector<bool> cut_faces;
+    std::vector<uint32_t> source_facets;
     cut_faces.reserve(mesh.number_of_faces());
-    indexed_triangle_set stored = store_mesh(a, mesh, mesh.property_map<Face, bool>(cut_property).first, cut_faces);
-    if (!fast_valid_mesh_full(stored.vertices, stored.indices, a.euler))
+    source_facets.reserve(mesh.number_of_faces());
+    const auto [src_map, has_src] = mesh.property_map<Face, uint32_t>(source_property);
+    indexed_triangle_set stored = store_mesh(
+        a, mesh, mesh.property_map<Face, bool>(cut_property).first,
+        has_src ? &src_map : nullptr, cut_faces, source_facets);
+    if (!fast_valid_mesh_full(stored.vertices, stored.indices, a.euler) ||
+        !all_workspace_triangles_valid(a, stored))
         return {{}, Error::BooleanFailed, edge};
-    return {std::move(stored), Error::None, 0, thin, {}, std::move(cut_faces)};
+    return {std::move(stored), Error::None, 0, thin, {}, std::move(cut_faces), std::move(source_facets)};
 }
 
 Result store_result(const Analysis &a, const ExactMesh &mesh, bool thin, size_t edge, const Cancelled &cancelled)
 {
     Result stored = store_checked(a, mesh, thin, edge);
-    if (stored.error == Error::None)
-        return stored;
+    // Tiny cut edges can survive the first float conversion but collapse on a
+    // subsequent bore resize. Prefer a checked simplification in that case too.
 
-    // Float rounding can fold a needle triangle at the end of a newly machined face.
-    // Retry after collapsing only sub-tolerance edges on the cut, preserving every input vertex.
-    ExactMesh repaired = mesh;
-    const auto tags = repaired.property_map<Face, bool>(cut_property).first;
-    using MeshEdge = ExactMesh::Edge_index;
-    std::vector<MeshEdge> short_edges;
-    const Kernel::FT max_length_sq = (a.tolerance / 8.) * (a.tolerance / 8.);
-    for (MeshEdge e : repaired.edges()) {
-        const auto h = repaired.halfedge(e);
-        if ((tags[repaired.face(h)] || tags[repaired.face(repaired.opposite(h))]) &&
-            CGAL::squared_distance(repaired.point(repaired.source(h)), repaired.point(repaired.target(h))) <= max_length_sq)
-            short_edges.push_back(e);
-    }
-    if (short_edges.empty())
-        return stored;
     std::set<std::array<double, 3>> original;
     for (const Vec3 &v : a.mesh.vertices)
         original.insert({v.x(), v.y(), v.z()});
-    auto input_vertex = [&](Vertex v) {
-        const Point &p = repaired.point(v);
-        return original.count({CGAL::to_double(p.x()), CGAL::to_double(p.y()), CGAL::to_double(p.z())}) != 0;
-    };
-    std::set<Vertex> moved;
-    for (MeshEdge e : short_edges) {
+
+    // Float rounding can fold a needle triangle at the end of a newly machined face or where
+    // a cut edge meets an existing vertex within sub-tolerance distance. Retry after collapsing
+    // only sub-tolerance cut edges while keeping every input vertex strictly fixed in place.
+    for (double max_len : {a.tolerance / 2., a.tolerance / 8.}) {
         if (cancelled())
             return {{}, Error::Cancelled};
-        if (repaired.is_removed(e))
+        ExactMesh repaired = mesh;
+        auto input_vertex = [&](Vertex v) {
+            const Point &p = repaired.point(v);
+            return original.count({CGAL::to_double(p.x()), CGAL::to_double(p.y()), CGAL::to_double(p.z())}) != 0;
+        };
+        using MeshEdge = ExactMesh::Edge_index;
+        std::vector<MeshEdge> short_edges;
+        const Kernel::FT max_length_sq = max_len * max_len;
+        for (MeshEdge e : repaired.edges()) {
+            const auto h = repaired.halfedge(e);
+            const Vertex u = repaired.source(h), v = repaired.target(h);
+            const bool in_u = input_vertex(u), in_v = input_vertex(v);
+            if (in_u && in_v)
+                continue;
+            if (CGAL::squared_distance(repaired.point(u), repaired.point(v)) <= max_length_sq)
+                short_edges.push_back(e);
+        }
+        if (short_edges.empty())
             continue;
-        const auto h = repaired.halfedge(e);
-        const Vertex u = repaired.source(h), v = repaired.target(h);
-        if (moved.count(u) || moved.count(v) || input_vertex(u) || input_vertex(v) ||
-            CGAL::squared_distance(repaired.point(u), repaired.point(v)) > max_length_sq ||
-            !CGAL::Euler::does_satisfy_link_condition(e, repaired))
+
+        std::set<Vertex> moved;
+        bool collapsed_any = false;
+        for (MeshEdge e : short_edges) {
+            if (cancelled())
+                return {{}, Error::Cancelled};
+            if (repaired.is_removed(e))
+                continue;
+            const auto h = repaired.halfedge(e);
+            const Vertex u = repaired.source(h), v = repaired.target(h);
+            const bool in_u = input_vertex(u), in_v = input_vertex(v);
+            if (in_u && in_v)
+                continue;
+            if (CGAL::squared_distance(repaired.point(u), repaired.point(v)) > max_length_sq)
+                continue;
+            if (in_u != in_v) {
+                const Vertex v_in  = in_u ? u : v;
+                const Vertex v_cut = in_u ? v : u;
+                if (moved.count(v_cut) || !CGAL::Euler::does_satisfy_link_condition(e, repaired))
+                    continue;
+                const Point fixed_pt = repaired.point(v_in);
+                const Vertex survivor = CGAL::Euler::collapse_edge(e, repaired);
+                repaired.point(survivor) = fixed_pt;
+                collapsed_any = true;
+            } else {
+                if (moved.count(u) || moved.count(v) || !CGAL::Euler::does_satisfy_link_condition(e, repaired))
+                    continue;
+                // Never move a non-input survivor a second time, so each vertex displacement stays bounded.
+                moved.insert(CGAL::Euler::collapse_edge(e, repaired));
+                collapsed_any = true;
+            }
+        }
+        if (!collapsed_any || !valid_surface_exact(repaired, a.euler) || PMP::volume(repaired) <= 0)
             continue;
-        // Never move a survivor a second time, so each vertex displacement stays bounded.
-        moved.insert(CGAL::Euler::collapse_edge(e, repaired));
+        Result candidate = store_checked(a, repaired, thin, edge);
+        if (candidate.error == Error::None)
+            return candidate;
     }
-    if (moved.empty() || !valid_surface_exact(repaired, a.euler) || PMP::volume(repaired) <= 0)
-        return stored;
-    return store_checked(a, repaired, thin, edge);
+    return stored;
 }
 } // namespace
 
@@ -1776,8 +1908,56 @@ Result finish(const Analysis &a, const std::vector<size_t> &edges, Operation ope
             work_bvh = &a.validation_cache->work_bounds;
         }
 
+        auto is_closed_planar_chamfer_loop = [&]() -> bool {
+            if (operation != Operation::Chamfer || edges.size() < 3 || limit.planar_joints.size() != edges.size())
+                return false;
+            if (std::any_of(edges.begin(), edges.end(), [&](size_t id) { return a.edges[id].kind != Kind::Straight; }))
+                return false;
+            std::unordered_map<size_t, size_t> slot;
+            slot.reserve(edges.size() * 2);
+            for (size_t i = 0; i < edges.size(); ++i)
+                slot.emplace(edges[i], i);
+            std::vector<std::vector<size_t>> adj(edges.size());
+            for (const auto &[ea, eb] : limit.planar_joints) {
+                const auto ia = slot.find(ea), ib = slot.find(eb);
+                if (ia == slot.end() || ib == slot.end() || ia->second == ib->second)
+                    return false;
+                adj[ia->second].push_back(ib->second);
+                adj[ib->second].push_back(ia->second);
+            }
+            if (std::any_of(adj.begin(), adj.end(), [](const auto &nb) { return nb.size() != 2; }))
+                return false;
+            std::vector<uint8_t> seen(edges.size(), 0);
+            std::vector<size_t> stack{0};
+            seen[0] = 1;
+            size_t count = 1;
+            while (!stack.empty()) {
+                const size_t u = stack.back();
+                stack.pop_back();
+                for (size_t v : adj[u])
+                    if (!seen[v]) {
+                        seen[v] = 1;
+                        ++count;
+                        stack.push_back(v);
+                    }
+            }
+            if (count != edges.size())
+                return false;
+            return edges.size() != 4 ||
+                std::any_of(edges.begin(), edges.end(), [&](size_t id) { return std::abs(std::cos(a.edges[id].angle)) > 1e-6; });
+        };
+
+        if (is_closed_planar_chamfer_loop()) {
+            if (auto result = MeshFaceEdit::chamfer_planar_loop(a, edges, size, cancelled))
+                return std::move(*result);
+        }
+
         std::vector<ExactMesh> cutters;
+        std::vector<CGAL::Bbox_3> cutter_boxes;
         std::vector<bool> possible_thin;
+        cutters.reserve(edges.size());
+        cutter_boxes.reserve(edges.size());
+        possible_thin.reserve(edges.size());
         for (size_t id : edges) {
             active = id;
             if (cancelled())
@@ -1785,18 +1965,25 @@ Result finish(const Analysis &a, const std::vector<size_t> &edges, Operation ope
             std::pair<size_t, size_t> profile_faces;
             const Surface surface = make_cutter(a, id, operation, size, profile_faces);
             ExactMesh cutter = tagged_cutter(surface, profile_faces);
-            if (!valid_cutter_body(cutter, 2))
+            if (!valid_cutter_body(cutter, a.edges[id].outer_rim ? 0 : 2))
                 return {{}, Error::TooLarge, id};
             bool near_protected = false;
             if (!check_protected_faces(a, work_bvh, a.edges[id].patches, cutter, reference_wall, near_protected, cancelled))
                 return {{}, cancelled() ? Error::Cancelled : Error::ProtectedFace, id};
+            cutter_boxes.push_back(expanded_mesh_bbox(cutter, a.tolerance));
             possible_thin.push_back(near_protected);
             cutters.push_back(std::move(cutter));
         }
 
         ExactMesh original = make_mesh(a.mesh.vertices, a.mesh.indices);
-        Kernel::FT volume = PMP::volume(original);
-        if (volume <= 0)
+        {
+            auto orig_src = original.add_property_map<Face, uint32_t>(source_property, UINT32_MAX).first;
+            uint32_t idx = 0;
+            for (Face f : original.faces())
+                orig_src[f] = idx++;
+        }
+        const Kernel::FT initial_volume = PMP::volume(original);
+        if (initial_volume <= 0)
             return {{}, Error::InvalidMesh};
 
         std::vector<std::optional<ExactMesh>> removed(cutters.size());
@@ -1810,72 +1997,248 @@ Result finish(const Analysis &a, const std::vector<size_t> &edges, Operation ope
             }
             return *removed[i];
         };
+        auto is_planar_joint = [&](size_t edge_a, size_t edge_b) {
+            return std::find(limit.planar_joints.begin(), limit.planar_joints.end(), std::make_pair(edge_a, edge_b)) != limit.planar_joints.end() ||
+                   std::find(limit.planar_joints.begin(), limit.planar_joints.end(), std::make_pair(edge_b, edge_a)) != limit.planar_joints.end();
+        };
+        // An annular tool encloses the bore's bounding box without touching
+        // the bore tool. Cut both together to avoid re-splitting the cap.
+        std::set<std::pair<size_t, size_t>> disjoint_nested;
         for (size_t i = 0; i < cutters.size(); ++i)
             for (size_t j = 0; j < i; ++j) {
                 if (cancelled())
                     return {{}, Error::Cancelled};
                 // A coplanar joint intentionally shares material at the corner.
-                if (std::find(limit.planar_joints.begin(), limit.planar_joints.end(), std::make_pair(edges[j], edges[i])) != limit.planar_joints.end())
+                if (is_planar_joint(edges[j], edges[i]))
                     continue;
-                if (overlap(cutters[j], cutters[i], a.tolerance) &&
-                    overlap(footprint(j), footprint(i), a.tolerance))
+                if (!CGAL::do_overlap(cutter_boxes[j], cutter_boxes[i]))
+                    continue;
+                if (!overlap(cutters[j], cutters[i], a.tolerance)) {
+                    if (a.edges[edges[j]].outer_rim || a.edges[edges[i]].outer_rim)
+                        disjoint_nested.emplace(j, i);
+                    continue;
+                }
+                if (overlap(footprint(j), footprint(i), a.tolerance))
                     return {{}, Error::Overlap, edges[i], false, edges[j]};
             }
         bool thin = false;
         if (reference_wall > a.tolerance)
             for (size_t i = 0; i < cutters.size() && !thin; ++i) {
+                if (cancelled())
+                    return {{}, Error::Cancelled};
                 if (possible_thin[i] && !check_protected_faces(a, work_bvh, a.edges[edges[i]].patches, footprint(i), reference_wall, thin, cancelled))
                     return {{}, cancelled() ? Error::Cancelled : Error::ProtectedFace, edges[i]};
             }
         const double min_removed = a.tolerance * a.tolerance * a.tolerance;
-        // An exact rectangular perimeter can use one ring cutter and one body corefinement.
-        if (limit.planar_joints.size() == 4 && cutters.size() == 4) {
+
+        auto subtract_slots_sequential = [&](ExactMesh &body, Kernel::FT &cur_vol,
+                                             const std::vector<size_t> &slots, Error &err_out) -> bool {
+            for (size_t slot : slots) {
+                active = edges[slot];
+                if (cancelled()) {
+                    err_out = Error::Cancelled;
+                    return false;
+                }
+                ExactMesh knife = cutters[slot], next;
+                if (!subtract(body, knife, next) || !valid_surface_exact(next, a.euler)) {
+                    err_out = Error::BooleanFailed;
+                    return false;
+                }
+                const Kernel::FT next_volume = PMP::volume(next);
+                if (next_volume <= 0) {
+                    err_out = Error::BooleanFailed;
+                    return false;
+                }
+                if (cur_vol - next_volume <= min_removed) {
+                    err_out = Error::InvalidSize;
+                    return false;
+                }
+                cur_vol = next_volume;
+                body = std::move(next);
+            }
+            err_out = Error::None;
+            return true;
+        };
+
+        // Detect any 4 straight edges whose planar_joints form a closed 4-cycle on a single
+        // support plane, so rectangular outer perimeters use one unified ring cutter even
+        // when hole rims or other edges are machined in the same operation.
+        std::unordered_map<size_t, size_t> edge_to_slot;
+        edge_to_slot.reserve(edges.size() * 2);
+        for (size_t i = 0; i < edges.size(); ++i)
+            edge_to_slot.emplace(edges[i], i);
+        std::vector<std::vector<size_t>> joint_adj(edges.size());
+        for (const auto &[ea, eb] : limit.planar_joints) {
+            const auto ita = edge_to_slot.find(ea), itb = edge_to_slot.find(eb);
+            if (ita != edge_to_slot.end() && itb != edge_to_slot.end() && ita->second != itb->second) {
+                const size_t u = ita->second, v = itb->second;
+                if (std::find(joint_adj[u].begin(), joint_adj[u].end(), v) == joint_adj[u].end()) {
+                    joint_adj[u].push_back(v);
+                    joint_adj[v].push_back(u);
+                }
+            }
+        }
+        std::vector<std::vector<size_t>> four_cycles;
+        std::vector<uint8_t> comp_visited(edges.size(), 0);
+        for (size_t i = 0; i < edges.size(); ++i) {
+            if (comp_visited[i] || joint_adj[i].empty())
+                continue;
+            std::vector<size_t> comp;
+            comp.push_back(i);
+            comp_visited[i] = 1;
+            for (size_t k = 0; k < comp.size(); ++k)
+                for (size_t nb : joint_adj[comp[k]])
+                    if (!comp_visited[nb]) {
+                        comp_visited[nb] = 1;
+                        comp.push_back(nb);
+                    }
+            if (comp.size() == 4 &&
+                std::all_of(comp.begin(), comp.end(), [&](size_t s) {
+                    return joint_adj[s].size() == 2 && a.edges[edges[s]].kind == Kind::Straight;
+                }))
+                four_cycles.push_back(std::move(comp));
+        }
+
+        ExactMesh current_body = original;
+        Kernel::FT current_volume = initial_volume;
+        std::vector<uint8_t> handled_by_ring(cutters.size(), 0);
+        bool any_ring_applied = false;
+
+        for (const auto &cycle_slots : four_cycles) {
             try {
-                std::pair<size_t, size_t> profiles;
-                const Surface surface = make_rectangular_perimeter_cutter(a, edges, operation, size, profiles);
-                ExactMesh ring = tagged_cutter(surface, profiles);
+                if (cancelled())
+                    return {{}, Error::Cancelled};
+                std::vector<size_t> ring_edges;
+                ring_edges.reserve(4);
                 std::vector<int> patches;
-                for (size_t id : edges)
+                for (size_t slot : cycle_slots) {
+                    const size_t id = edges[slot];
+                    ring_edges.push_back(id);
                     patches.insert(patches.end(), a.edges[id].patches.begin(), a.edges[id].patches.end());
+                }
+                active = ring_edges.front();
+                std::pair<size_t, size_t> profiles;
+                const Surface surface = make_rectangular_perimeter_cutter(a, ring_edges, operation, size, profiles);
+                ExactMesh ring = tagged_cutter(surface, profiles);
                 bool unused = false;
                 if (valid_cutter_body(ring, 0) && check_protected_faces(a, work_bvh, patches, ring, 0., unused, cancelled)) {
                     if (cancelled())
                         return {{}, Error::Cancelled};
-                    ExactMesh body = original, next;
-                    if (subtract(body, ring, next) && valid_surface_exact(next, a.euler)) {
+                    ExactMesh body_copy = current_body, next;
+                    if (subtract(body_copy, ring, next) && valid_surface_exact(next, a.euler)) {
                         const Kernel::FT next_volume = PMP::volume(next);
-                        if (next_volume > 0 && volume - next_volume > min_removed) {
+                        if (next_volume > 0 && current_volume - next_volume > min_removed) {
                             if (cancelled())
                                 return {{}, Error::Cancelled};
-                            Result batch = store_result(a, next, thin, active, cancelled);
-                            if (batch.error == Error::None)
-                                return batch;
+                            if (cutters.size() == 4) {
+                                Result batch = store_result(a, next, thin, active, cancelled);
+                                if (batch.error == Error::None)
+                                    return batch;
+                            } else {
+                                current_body = std::move(next);
+                                current_volume = next_volume;
+                                for (size_t slot : cycle_slots)
+                                    handled_by_ring[slot] = 1;
+                                any_ring_applied = true;
+                            }
                         }
                     }
                 }
             } catch (const std::exception &) {
-                // Use the individual cutters if the ring cannot be applied safely.
+                // Fall back to individual cutters for this 4-cycle if the ring cannot be applied safely.
             }
         }
-        ExactMesh result = std::move(original);
-        for (size_t i = 0; i < cutters.size(); ++i) {
-            active = edges[i];
+
+        std::vector<size_t> remaining_slots;
+        remaining_slots.reserve(cutters.size());
+        for (size_t i = 0; i < cutters.size(); ++i)
+            if (!handled_by_ring[i])
+                remaining_slots.push_back(i);
+
+        // Group remaining cutters into strictly bbox-disjoint batches so plates with many
+        // disjoint hole rims (e.g. 32 or 128 holes) execute one multi-component corefinement
+        // instead of O(N) full-mesh corefinements, with seamless per-batch sequential fallback.
+        std::vector<std::vector<size_t>> disjoint_batches;
+        for (size_t slot : remaining_slots) {
+            bool placed = false;
+            for (auto &batch : disjoint_batches) {
+                const bool overlaps_any = std::any_of(batch.begin(), batch.end(), [&](size_t other_slot) {
+                    return (CGAL::do_overlap(cutter_boxes[other_slot], cutter_boxes[slot]) &&
+                            !disjoint_nested.count({other_slot, slot})) ||
+                           is_planar_joint(edges[other_slot], edges[slot]);
+                });
+                if (!overlaps_any) {
+                    batch.push_back(slot);
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed)
+                disjoint_batches.push_back({slot});
+        }
+
+        bool used_multi_batch = false;
+        bool remaining_ok = true;
+        Error remaining_err = Error::None;
+        for (const auto &batch : disjoint_batches) {
             if (cancelled())
                 return {{}, Error::Cancelled};
-            ExactMesh next;
-            if (!subtract(result, cutters[i], next) || !valid_surface_exact(next, a.euler))
-                return {{}, Error::BooleanFailed, active};
-            const Kernel::FT next_volume = PMP::volume(next);
-            if (next_volume <= 0)
-                return {{}, Error::BooleanFailed, active};
-            if (volume - next_volume <= min_removed)
-                return {{}, Error::InvalidSize, active};
-            volume = next_volume;
-            result = std::move(next);
+            if (batch.size() > 1) {
+                bool batch_applied = false;
+                try {
+                    active = edges[batch.front()];
+                    ExactMesh batch_tool;
+                    for (size_t slot : batch)
+                        append_cutter_mesh(batch_tool, cutters[slot]);
+                    ExactMesh body_copy = current_body, next;
+                    if (subtract(body_copy, batch_tool, next) && valid_surface_exact(next, a.euler)) {
+                        const Kernel::FT next_volume = PMP::volume(next);
+                        if (next_volume > 0 && current_volume - next_volume > double(batch.size()) * min_removed) {
+                            current_body = std::move(next);
+                            current_volume = next_volume;
+                            batch_applied = true;
+                            used_multi_batch = true;
+                        }
+                    }
+                } catch (const std::exception &) {
+                    batch_applied = false;
+                }
+                if (batch_applied)
+                    continue;
+            }
+            if (!subtract_slots_sequential(current_body, current_volume, batch, remaining_err)) {
+                remaining_ok = false;
+                break;
+            }
         }
+
         if (cancelled())
             return {{}, Error::Cancelled};
-        return store_result(a, result, thin, active, cancelled);
+
+        if (remaining_ok) {
+            Result out_res = store_result(a, current_body, thin, active, cancelled);
+            if (out_res.error == Error::None || out_res.error == Error::Cancelled)
+                return out_res;
+            if (!any_ring_applied && !used_multi_batch)
+                return out_res;
+        } else if (remaining_err == Error::Cancelled || remaining_err == Error::InvalidSize) {
+            return {{}, remaining_err, active};
+        } else if (!any_ring_applied && !used_multi_batch) {
+            return {{}, remaining_err, active};
+        }
+
+        // Safety fallback: run all individual cutters sequentially on the original mesh.
+        std::vector<size_t> all_slots(cutters.size());
+        for (size_t i = 0; i < cutters.size(); ++i)
+            all_slots[i] = i;
+        ExactMesh fallback_body = std::move(original);
+        Kernel::FT fallback_vol = initial_volume;
+        Error fallback_err = Error::None;
+        if (!subtract_slots_sequential(fallback_body, fallback_vol, all_slots, fallback_err))
+            return {{}, fallback_err, active};
+        if (cancelled())
+            return {{}, Error::Cancelled};
+        return store_result(a, fallback_body, thin, active, cancelled);
     } catch (const std::exception &) {
         return {{}, cancelled() ? Error::Cancelled : Error::BooleanFailed, active};
     }

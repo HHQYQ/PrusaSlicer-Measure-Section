@@ -17,7 +17,7 @@ namespace GUI {
 class GLGizmoFaceEdit : public GLGizmoBase
 {
 public:
-    explicit GLGizmoFaceEdit(GLCanvas3D &canvas);
+    explicit GLGizmoFaceEdit(GLCanvas3D &canvas, bool holes = false);
     ~GLGizmoFaceEdit() override;
     bool on_mouse(const wxMouseEvent &event) override;
     void data_changed(bool serializing) override;
@@ -25,7 +25,7 @@ public:
 
 private:
     enum class PreviewView { Overlay, Before, After };
-    enum class Job { Analyze, FindHole, Preview, Hull };
+    enum class Job { Analyze, FindHole, MatchHoles, Preview, Hull };
     struct Target {
         std::pair<size_t, size_t> id;
         std::shared_ptr<const TriangleMesh> mesh;
@@ -36,6 +36,8 @@ private:
     struct Work {
         std::shared_ptr<const MeshFaceEdit::Analysis> analysis;
         std::shared_ptr<const MeshFaceEdit::Hole> hole;
+        std::vector<std::shared_ptr<MeshFaceEdit::Hole>> matches;
+        MeshFaceEdit::SkippedHoleInfo skipped;
         std::shared_ptr<const indexed_triangle_set> shape;
         std::shared_ptr<const TriangleMesh> mesh, hull;
         MeshFaceEdit::Error error = MeshFaceEdit::Error::None;
@@ -63,9 +65,13 @@ private:
     void update_lines();
     void render_handles();
 
+    const bool m_holes;
     std::optional<Target> m_target;
     std::shared_ptr<const MeshFaceEdit::Analysis> m_analysis;
     MeshFaceEdit::Request m_request;
+    MeshFaceEdit::HoleMatchScope m_scope = MeshFaceEdit::HoleMatchScope::Single;
+    std::vector<std::shared_ptr<MeshFaceEdit::Hole>> m_matches;
+    MeshFaceEdit::SkippedHoleInfo m_skipped;
     std::optional<MeshFaceEdit::FeatureFrame> m_feature_frame;
     std::optional<Vec2d> m_down;
     std::optional<int> m_hover_face;

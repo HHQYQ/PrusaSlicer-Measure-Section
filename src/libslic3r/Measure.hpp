@@ -114,6 +114,30 @@ CircleComparison compare_circles(const SurfaceFeature& reference, const SurfaceF
 // Slope measured from the horizontal, in radians, for a downward-facing surface.
 std::optional<double> overhang_slope(const Vec3d& normal);
 
+struct ChamferMeasurement {
+    bool conical = false;
+    Vec3d center = Vec3d::Zero();
+    Vec3d axis = Vec3d::Zero();
+    Vec3d edge_a_start = Vec3d::Zero();
+    Vec3d edge_a_end = Vec3d::Zero();
+    Vec3d edge_b_start = Vec3d::Zero();
+    Vec3d edge_b_end = Vec3d::Zero();
+    Vec3d virtual_start = Vec3d::Zero();
+    Vec3d virtual_end = Vec3d::Zero();
+    double width = 0.0;
+    double setback_a = 0.0;
+    double setback_b = 0.0;
+    double angle_a = 0.0;
+    double angle_b = 0.0;
+    double corner_angle = 0.0;
+    double length = 0.0;
+    double outer_radius = 0.0;
+    double inner_radius = 0.0;
+    double included_angle = 0.0;
+    int plane_idx = -1;
+    std::vector<int> facets;
+};
+
 class MeasuringImpl;
 
 
@@ -127,6 +151,8 @@ public:
     // Given a face_idx where the mouse cursor points, return a feature that
     // should be highlighted (if any).
     std::optional<SurfaceFeature> get_feature(size_t face_idx, const Vec3d& point) const;
+    std::optional<SurfaceFeature> get_fillet_arc(size_t face_idx, const Vec3d& point) const;
+    std::optional<ChamferMeasurement> get_chamfer(size_t face_idx, const Vec3d& point) const;
     std::optional<SurfaceFeature> get_plane(size_t face_idx) const;
 
     // Return total number of planes.

@@ -25,7 +25,7 @@ public:
     bool replaces_volume(const GLVolume &volume) const;
 
 private:
-    enum class PickMode { Direct, Straight, Rim };
+    enum class PickMode { Direct, AutoCircle, Straight, Rim };
     struct Target {
         std::pair<size_t, size_t> id;
         std::shared_ptr<const TriangleMesh> mesh;
@@ -85,6 +85,10 @@ private:
     bool m_lines_dirty = true;
     std::optional<Vec2d> m_down;
     std::vector<size_t> m_selected;
+    bool m_include_bed_rims = false;
+    std::optional<MeshEdgeFinish::BedContactSelection> m_bed;
+    bool m_limits_dirty = true;
+    MeshEdgeFinish::Limits m_cached_limits;
     std::vector<std::vector<Pick>> m_anchors;
     std::optional<size_t> m_hover_edge, m_error_edge, m_related_edge;
     std::string m_status;

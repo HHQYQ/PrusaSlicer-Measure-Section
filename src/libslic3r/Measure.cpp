@@ -5,11 +5,14 @@
 #include <oneapi/tbb/blocked_range.h>
 #include <oneapi/tbb/parallel_for.h>
 #include <boost/container/small_vector.hpp>
+#include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <array>
 #include <iterator>
 #include <limits>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <cinttypes>
 
 #include "libslic3r/libslic3r.h"
@@ -129,6 +132,10 @@ public:
     };
 
     std::optional<SurfaceFeature> get_feature(size_t face_idx, const Vec3d& point);
+    std::optional<SurfaceFeature> get_fillet_arc(size_t face_idx, const Vec3d& point);
+    std::optional<ChamferMeasurement> get_chamfer(size_t face_idx, const Vec3d& point) const;
+    std::optional<ChamferMeasurement> conical_chamfer(size_t plane_id) const;
+    std::optional<SurfaceFeature> surface_fillet(size_t plane_id, const Vec3d& point) const;
     std::optional<SurfaceFeature> get_plane(size_t face_idx) const;
     int get_num_of_planes() const;
     const std::vector<int>& get_plane_triangle_indices(int idx) const;
@@ -577,8 +584,17 @@ void MeasuringImpl::extract_features(int plane_idx)
     plane.surface_features.emplace_back(SurfaceFeature(SurfaceFeatureType::Plane,
         plane.normal, cog, std::optional<Vec3d>(), plane_idx + 0.0001));
 
-    plane.borders.clear();
-    plane.borders.shrink_to_fit();
+    // Section triangulation may split a single chord into several segments.
+    for (auto &loop : plane.borders) {
+        std::vector<Vec3d> corners;
+        for (size_t i = 0; i < loop.size(); ++i) {
+            const Vec3d a = loop[i] - loop[(i + loop.size() - 1) % loop.size()];
+            const Vec3d b = loop[(i + 1) % loop.size()] - loop[i];
+            if (a.dot(b) <= 0. || a.cross(b).norm() > 2e-5 * (a + b).norm())
+                corners.push_back(loop[i]);
+        }
+        loop.swap(corners);
+    }
 
     plane.features_extracted = true;
 }
@@ -695,6 +711,650 @@ Measuring::~Measuring() {}
 std::optional<SurfaceFeature> Measuring::get_feature(size_t face_idx, const Vec3d& point) const
 {
     return priv->get_feature(face_idx, point);
+}
+
+std::optional<SurfaceFeature> Measuring::get_fillet_arc(size_t face_idx, const Vec3d& point) const
+{
+    return priv->get_fillet_arc(face_idx, point);
+}
+
+std::optional<ChamferMeasurement> Measuring::get_chamfer(size_t face_idx, const Vec3d& point) const
+{
+    return priv->get_chamfer(face_idx, point);
+}
+
+// Fit the whole sampled profile in its own plane, with coordinates relative
+// to the profile to avoid losing precision on translated parts.
+static std::optional<SurfaceFeature> fit_arc(const std::vector<Vec3d>& points, double* residual = nullptr)
+{
+    if (points.size() < 5)
+        return {};
+    const Vec3d& origin = points.front();
+    const Vec3d chord = points.back() - origin;
+    Vec3d normal = chord.cross(points[points.size()/2] - origin);
+    if (normal.norm() < 1e-8)
+        return {};
+    normal.normalize();
+    const Vec3d u = chord.normalized(), v = normal.cross(u);
+    Vec2d mean = Vec2d::Zero();
+    for (const auto& p : points)
+        mean += Vec2d((p-origin).dot(u), (p-origin).dot(v));
+    mean /= double(points.size());
+    Eigen::Matrix2d cov = Eigen::Matrix2d::Zero();
+    Vec2d rhs = Vec2d::Zero();
+    for (const auto& p : points) {
+        const Vec2d q = Vec2d((p-origin).dot(u), (p-origin).dot(v)) - mean;
+        cov += q * q.transpose();
+        rhs += q.squaredNorm() * q;
+    }
+    if (cov.determinant() <= 1e-10 * cov.trace() * cov.trace())
+        return {};
+    const Vec2d c = mean + 0.5 * cov.inverse() * rhs;
+    const Vec3d center = origin + c.x() * u + c.y() * v;
+    double radius = 0.;
+    for (const auto& p : points)
+        radius += (p-center).norm();
+    radius /= double(points.size());
+    if (!std::isfinite(radius) || radius < 1e-5)
+        return {};
+    const double tol = std::max(0.0001, radius * 0.001);
+    double sweep = 0., error = 0.;
+    for (size_t i = 0; i < points.size(); ++i) {
+        const Vec3d r = points[i] - center;
+        error = std::max(error, std::abs(r.norm()-radius));
+        if (error > tol || std::abs(normal.dot(r)) > tol)
+            return {};
+        if (i > 0) {
+            const Vec3d prev = points[i-1] - center;
+            const double angle = std::atan2(normal.dot(prev.cross(r)), prev.dot(r));
+            if (std::abs(angle) > PI / 6. || sweep * angle < 0.)
+                return {};
+            sweep += angle;
+        }
+    }
+    if (std::abs(sweep) < PI / 4. - 1e-4 || std::abs(sweep) > PI + 1e-4)
+        return {};
+    if (residual)
+        *residual = error;
+    return SurfaceFeature(SurfaceFeatureType::Circle, center, normal, std::nullopt, radius);
+}
+
+// A triangulated round-over often consists of a strip of planar quads.
+// Follow opposite edges in both directions, keeping the two profiles
+// separate. A closed strip is the circumference, not the fillet radius.
+std::optional<SurfaceFeature> MeasuringImpl::surface_fillet(size_t id, const Vec3d& point) const
+{
+    if (m_planes[id].facets.size() != 2)
+        return {};
+    struct Link { int from, to, neighbor; };
+    auto boundary = [&](size_t plane) {
+        std::vector<Link> links;
+        for (int f : m_planes[plane].facets)
+            for (int i = 0; i < 3; ++i) {
+                int other = m_face_neighbors[f][i];
+                if (other < 0 || m_face_to_plane[other] != plane)
+                    links.push_back({m_its.indices[f][i], m_its.indices[f][(i+1)%3], other});
+            }
+        return links;
+    };
+    const auto seed = boundary(id);
+    auto vertex = [&](int i) -> Vec3d { return m_its.vertices[i].cast<double>(); };
+    std::optional<SurfaceFeature> result;
+    double closest = std::numeric_limits<double>::max();
+    std::vector<std::pair<Link, std::vector<Vec3d>>> profiles;
+    for (const Link& edge : seed) {
+        const Vec3d a = vertex(edge.from), b = vertex(edge.to);
+        const double step = (b-a).norm();
+        if (step < 1e-6)
+            continue;
+        auto extend = [&](int start, int end) {
+            std::vector<Vec3d> path;
+            size_t plane = id;
+            auto links = seed;
+            for (int k = 0; k < 256; ++k) {
+                const auto crossing = std::find_if(links.begin(), links.end(), [&](const Link& e) {
+                    return (e.from == end && e.to != start) || (e.to == end && e.from != start);
+                });
+                if (crossing == links.end() || crossing->neighbor < 0)
+                    break;
+                const size_t next = m_face_to_plane[crossing->neighbor];
+                if (next == id || m_planes[next].facets.size() != 2 ||
+                    m_planes[next].normal.dot(m_planes[plane].normal) < 0.86)
+                    break;
+                const int across = crossing->from == end ? crossing->to : crossing->from;
+                links = boundary(next);
+                const auto side = std::find_if(links.begin(), links.end(), [&](const Link& e) {
+                    return (e.from == end && e.to != across) || (e.to == end && e.from != across);
+                });
+                if (side == links.end())
+                    break;
+                start = end;
+                end = side->from == start ? side->to : side->from;
+                const double length = (vertex(end)-vertex(start)).norm();
+                if (length > 2.5 * step || length < 0.4 * step)
+                    break;
+                path.push_back(vertex(end));
+                plane = next;
+            }
+            return path;
+        };
+        auto path = extend(edge.to, edge.from);
+        std::reverse(path.begin(), path.end());
+        path.push_back(a);
+        path.push_back(b);
+        const auto tail = extend(edge.from, edge.to);
+        path.insert(path.end(), tail.begin(), tail.end());
+        double error = std::numeric_limits<double>::max();
+        auto fit = fit_arc(path, &error);
+        // Polygon offsets are defined perpendicular to each chord. In that
+        // case the mid-strip profile is circular and the vertex profile isn't.
+        for (const auto& [other, opposite] : profiles) {
+            if (other.from == edge.from || other.from == edge.to || other.to == edge.from ||
+                other.to == edge.to || opposite.size() != path.size())
+                continue;
+            std::vector<Vec3d> middle(path.size());
+            for (size_t i = 0; i < path.size(); ++i)
+                middle[i] = 0.5 * (path[i] + opposite[path.size()-1-i]);
+            double mid_error;
+            auto mid = fit_arc(middle, &mid_error);
+            if (mid && mid_error < error * 0.5) {
+                fit = mid;
+                closest = std::numeric_limits<double>::max();
+            }
+        }
+        profiles.emplace_back(edge, std::move(path));
+        if (fit) {
+            const auto [center, radius, normal] = fit->get_circle();
+            const double distance = std::abs(normal.dot(point-center));
+            if (distance < closest) {
+                result = fit;
+                closest = distance;
+            }
+        }
+    }
+    return result;
+}
+
+std::optional<SurfaceFeature> MeasuringImpl::get_fillet_arc(size_t face_idx, const Vec3d& point)
+{
+    if (face_idx >= m_face_to_plane.size())
+        return {};
+    const size_t id = m_face_to_plane[face_idx];
+    if (!m_planes[id].features_extracted)
+        extract_features(id);
+    const auto &plane = m_planes[id];
+    if (plane.facets.size() == 2)
+        return surface_fillet(id, point);
+    const std::vector<Vec3d> *border = nullptr;
+    int hit = 0;
+    double best = feature_hover_limit * feature_hover_limit;
+    for (const auto &loop : plane.borders) {
+        for (size_t i = 0; i < loop.size(); ++i) {
+            const Vec3d d = loop[(i+1)%loop.size()] - loop[i];
+            if (d.squaredNorm() < 1e-14)
+                continue;
+            const Vec3d delta = point - loop[i];
+            const double dist = (delta - std::clamp(delta.dot(d) / d.squaredNorm(), 0., 1.) * d).squaredNorm();
+            if (dist < best) {
+                best = dist;
+                border = &loop;
+                hit = int(i);
+            }
+        }
+    }
+    if (!border || border->size() < 5)
+        return {};
+    const int n = int(border->size());
+    auto at = [&](int i) -> const Vec3d& { return (*border)[(i + n) % n]; };
+    auto turn = [&](int i) {
+        const Vec3d a = at(i) - at(i-1), b = at(i+1) - at(i);
+        return std::atan2(plane.normal.dot(a.cross(b)), a.dot(b));
+    };
+    const double sign = std::abs(turn(hit)) < std::abs(turn(hit+1)) ? turn(hit) : turn(hit+1);
+    auto smooth = [&](int i) {
+        const double angle = turn(i);
+        return angle * sign > 0. && std::abs(angle) < PI / 6.;
+    };
+    int lo = hit, hi = hit + 1;
+    while (hi - lo < n - 1 && smooth(lo)) --lo;
+    while (hi - lo < n - 1 && smooth(hi)) ++hi;
+    // A tangent straight segment can be part of the same turning run.
+    for (int trim = 0; trim <= 2; ++trim)
+        for (int left = 0; left <= 1 && left <= trim; ++left) {
+            const int first = lo + left, last = hi - (trim - left);
+            if (trim - left > 1 || first > hit || last <= hit || last - first < 4)
+                continue;
+            std::vector<Vec3d> samples;
+            for (int i = first; i <= last; ++i)
+                samples.push_back(at(i));
+            if (auto circle = fit_arc(samples))
+                return circle;
+        }
+    return {};
+}
+
+static std::optional<std::tuple<Vec3d, double, Vec3d>> fit_closed_circle(const std::vector<Vec3d>& points)
+{
+    if (points.size() < 8)
+        return {};
+    Vec3d centroid = Vec3d::Zero();
+    for (const Vec3d& p : points)
+        centroid += p;
+    centroid /= double(points.size());
+
+    // Find best-fit plane normal via smallest eigenvector of 3x3 covariance matrix.
+    Eigen::Matrix3d cov3 = Eigen::Matrix3d::Zero();
+    for (const Vec3d& p : points) {
+        const Vec3d d = p - centroid;
+        cov3 += d * d.transpose();
+    }
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(cov3);
+    if (eig.info() != Eigen::Success)
+        return {};
+    const Vec3d normal = eig.eigenvectors().col(0).normalized();
+    const Vec3d u = eig.eigenvectors().col(2).normalized();
+    const Vec3d v = normal.cross(u).normalized();
+
+    Eigen::Matrix2d cov2 = Eigen::Matrix2d::Zero();
+    Vec2d rhs = Vec2d::Zero();
+    for (const Vec3d& p : points) {
+        const Vec3d d = p - centroid;
+        if (std::abs(d.dot(normal)) > 0.02)
+            return {};
+        const Vec2d q(d.dot(u), d.dot(v));
+        cov2 += q * q.transpose();
+        rhs += q.squaredNorm() * q;
+    }
+    if (cov2.determinant() <= 1e-10 * cov2.trace() * cov2.trace())
+        return {};
+    const Vec2d c2 = 0.5 * cov2.inverse() * rhs;
+    const Vec3d center = centroid + c2.x() * u + c2.y() * v;
+    double radius = 0.;
+    for (const Vec3d& p : points)
+        radius += (p - center).norm();
+    radius /= double(points.size());
+    if (!std::isfinite(radius) || radius < 1e-4)
+        return {};
+    const double tol = std::max(0.005, radius * 0.008);
+    double plane_tol = std::max(0.005, radius * 0.005);
+    for (const Vec3d& p : points) {
+        const Vec3d r = p - center;
+        if (std::abs(r.norm() - radius) > tol || std::abs(normal.dot(r)) > plane_tol)
+            return {};
+    }
+    return std::make_tuple(center, radius, normal);
+}
+
+std::optional<ChamferMeasurement> MeasuringImpl::conical_chamfer(size_t id) const
+{
+    if (m_planes[id].facets.empty() || m_planes[id].facets.size() > 16)
+        return {};
+    auto vertex = [&](int idx) -> Vec3d { return m_its.vertices[idx].cast<double>(); };
+
+    // Collect distinct neighbor planes around the cone sector that gently turn
+    // around the axis (similar tilt). Works for 1, 2, 4+ triangles per sector.
+    const double cos_min_step = std::cos(35. * PI / 180.);
+    const double cos_max_step = std::cos(0.3 * PI / 180.);
+    auto cone_neighbors = [&](size_t pid) {
+        std::vector<size_t> nbs;
+        for (int f : m_planes[pid].facets)
+            for (int i = 0; i < 3; ++i) {
+                const int other = m_face_neighbors[f][i];
+                if (other < 0)
+                    continue;
+                const size_t np = m_face_to_plane[other];
+                if (np == pid || m_planes[np].facets.empty() || m_planes[np].facets.size() > 16)
+                    continue;
+                const double d = m_planes[np].normal.dot(m_planes[pid].normal);
+                if (d > cos_min_step && d < cos_max_step &&
+                    std::find(nbs.begin(), nbs.end(), np) == nbs.end())
+                    nbs.push_back(np);
+            }
+        return nbs;
+    };
+
+    const auto start_nbs = cone_neighbors(id);
+    if (start_nbs.size() != 2)
+        return {};
+
+    // Walk around the closed frustum ring of sector planes.
+    std::vector<size_t> ring_planes;
+    std::unordered_set<size_t> in_ring;
+    ring_planes.push_back(id);
+    in_ring.insert(id);
+    size_t prev = id;
+    size_t cur = start_nbs[0];
+    bool closed = false;
+    for (int step = 0; step < 512; ++step) {
+        if (cur == id) {
+            closed = (ring_planes.size() >= 8);
+            break;
+        }
+        if (in_ring.count(cur))
+            break;
+        const auto nbs = cone_neighbors(cur);
+        if (nbs.size() != 2)
+            break;
+        const size_t next = (nbs[0] == prev) ? nbs[1] : (nbs[1] == prev ? nbs[0] : size_t(-1));
+        if (next == size_t(-1))
+            break;
+        in_ring.insert(cur);
+        ring_planes.push_back(cur);
+        prev = cur;
+        cur = next;
+    }
+    if (!closed || ring_planes.size() < 8)
+        return {};
+
+    // Gather all triangles and all boundary half-edges exiting the ring.
+    struct BEdge { int u, v; size_t plane_id; int nb_face; };
+    std::vector<int> ring_facets;
+    std::vector<BEdge> rim_edges;
+    for (size_t pid : ring_planes) {
+        for (int f : m_planes[pid].facets) {
+            ring_facets.push_back(f);
+            const auto& tri = m_its.indices[f];
+            for (int i = 0; i < 3; ++i) {
+                const int other = m_face_neighbors[f][i];
+                if (other >= 0 && in_ring.count(m_face_to_plane[other]))
+                    continue;
+                rim_edges.push_back({tri[i], tri[(i + 1) % 3], pid, other});
+            }
+        }
+    }
+    if (rim_edges.size() < 16)
+        return {};
+
+    // Trace exiting boundary half-edges into closed loops (must be exactly 2: inner and outer rim).
+    std::unordered_map<int, std::vector<size_t>> out_map;
+    for (size_t i = 0; i < rim_edges.size(); ++i)
+        out_map[rim_edges[i].u].push_back(i);
+    std::vector<uint8_t> used(rim_edges.size(), 0);
+    std::vector<std::vector<Vec3d>> loops;
+    std::vector<double> loop_max_bend;
+    for (size_t start = 0; start < rim_edges.size(); ++start) {
+        if (used[start])
+            continue;
+        std::vector<Vec3d> loop;
+        double max_bend = 0.;
+        size_t idx = start;
+        bool ok = true;
+        while (!used[idx]) {
+            used[idx] = 1;
+            const auto& e = rim_edges[idx];
+            loop.push_back(vertex(e.u));
+            if (e.nb_face >= 0) {
+                const double ang = std::acos(std::clamp(
+                    m_planes[e.plane_id].normal.dot(m_planes[m_face_to_plane[e.nb_face]].normal), -1., 1.));
+                max_bend = std::max(max_bend, ang);
+            }
+            const auto it = out_map.find(e.v);
+            if (it == out_map.end()) { ok = false; break; }
+            size_t next_idx = size_t(-1);
+            for (size_t cand : it->second)
+                if (!used[cand]) { next_idx = cand; break; }
+            if (next_idx == size_t(-1)) {
+                if (e.v != rim_edges[start].u) ok = false;
+                break;
+            }
+            idx = next_idx;
+        }
+        if (!ok || loop.size() < 8)
+            return {};
+        loops.push_back(std::move(loop));
+        loop_max_bend.push_back(max_bend);
+        if (loops.size() > 2)
+            return {};
+    }
+    if (loops.size() != 2)
+        return {};
+    // Reject smooth curved fillet strips whose rim transitions are gentle (< 12 deg).
+    if (loop_max_bend[0] < 12. * PI / 180. || loop_max_bend[1] < 12. * PI / 180.)
+        return {};
+
+    const auto fit_a = fit_closed_circle(loops[0]);
+    const auto fit_b = fit_closed_circle(loops[1]);
+    if (!fit_a || !fit_b)
+        return {};
+    const auto [c_a, r_a, n_a] = *fit_a;
+    const auto [c_b, r_b, n_b] = *fit_b;
+    if (std::abs(n_a.dot(n_b)) < std::cos(2. * PI / 180.))
+        return {};
+    const Vec3d axis = n_a.normalized();
+    const Vec3d dc = c_b - c_a;
+    const double coaxial_tol = std::max(0.01, 0.01 * std::max(r_a, r_b));
+    if (dc.cross(axis).norm() > coaxial_tol)
+        return {};
+    const double dr = std::abs(r_a - r_b);
+    const double dz = std::abs(dc.dot(axis));
+    if (dr < 0.01 || dz < 0.01)
+        return {};
+    const double angle_to_face = std::atan2(dz, dr);
+    if (angle_to_face < 10. * PI / 180. || angle_to_face > 80. * PI / 180.)
+        return {};
+
+    ChamferMeasurement out;
+    out.conical = true;
+    out.center = (r_a >= r_b) ? c_a : c_b;
+    out.axis = axis;
+    out.outer_radius = std::max(r_a, r_b);
+    out.inner_radius = std::min(r_a, r_b);
+    out.setback_a = dr;
+    out.setback_b = dz;
+    out.width = std::hypot(dr, dz);
+    out.angle_a = angle_to_face;
+    out.angle_b = 0.5 * PI - angle_to_face;
+    out.included_angle = 2.0 * out.angle_b;
+    out.corner_angle = 0.5 * PI;
+    out.plane_idx = int(id);
+    out.facets = std::move(ring_facets);
+    return out;
+}
+
+std::optional<ChamferMeasurement> MeasuringImpl::get_chamfer(size_t face_idx, const Vec3d& point) const
+{
+    (void)point;
+    if (face_idx >= m_face_to_plane.size())
+        return {};
+    const size_t id = m_face_to_plane[face_idx];
+    const auto& plane = m_planes[id];
+    const Vec3d& nc = plane.normal;
+
+    // Try conical chamfer first when hovering a narrow frustum sector.
+    if (plane.facets.size() <= 16) {
+        if (auto conical = conical_chamfer(id))
+            return conical;
+    }
+
+    // Straight planar chamfer: group boundary segments by neighbor plane.
+    struct Seg { int u, v; };
+    std::unordered_map<size_t, std::vector<Seg>> by_neighbor;
+    std::vector<int> plane_verts;
+    for (int f : plane.facets) {
+        const auto& tri = m_its.indices[f];
+        for (int i = 0; i < 3; ++i) {
+            plane_verts.push_back(tri[i]);
+            const int other = m_face_neighbors[f][i];
+            if (other < 0)
+                continue;
+            const size_t np = m_face_to_plane[other];
+            if (np != id)
+                by_neighbor[np].push_back({tri[i], tri[(i + 1) % 3]});
+        }
+    }
+    if (by_neighbor.size() < 2)
+        return {};
+
+    auto vertex = [&](int idx) -> Vec3d { return m_its.vertices[idx].cast<double>(); };
+
+    struct NeighborEdge {
+        size_t plane_id;
+        Vec3d normal;
+        Vec3d start, end, dir;
+        double length;
+        double bend_angle;
+        double max_span;
+    };
+
+    auto plane_span_perp = [&](size_t pid, const Vec3d& axis_dir) -> double {
+        const Vec3d& n = m_planes[pid].normal;
+        const Vec3d perp = axis_dir.cross(n).normalized();
+        double lo = std::numeric_limits<double>::infinity();
+        double hi = -std::numeric_limits<double>::infinity();
+        for (int f : m_planes[pid].facets) {
+            const auto& t = m_its.indices[f];
+            for (int k = 0; k < 3; ++k) {
+                const double s = perp.dot(vertex(t[k]));
+                lo = std::min(lo, s);
+                hi = std::max(hi, s);
+            }
+        }
+        return hi - lo;
+    };
+
+    std::vector<NeighborEdge> candidates;
+    for (const auto& [np, segs] : by_neighbor) {
+        const Vec3d& nn = m_planes[np].normal;
+        const double bend = std::acos(std::clamp(nc.dot(nn), -1., 1.));
+        if (bend < 12. * PI / 180. || bend > 78. * PI / 180.)
+            continue;
+        // Find the line direction along the shared boundary segments.
+        Vec3d dir = Vec3d::Zero();
+        Vec3d p0 = vertex(segs.front().u);
+        double max_len2 = 0.;
+        for (const Seg& s : segs) {
+            const Vec3d d = vertex(s.v) - vertex(s.u);
+            if (d.squaredNorm() > max_len2) {
+                max_len2 = d.squaredNorm();
+                dir = d;
+            }
+        }
+        if (max_len2 < 1e-8)
+            continue;
+        dir.normalize();
+        // Verify all boundary vertices are collinear along dir.
+        double t_min = std::numeric_limits<double>::infinity();
+        double t_max = -std::numeric_limits<double>::infinity();
+        bool collinear = true;
+        for (const Seg& s : segs) {
+            for (int vi : {s.u, s.v}) {
+                const Vec3d rel = vertex(vi) - p0;
+                const double t = rel.dot(dir);
+                const double off = (rel - t * dir).norm();
+                if (off > 0.01) {
+                    collinear = false;
+                    break;
+                }
+                t_min = std::min(t_min, t);
+                t_max = std::max(t_max, t);
+            }
+            if (!collinear)
+                break;
+        }
+        if (!collinear || t_max - t_min < 0.05)
+            continue;
+        candidates.push_back({np, nn, p0 + t_min * dir, p0 + t_max * dir, dir, t_max - t_min, bend, 0.});
+    }
+    if (candidates.size() < 2)
+        return {};
+
+    // Sort longest shared boundaries first.
+    std::sort(candidates.begin(), candidates.end(),
+        [](const NeighborEdge& a, const NeighborEdge& b) { return a.length > b.length; });
+
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const auto& ea = candidates[i];
+        for (size_t j = i + 1; j < candidates.size(); ++j) {
+            const auto& eb = candidates[j];
+            if (std::abs(ea.dir.dot(eb.dir)) < std::cos(3. * PI / 180.))
+                continue;
+            const double corner = std::acos(std::clamp(ea.normal.dot(eb.normal), -1., 1.));
+            if (corner < 30. * PI / 180. || corner > 165. * PI / 180.)
+                continue;
+            if (std::abs((ea.bend_angle + eb.bend_angle) - corner) > 3. * PI / 180.)
+                continue;
+            // Ensure nc lies strictly between ea.normal and eb.normal (convex blend).
+            const Vec3d cross_ab = ea.normal.cross(eb.normal);
+            if (cross_ab.squaredNorm() < 1e-6)
+                continue;
+            const Vec3d axis = cross_ab.normalized();
+            const double w_dir_sign = (ea.dir.dot(axis) >= 0.) ? 1. : -1.;
+            const Vec3d edge_axis = w_dir_sign * axis;
+
+            // Reject wide main faces bounded on both sides by narrow chamfers.
+            const double width_c = plane_span_perp(id, edge_axis);
+            const double span_a = plane_span_perp(ea.plane_id, edge_axis);
+            const double span_b = plane_span_perp(eb.plane_id, edge_axis);
+            if (width_c < 0.01)
+                continue;
+            if (width_c >= 0.95 * std::max(span_a, span_b))
+                continue;
+
+            // Ensure all vertices of this chamfer plane lie within the strip [edge_a, edge_b].
+            const Vec3d w_dir = edge_axis.cross(nc).normalized();
+            const double wa = w_dir.dot(ea.start);
+            const double wb = w_dir.dot(eb.start);
+            const double w_lo = std::min(wa, wb) - 0.01;
+            const double w_hi = std::max(wa, wb) + 0.01;
+            bool inside_strip = true;
+            for (int vi : plane_verts) {
+                const double wv = w_dir.dot(vertex(vi));
+                if (wv < w_lo || wv > w_hi) {
+                    inside_strip = false;
+                    break;
+                }
+            }
+            if (!inside_strip)
+                continue;
+
+            // Compute exact virtual sharp edge by intersecting planes A and B perpendicular to edge_axis.
+            const Vec3d u = edge_axis.cross(ea.normal).normalized();
+            const Vec3d v = edge_axis.cross(u).normalized();
+            const Vec3d pa = 0.5 * (ea.start + ea.end);
+            const Vec3d pb = 0.5 * (eb.start + eb.end);
+            const Vec3d origin = 0.5 * (pa + pb);
+            Eigen::Matrix2d mat;
+            mat(0, 0) = ea.normal.dot(u); mat(0, 1) = ea.normal.dot(v);
+            mat(1, 0) = eb.normal.dot(u); mat(1, 1) = eb.normal.dot(v);
+            if (std::abs(mat.determinant()) < 1e-6)
+                continue;
+            const Vec2d rhs(ea.normal.dot(pa - origin), eb.normal.dot(pb - origin));
+            const Vec2d x2 = mat.inverse() * rhs;
+            const Vec3d virtual_mid = origin + x2.x() * u + x2.y() * v;
+            const Vec3d pa_proj = pa - edge_axis * edge_axis.dot(pa - origin);
+            const Vec3d pb_proj = pb - edge_axis * edge_axis.dot(pb - origin);
+            const double setback_a = (pa_proj - virtual_mid).norm();
+            const double setback_b = (pb_proj - virtual_mid).norm();
+            if (setback_a < 0.005 || setback_b < 0.005)
+                continue;
+
+            const double t0 = std::max(edge_axis.dot(ea.start - origin), edge_axis.dot(eb.start - origin));
+            const double t1 = std::min(edge_axis.dot(ea.end - origin), edge_axis.dot(eb.end - origin));
+            const double length = std::max(ea.length, eb.length);
+
+            ChamferMeasurement out;
+            out.conical = false;
+            out.center = origin;
+            out.axis = edge_axis;
+            out.edge_a_start = ea.start;
+            out.edge_a_end = ea.end;
+            out.edge_b_start = eb.start;
+            out.edge_b_end = eb.end;
+            out.virtual_start = virtual_mid + edge_axis * std::min(t0, t1);
+            out.virtual_end = virtual_mid + edge_axis * std::max(t0, t1);
+            out.width = std::abs(wb - wa);
+            out.setback_a = setback_a;
+            out.setback_b = setback_b;
+            out.angle_a = ea.bend_angle;
+            out.angle_b = eb.bend_angle;
+            out.corner_angle = corner;
+            out.length = length;
+            out.plane_idx = int(id);
+            out.facets = plane.facets;
+            return out;
+        }
+    }
+    return {};
 }
 
 std::optional<SurfaceFeature> MeasuringImpl::get_plane(size_t face_idx) const

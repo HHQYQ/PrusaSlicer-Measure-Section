@@ -1,6 +1,7 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
 #include "libslic3r/ProjectRelease.hpp"
 #include "libslic3r/Measure.hpp"
+#include "libslic3r/MeshEdgeFinish.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 
 #include <cmath>
@@ -23,9 +24,179 @@ bool close(double actual, double expected)
 }
 }
 
-int main()
+int main(int argc, char **argv)
 {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--check-r5") {
+            TriangleMesh part;
+            require(part.ReadSTLFile(argv[2]), "read R5 test ring");
+            Measuring measured(part.its);
+            size_t hits = 0;
+            double max_error = 0.;
+            for (size_t f = 0; f < part.its.indices.size(); f += 13) {
+                const auto &t = part.its.indices[f];
+                const Vec3d p = (part.its.vertices[t[0]] + part.its.vertices[t[1]] + part.its.vertices[t[2]]).cast<double>() / 3.;
+                const auto circle = measured.get_fillet_arc(f,p);
+                if (p.z() > 3.01 && p.z() < 7.99 && p.head<2>().norm() > 15.) {
+                    require(bool(circle), "R5 fillet missed");
+                    ++hits;
+                    max_error = std::max(max_error, std::abs(std::get<1>(circle->get_circle()) - 5.));
+                } else if (p.z() < 2.99)
+                    require(!circle, "cylindrical wall is not a fillet");
+            }
+            std::cout << "STL picks " << hits << " max radius error " << max_error << " mm\n";
+            require(hits > 100 && max_error < 0.001, "R5 STL profile accuracy");
+        }
+        if (argc == 3 && std::string(argv[1]) == "--round-ring") {
+            namespace EF = Slic3r::MeshEdgeFinish;
+            TriangleMesh part;
+            require(part.ReadSTLFile(argv[2]), "read ring");
+            const auto run = [] { return false; };
+            auto shape = EF::analyze(part.its, Eigen::Matrix3d::Identity(), run);
+            require(bool(shape), "analyze ring");
+            for (bool outer : {false, true}) {
+                std::vector<size_t> edges;
+                for (size_t i = 0; i < shape->edges.size(); ++i) {
+                    const auto &e = shape->edges[i];
+                    if (e.kind == EF::Kind::Rim && e.outer_rim == outer && e.normal.z() > 0.99)
+                        edges.push_back(i);
+                }
+                const auto result = EF::finish(*shape, edges, EF::Operation::Fillet, 5., 0.45, run);
+                require(result.error == EF::Error::None, "fillet ring R5");
+                Measuring measured(result.mesh);
+                size_t hits = 0, total = 0;
+                double max_error = 0.;
+                for (size_t i = 0; i < result.cut_faces.size(); ++i) {
+                    if (!result.cut_faces[i]) continue;
+                    const auto &t = result.mesh.indices[i];
+                    const Vec3d p = (result.mesh.vertices[t[0]] + result.mesh.vertices[t[1]] + result.mesh.vertices[t[2]]).cast<double>() / 3.;
+                    if (p.z() < 4. || p.z() > 7.) continue;
+                    ++total;
+                    if (auto c = measured.get_fillet_arc(i, p)) {
+                        ++hits;
+                        max_error = std::max(max_error, std::abs(std::get<1>(c->get_circle()) - 5.));
+                    }
+                    require(!measured.get_chamfer(i, p), "curved fillet must not be detected as chamfer");
+                }
+                std::cout << "outer=" << outer << " picks " << hits << "/" << total << " error " << max_error << " mm\n";
+                require(hits > 0 && hits == total && max_error < 0.001, "round and remeasure R5");
+            }
+            // Also verify conical chamfer detection & measurement on both inner bore and outer rim.
+            for (bool outer : {false, true}) {
+                std::vector<size_t> edges;
+                for (size_t i = 0; i < shape->edges.size(); ++i) {
+                    const auto &e = shape->edges[i];
+                    if (e.kind == EF::Kind::Rim && e.outer_rim == outer && e.normal.z() > 0.99)
+                        edges.push_back(i);
+                }
+                const auto result = EF::finish(*shape, edges, EF::Operation::Chamfer, 1.25, 0.45, run);
+                require(result.error == EF::Error::None, "chamfer ring 1.25");
+                Measuring measured(result.mesh);
+                size_t hits = 0, total = 0;
+                for (size_t i = 0; i < result.cut_faces.size(); ++i) {
+                    if (!result.cut_faces[i]) continue;
+                    ++total;
+                    const auto &t = result.mesh.indices[i];
+                    const Vec3d p = (result.mesh.vertices[t[0]] + result.mesh.vertices[t[1]] + result.mesh.vertices[t[2]]).cast<double>() / 3.;
+                    auto ch = measured.get_chamfer(i, p);
+                    if (ch && ch->conical) {
+                        ++hits;
+                        require(std::abs(ch->setback_a - 1.25) < 0.01 && std::abs(ch->setback_b - 1.25) < 0.01,
+                            "conical chamfer setbacks");
+                        require(std::abs(ch->angle_a - 0.25 * PI) < 0.02, "conical chamfer angle");
+                    } else if (hits == 0 && total == 1) {
+                        std::cout << "  miss sample facet=" << i << " p=" << p.transpose()
+                                  << " n=" << (result.mesh.vertices[t[1]]-result.mesh.vertices[t[0]]).cross(result.mesh.vertices[t[2]]-result.mesh.vertices[t[0]]).normalized().transpose() << "\n";
+                    }
+                }
+                std::cout << "conical outer=" << outer << " hits " << hits << "/" << total << "\n";
+                require(hits > 0 && hits == total, "detect all conical chamfer faces");
+            }
+        }
+        // Straight chamfer detection: C1.0 symmetric chamfer and 0.4x0.8 asymmetric chamfer on a 20x20x10 block.
+        {
+            auto check_block_chamfer = [](double sa, double sb) {
+                indexed_triangle_set box;
+                // Profile in XZ extruded along Y in [0, 20]:
+                // (0,0)-(20,0)-(20, 10-sb)-(20-sa, 10)-(0,10)
+                const std::vector<Vec2f> prof{{0.f, 0.f}, {20.f, 0.f}, {20.f, float(10. - sb)}, {float(20. - sa), 10.f}, {0.f, 10.f}};
+                const int n = int(prof.size());
+                for (float y : {0.f, 20.f})
+                    for (const auto &p : prof)
+                        box.vertices.emplace_back(p.x(), y, p.y());
+                for (int i = 0; i < n; ++i) {
+                    const int j = (i + 1) % n;
+                    box.indices.emplace_back(i, j, n + j);
+                    box.indices.emplace_back(i, n + j, n + i);
+                }
+                for (int i = 1; i + 1 < n; ++i) {
+                    box.indices.emplace_back(0, i + 1, i);
+                    box.indices.emplace_back(n, n + i, n + i + 1);
+                }
+                Measuring m(box);
+                // Side quad i=2 connects (20, 10-sb) to (20-sa, 10): faces 4 and 5.
+                const auto &t = box.indices[4];
+                const Vec3d p = (box.vertices[t[0]] + box.vertices[t[1]] + box.vertices[t[2]]).cast<double>() / 3.;
+                auto ch = m.get_chamfer(4, p);
+                require(ch && !ch->conical, "detect straight chamfer");
+                const double lo = std::min(ch->setback_a, ch->setback_b);
+                const double hi = std::max(ch->setback_a, ch->setback_b);
+                require(std::abs(lo - std::min(sa, sb)) < 0.005, "straight chamfer setback min");
+                require(std::abs(hi - std::max(sa, sb)) < 0.005, "straight chamfer setback max");
+                require(std::abs(ch->width - std::hypot(sa, sb)) < 0.005, "straight chamfer width");
+                require(std::abs(ch->corner_angle - 0.5 * PI) < 0.01, "straight chamfer corner angle");
+                require(std::abs(ch->length - 20.) < 0.005, "straight chamfer length");
+                // Main flat faces (bottom face 0, top face 8, left face 6) must NOT be detected as chamfers.
+                for (size_t f : {size_t(0), size_t(6), size_t(8)})
+                    require(!m.get_chamfer(f, box.vertices[box.indices[f][0]].cast<double>()), "reject main flat face as chamfer");
+            };
+            check_block_chamfer(1.0, 1.0);
+            check_block_chamfer(0.4, 0.8);
+        }
+        // A section cap with an unevenly sampled R5 fillet and split chords.
+        indexed_triangle_set cap;
+        cap.vertices.emplace_back(110.f, 100.f, 3.f);
+        for (double deg : {0., 8., 21., 32., 46., 61., 70., 82., 90.}) {
+            const double angle = deg * PI / 180.;
+            Vec3f p(110.f + float(5. * std::cos(angle)), 100.f, 3.f + float(5. * std::sin(angle)));
+            if (cap.vertices.size() > 1)
+                cap.vertices.emplace_back((cap.vertices.back() + p).eval() * 0.5f);
+            cap.vertices.push_back(p);
+        }
+        for (int i = 2; i < int(cap.vertices.size()); ++i)
+            cap.indices.emplace_back(0, i - 1, i);
+        Measuring section(cap, true);
+        const auto fillet = section.get_fillet_arc(7, cap.vertices[9].cast<double>());
+        require(fillet && std::abs(std::get<1>(fillet->get_circle()) - 5.) < 0.001, "section R5 arc");
+        require(!section.get_fillet_arc(0, Vec3d(112., 100., 3.)), "ignore straight section boundary");
+        // Direct picks on a revolved fillet must return the small profile radius,
+        // even far from the original coordinate axes and without a section.
+        for (double radius : {5., 4.992, 2.75}) {
+            indexed_triangle_set ring;
+            for (int i = 0; i < 64; ++i) {
+                const double az = 2. * PI * i / 64;
+                for (int j = 0; j <= 10; ++j) {
+                    const double t = 0.5 * PI * j / 10;
+                    const double radial = 20. - radius * std::cos(t);
+                    ring.vertices.emplace_back(float(100 + radial * std::cos(az)),
+                        float(110 + radial * std::sin(az)), float(2 + radius * std::sin(t)));
+                }
+            }
+            for (int i = 0; i < 64; ++i)
+                for (int j = 0; j < 10; ++j) {
+                    const int a = i * 11 + j, b = (i+1)%64 * 11 + j;
+                    ring.indices.emplace_back(a,b,b+1);
+                    ring.indices.emplace_back(a,b+1,a+1);
+                }
+            Measuring curved(ring, true);
+            for (int face : {0, 9, 19, 217, 1279}) {
+                const auto &tri = ring.indices[face];
+                const Vec3d pos = (ring.vertices[tri[0]] + ring.vertices[tri[1]] + ring.vertices[tri[2]]).cast<double>() / 3.;
+                const auto direct = curved.get_fillet_arc(face, pos);
+                require(direct && std::abs(std::get<1>(direct->get_circle()) - radius) < 0.0001,
+                    "direct fillet pick must preserve non-integer radii");
+            }
+        }
         const auto reference = circle_from_three_points({5, 0, 0}, {0, 5, 0}, {-5, 0, 0});
         const auto current = circle_from_three_points({30, 0, 3.2}, {24, -6, 3.2}, {18, 0, 3.2});
         require(reference && current, "fit both circular rims");

@@ -608,6 +608,465 @@ void check_multiple_holes(const std::filesystem::path &directory)
     fixtures(directory, "multi-hole-row", mesh);
 }
 
+enum class InnerShape { Circle, Hexagon, Square };
+
+indexed_triangle_set custom_tile(int sides, float half_w, float height,
+    const std::vector<std::pair<float, float>> &profile, bool through,
+    InnerShape shape = InnerShape::Circle)
+{
+    indexed_triangle_set m;
+    const auto add_ring = [&](float z, float radius, InnerShape kind) {
+        for (int i = 0; i < sides; ++i) {
+            if (kind == InnerShape::Hexagon && (sides % 6) == 0) {
+                const int per_side = sides / 6;
+                const int c0 = i / per_side;
+                const int c1 = (c0 + 1) % 6;
+                const double f = double(i % per_side) / double(per_side);
+                const double a0 = 2. * PI * c0 / 6., a1 = 2. * PI * c1 / 6.;
+                const double x = (1. - f) * radius * std::cos(a0) + f * radius * std::cos(a1);
+                const double y = (1. - f) * radius * std::sin(a0) + f * radius * std::sin(a1);
+                m.vertices.emplace_back(float(x), float(y), z);
+            } else {
+                const double a = 2. * PI * i / sides;
+                const double x = std::cos(a), y = std::sin(a);
+                const double r = (kind == InnerShape::Square) ? radius / std::max(std::abs(x), std::abs(y)) : radius;
+                m.vertices.emplace_back(float(r * x), float(r * y), z);
+            }
+        }
+    };
+    add_ring(0.f, half_w, InnerShape::Square);
+    add_ring(height, half_w, InnerShape::Square);
+    for (const auto &[z, radius] : profile)
+        add_ring(z, radius, shape);
+    const int last = int(m.vertices.size()) - sides;
+    for (int i = 0; i < sides; ++i) {
+        const int j = (i + 1) % sides;
+        quad(m, i, j, sides + j, sides + i);
+        for (int r = sides; r < last; r += sides)
+            quad(m, r + i, r + j, r + sides + j, r + sides + i);
+        if (through)
+            quad(m, j, i, last + i, last + j);
+    }
+    if (!through) {
+        const int center = int(m.vertices.size());
+        m.vertices.emplace_back(0.f, 0.f, 0.f);
+        for (int i = 0; i < sides; ++i)
+            m.indices.emplace_back(center, (i + 1) % sides, i);
+        for (int i = 1; i + 1 < sides; ++i)
+            m.indices.emplace_back(last, last + i, last + i + 1);
+    }
+    return m;
+}
+
+indexed_triangle_set weld_tiles_x(const std::vector<indexed_triangle_set> &tiles, float half_w, float pitch)
+{
+    if (tiles.size() == 1)
+        return tiles.front();
+    indexed_triangle_set mesh;
+    std::map<std::array<int64_t, 3>, int> vertices;
+    for (size_t i = 0; i < tiles.size(); ++i) {
+        const auto &tile = tiles[i];
+        for (const auto &source : tile.indices) {
+            const auto at_side = [&](float x) {
+                for (int id : source)
+                    if (std::abs(tile.vertices[id].x() - x) > 1e-4f)
+                        return false;
+                return true;
+            };
+            if ((i > 0 && at_side(-half_w)) || (i + 1 < tiles.size() && at_side(half_w)))
+                continue;
+            stl_triangle_vertex_indices result;
+            for (int j = 0; j < 3; ++j) {
+                auto vertex = tile.vertices[source[j]];
+                vertex.x() += pitch * float(i);
+                const std::array<int64_t, 3> key{
+                    int64_t(std::llround(double(vertex.x()) * 100000.)),
+                    int64_t(std::llround(double(vertex.y()) * 100000.)),
+                    int64_t(std::llround(double(vertex.z()) * 100000.))
+                };
+                const auto [found, inserted] = vertices.try_emplace(key, int(mesh.vertices.size()));
+                if (inserted)
+                    mesh.vertices.push_back(vertex);
+                result[j] = found->second;
+            }
+            mesh.indices.push_back(result);
+        }
+    }
+    return mesh;
+}
+
+void collect_bottom_edges(const Slic3r::MeshEdgeFinish::Analysis &ef, const indexed_triangle_set &m,
+    std::vector<size_t> &outer, std::vector<size_t> &rims)
+{
+    outer.clear();
+    rims.clear();
+    for (size_t i = 0; i < ef.edges.size(); ++i) {
+        const auto &e = ef.edges[i];
+        bool on_bottom = !e.corners.empty();
+        for (int v : e.corners)
+            on_bottom &= std::abs(double(m.vertices[v].z())) < 1e-4;
+        if (on_bottom)
+            (e.kind == Slic3r::MeshEdgeFinish::Kind::Rim ? rims : outer).push_back(i);
+    }
+}
+
+void check_bidirectional_chamfer_and_resize()
+{
+    namespace EF = Slic3r::MeshEdgeFinish;
+    const Eigen::Matrix3d id_mat = Eigen::Matrix3d::Identity();
+
+    struct Specimen {
+        const char *label;
+        int sides;
+        int hole_count;
+    };
+    const std::vector<Specimen> specimens{
+        {"H1-N24", 24, 1},
+        {"H1-N32", 32, 1},
+        {"H2-N32", 32, 2}
+    };
+
+    for (const auto &sp : specimens) {
+        std::vector<indexed_triangle_set> tiles(size_t(sp.hole_count),
+            custom_tile(sp.sides, 16.f, 6.f, {{6.f, 1.5f}, {0.f, 1.5f}}, true));
+        const indexed_triangle_set base = weld_tiles_x(tiles, 16.f, 32.f);
+
+        // Order A: Chamfer (outer, rims, outer+rims, rims+outer) -> FaceEdit analyze & DeltaOffset +0.15 mm resize
+        const auto ef_base = EF::analyze(base, id_mat, run);
+        check(bool(ef_base), std::string(sp.label) + " EF analyze baseline");
+        std::vector<size_t> outer, rims;
+        collect_bottom_edges(*ef_base, base, outer, rims);
+        check(outer.size() == 4 && int(rims.size()) == sp.hole_count,
+            std::string(sp.label) + " baseline bottom edges");
+
+        std::vector<size_t> outer_plus_rims = outer;
+        outer_plus_rims.insert(outer_plus_rims.end(), rims.begin(), rims.end());
+        std::vector<size_t> rims_plus_outer = rims;
+        rims_plus_outer.insert(rims_plus_outer.end(), outer.begin(), outer.end());
+
+        const std::array<std::pair<const char *, std::vector<size_t>>, 4> combos{{
+            {"outer", outer},
+            {"rims", rims},
+            {"outer+rims", outer_plus_rims},
+            {"rims+outer", rims_plus_outer}
+        }};
+
+        for (const auto &[mode_name, sel_edges] : combos) {
+            const std::string tag = std::string(sp.label) + " [chamfer->resize " + mode_name + "]";
+            const auto cut = EF::finish(*ef_base, sel_edges, EF::Operation::Chamfer, 0.4, 0.45, run);
+            check(cut.error == EF::Error::None, tag + " EF finish err=" + std::to_string(int(cut.error)));
+            check(Slic3r::TriangleMesh(cut.mesh).stats().open_edges == 0, tag + " open edges after chamfer");
+
+            const auto fe = prepare(cut.mesh);
+            auto holes = find_all_holes(*fe, run);
+            check(int(holes.size()) == sp.hole_count, tag + " find_all_holes count=" + std::to_string(holes.size()));
+            std::sort(holes.begin(), holes.end(), [&](const auto &a, const auto &b) {
+                return (fe->geometry->local_origin + a->center).x() < (fe->geometry->local_origin + b->center).x();
+            });
+
+            const bool rim_chamfered = std::string(mode_name) != "outer";
+            const double expected_outer_d = 3.0 + 2. * (0.4 / std::cos(PI / double(sp.sides)));
+            for (const auto &h : holes) {
+                check(h->profile.opening_count == 2, tag + " opening_count");
+                check(h->profile.min_gon_sides == uint16_t(sp.sides), tag + " min_gon_sides");
+                near(6.0, h->profile.total_depth, (tag + " total_depth").c_str());
+                near(3.0, h->diameters.front(), (tag + " bore diameter").c_str());
+                if (rim_chamfered) {
+                    check(h->diameters.size() == 2, tag + " chamfered stage count");
+                    near(expected_outer_d, h->diameters.back(), (tag + " chamfer outer diameter").c_str());
+                    check(h->profile.segments.size() == 2, tag + " segment count");
+                    check(h->profile.segments[0].kind == HoleSegmentKind::ConicalBevel, tag + " primary bevel segment");
+                    near(0.4, h->profile.segments[0].axial_len, (tag + " bevel axial_len").c_str());
+                    check(h->profile.segments[1].kind == HoleSegmentKind::Cylinder, tag + " bore cylinder segment");
+                    near(5.6, h->profile.segments[1].axial_len, (tag + " bore axial_len").c_str());
+                } else {
+                    check(h->diameters.size() == 1, tag + " unchamfered stage count");
+                }
+            }
+
+            // On multi-hole plate, verify single-hole resize leaves unselected hole untouched.
+            if (sp.hole_count > 1) {
+                Request single_req;
+                single_req.operation = Operation::Diameter;
+                single_req.use_batch_targets = true;
+                single_req.target_holes = {holes.front()};
+                single_req.diameter_mode = DiameterEditMode::DeltaOffset;
+                single_req.value = 0.15;
+                const auto one_res = edit(*fe, single_req, run);
+                check(one_res.error == Error::None, tag + " single hole resize");
+                check(one_res.edited_holes.size() == 1, tag + " edited_holes count 1");
+                check(one_res.source_facets.size() == one_res.mesh.indices.size(), tag + " source_facets size");
+                const auto fe_one = prepare(one_res.mesh);
+                auto after_one = find_all_holes(*fe_one, run);
+                check(int(after_one.size()) == sp.hole_count, tag + " hole count after single resize");
+                std::sort(after_one.begin(), after_one.end(), [&](const auto &a, const auto &b) {
+                    return (fe_one->geometry->local_origin + a->center).x() < (fe_one->geometry->local_origin + b->center).x();
+                });
+                near(3.15, after_one[0]->diameters.front(), (tag + " resized hole 0 bore").c_str());
+                near(3.00, after_one[1]->diameters.front(), (tag + " untouched hole 1 bore").c_str());
+            }
+
+            // Batch resize all holes by +0.15 mm and verify preserved 0.4 mm x 45-deg chamfer leg.
+            Request batch_req;
+            batch_req.operation = Operation::Diameter;
+            batch_req.use_batch_targets = true;
+            for (const auto &h : holes)
+                batch_req.target_holes.push_back(h);
+            batch_req.diameter_mode = DiameterEditMode::DeltaOffset;
+            batch_req.value = 0.15;
+            const auto resized = edit(*fe, batch_req, run);
+            check(resized.error == Error::None, tag + " batch resize err=" + std::to_string(int(resized.error)));
+            check(Slic3r::TriangleMesh(resized.mesh).stats().open_edges == 0, tag + " open edges after resize");
+            check(int(resized.edited_holes.size()) == sp.hole_count, tag + " edited_holes batch count");
+            check(resized.source_facets.size() == resized.mesh.indices.size(), tag + " batch source_facets");
+            check(bool(EF::analyze(resized.mesh, id_mat, run)), tag + " EF re-analyze after resize");
+
+            const auto fe_after = prepare(resized.mesh);
+            const auto holes_after = find_all_holes(*fe_after, run);
+            check(int(holes_after.size()) == sp.hole_count, tag + " re-find_all_holes after resize");
+            for (const auto &h : holes_after) {
+                near(3.15, h->diameters.front(), (tag + " resized bore 3.15").c_str());
+                if (rim_chamfered) {
+                    near(expected_outer_d + 0.15, h->diameters.back(), (tag + " preserved chamfer outer leg").c_str());
+                    near(0.4, h->profile.segments[0].axial_len, (tag + " preserved chamfer axial depth 0.4").c_str());
+                }
+            }
+        }
+
+        // Order B: FaceEdit DeltaOffset +0.15 mm resize -> EdgeFinish analyze & 0.4 mm chamfer across all 4 combos
+        const auto fe_orig = prepare(base);
+        const auto orig_holes = find_all_holes(*fe_orig, run);
+        check(int(orig_holes.size()) == sp.hole_count, std::string(sp.label) + " orig hole count");
+        Request pre_req;
+        pre_req.operation = Operation::Diameter;
+        pre_req.use_batch_targets = true;
+        for (const auto &h : orig_holes)
+            pre_req.target_holes.push_back(h);
+        pre_req.diameter_mode = DiameterEditMode::DeltaOffset;
+        pre_req.value = 0.15;
+        const auto pre_resized = edit(*fe_orig, pre_req, run);
+        check(pre_resized.error == Error::None, std::string(sp.label) + " Order B pre-resize");
+
+        const auto ef_after_resize = EF::analyze(pre_resized.mesh, id_mat, run);
+        check(bool(ef_after_resize), std::string(sp.label) + " Order B EF analyze");
+        std::vector<size_t> b_outer, b_rims;
+        collect_bottom_edges(*ef_after_resize, pre_resized.mesh, b_outer, b_rims);
+        check(b_outer.size() == 4 && int(b_rims.size()) == sp.hole_count,
+            std::string(sp.label) + " Order B bottom edges recognized after resize");
+
+        std::vector<size_t> b_outer_rims = b_outer;
+        b_outer_rims.insert(b_outer_rims.end(), b_rims.begin(), b_rims.end());
+        std::vector<size_t> b_rims_outer = b_rims;
+        b_rims_outer.insert(b_rims_outer.end(), b_outer.begin(), b_outer.end());
+
+        const std::array<std::pair<const char *, std::vector<size_t>>, 4> b_combos{{
+            {"outer", b_outer},
+            {"rims", b_rims},
+            {"outer+rims", b_outer_rims},
+            {"rims+outer", b_rims_outer}
+        }};
+        for (const auto &[mode_name, sel_edges] : b_combos) {
+            const std::string tag = std::string(sp.label) + " [resize->chamfer " + mode_name + "]";
+            const auto cut = EF::finish(*ef_after_resize, sel_edges, EF::Operation::Chamfer, 0.4, 0.45, run);
+            check(cut.error == EF::Error::None, tag + " EF finish err=" + std::to_string(int(cut.error)));
+            check(Slic3r::TriangleMesh(cut.mesh).stats().open_edges == 0, tag + " open edges");
+            const auto fe_final = prepare(cut.mesh);
+            const auto final_holes = find_all_holes(*fe_final, run);
+            check(int(final_holes.size()) == sp.hole_count, tag + " final hole count");
+            for (const auto &h : final_holes)
+                near(3.15, h->diameters.front(), (tag + " final bore 3.15").c_str());
+        }
+    }
+}
+
+void check_hole_spec_matrix_and_batch(const std::filesystem::path &directory)
+{
+    // 9-tile plate along X (pitch = 24 mm, half_w = 12 mm, height = 10 mm):
+    // 0: Ø3.00 through-hole (x = 0)
+    // 1: Ø3.00 through-hole #2 (x = 24)
+    // 2: Ø3.04 dowel through-hole (x = 48)
+    // 3: Ø3.00 flat-bottom blind hole (x = 72, z = 2..10)
+    // 4: Ø6/Ø3 shallow cylindrical counterbore (x = 96, depth = 2.0 mm)
+    // 5: Ø6/Ø3 deep cylindrical counterbore (x = 120, depth = 4.0 mm)
+    // 6: Ø6/Ø3 1.5 mm cylindrical counterbore (x = 144, depth = 1.5 mm)
+    // 7: Ø6/Ø3 top forward 90-deg countersink (x = 168, depth = 1.5 mm)
+    // 8: Ø6/Ø3 bottom reverse 90-deg countersink (x = 192, depth = 1.5 mm)
+    const std::vector<indexed_triangle_set> tiles{
+        custom_tile(32, 12.f, 10.f, {{10.f, 1.50f}, {0.f, 1.50f}}, true),
+        custom_tile(32, 12.f, 10.f, {{10.f, 1.50f}, {0.f, 1.50f}}, true),
+        custom_tile(32, 12.f, 10.f, {{10.f, 1.52f}, {0.f, 1.52f}}, true),
+        custom_tile(32, 12.f, 10.f, {{10.f, 1.50f}, {2.f, 1.50f}}, false),
+        custom_tile(32, 12.f, 10.f, {{10.f, 3.00f}, {8.f, 3.00f}, {8.f, 1.50f}, {0.f, 1.50f}}, true),
+        custom_tile(32, 12.f, 10.f, {{10.f, 3.00f}, {6.f, 3.00f}, {6.f, 1.50f}, {0.f, 1.50f}}, true),
+        custom_tile(32, 12.f, 10.f, {{10.f, 3.00f}, {8.5f, 3.00f}, {8.5f, 1.50f}, {0.f, 1.50f}}, true),
+        custom_tile(32, 12.f, 10.f, {{10.f, 3.00f}, {8.5f, 1.50f}, {0.f, 1.50f}}, true),
+        custom_tile(32, 12.f, 10.f, {{10.f, 1.50f}, {1.5f, 1.50f}, {0.f, 3.00f}}, true)
+    };
+    const indexed_triangle_set mesh = weld_tiles_x(tiles, 12.f, 24.f);
+    fixtures(directory, "nine-hole-specs", mesh);
+    const auto a = prepare(mesh);
+    SkippedHoleInfo skipped;
+    auto holes = find_all_holes(*a, run, &skipped);
+    check(holes.size() == 9, "9 distinct recognized holes");
+    check(skipped.coarse_polygon_openings == 0 && skipped.non_closed_or_irregular == 0, "no skipped holes on clean spec plate");
+
+    std::sort(holes.begin(), holes.end(), [&](const auto &x, const auto &y) {
+        return (a->geometry->local_origin + x->center).x() < (a->geometry->local_origin + y->center).x();
+    });
+
+    const auto x_index = [&](const Hole &h) {
+        return int(std::lround((a->geometry->local_origin + h.center).x() / 24.));
+    };
+    for (int i = 0; i < 9; ++i)
+        check(x_index(*holes[i]) == i, "hole X slot index");
+
+    // 1. Ø3.00 through-hole matches ONLY tiles 0 & 1 (strictly rejects Ø3.04, blind, counterbores, countersinks)
+    const auto m_single = match_same_spec_holes(*a, holes, *holes[0], HoleMatchScope::Single);
+    check(m_single.size() == 1 && x_index(*m_single[0]) == 0, "Single scope matches only reference");
+    for (auto scope : {HoleMatchScope::ParallelSameSpec, HoleMatchScope::AllSameSpec}) {
+        const auto m = match_same_spec_holes(*a, holes, *holes[0], scope);
+        check(m.size() == 2 && x_index(*m[0]) == 0 && x_index(*m[1]) == 1,
+            "Ø3.00 through-hole matches only the two Ø3.00 through-holes");
+    }
+
+    // 2. Ø3.04 dowel hole never matches Ø3.00
+    check(match_same_spec_holes(*a, holes, *holes[2], HoleMatchScope::AllSameSpec).size() == 1,
+        "Ø3.04 strictly isolated from Ø3.00");
+
+    // 3. Ø3.00 blind hole never matches through-holes
+    check(holes[3]->profile.opening_count == 1 && holes[3]->profile.segments.back().kind == HoleSegmentKind::FlatBottomCap,
+        "blind hole profile has FlatBottomCap");
+    check(match_same_spec_holes(*a, holes, *holes[3], HoleMatchScope::AllSameSpec).size() == 1,
+        "blind hole strictly isolated from through-holes");
+
+    // 4. Shallow (2.0 mm) vs deep (4.0 mm) vs 1.5 mm counterbore never cross-match
+    for (int cb_idx : {4, 5, 6})
+        check(match_same_spec_holes(*a, holes, *holes[cb_idx], HoleMatchScope::AllSameSpec).size() == 1,
+            "counterbores of different depths or vs countersink strictly isolated");
+
+    // 5. Top forward 90-deg countersink (tile 7) vs bottom reverse 90-deg countersink (tile 8)
+    const auto cs_parallel = match_same_spec_holes(*a, holes, *holes[7], HoleMatchScope::ParallelSameSpec);
+    check(cs_parallel.size() == 1 && x_index(*cs_parallel[0]) == 7,
+        "ParallelSameSpec rejects reverse countersink and cylindrical counterbore");
+    const auto cs_all = match_same_spec_holes(*a, holes, *holes[7], HoleMatchScope::AllSameSpec);
+    check(cs_all.size() == 2 && x_index(*cs_all[0]) == 7 && x_index(*cs_all[1]) == 8,
+        "AllSameSpec matches opposite-facing countersink of identical spec while rejecting counterbores");
+
+    // 6. CRITICAL: Empty target_holes with use_batch_targets == true MUST return Error::Selection (never fall back to request.hole!)
+    Request empty_batch;
+    empty_batch.operation = Operation::Diameter;
+    empty_batch.use_batch_targets = true;
+    empty_batch.hole = holes[0];
+    empty_batch.value = 3.5;
+    check(edit(*a, empty_batch, run).error == Error::Selection, "empty batch target_holes must not fall back to request.hole");
+
+    // Duplicate hole in target_holes must return Error::Boundary
+    Request dup_batch = empty_batch;
+    dup_batch.target_holes = {holes[0], holes[0]};
+    check(edit(*a, dup_batch, run).error == Error::Boundary, "duplicate shared-vertex target_holes rejected");
+
+    // 7. Atomic batch edit on the two Ø3.00 through-holes leaves Ø3.04 and all other features untouched
+    Request batch;
+    batch.operation = Operation::Diameter;
+    batch.use_batch_targets = true;
+    batch.target_holes = {holes[0], holes[1]};
+    Request move = batch;
+    move.operation = Operation::MoveHole;
+    move.direction = Vec3::UnitY();
+    move.value = 1.25;
+    const auto shifted = edit(*a, move, run);
+    check(shifted.error == Error::None && shifted.edited_holes.size() == 2, "move two holes together");
+    auto moved = prepare(shifted.mesh);
+    const auto moved_holes = find_all_holes(*moved, run);
+    check(moved_holes.size() == 9, "batch move preserves all holes");
+    for (const auto &h : moved_holes) {
+        const Vec3 c = moved->geometry->local_origin + h->center;
+        near(c.x() < 36. ? 1.25 : 0., c.y(), "only selected holes move");
+    }
+    move.target_holes.clear();
+    move.hole = holes[0];
+    check(edit(*a, move, run).error == Error::Selection, "empty move does not move the seed");
+    batch.diameter_mode = DiameterEditMode::DeltaOffset;
+    batch.diameter_deltas = {0.30};
+    const auto res = edit(*a, batch, run);
+    check(res.error == Error::None, "atomic batch resize of two Ø3.00 holes");
+    check(res.edited_holes.size() == 2, "edited_holes records both batch targets");
+    check(res.source_facets.size() == res.mesh.indices.size(), "source_facets populated for batch resize");
+    near(0., res.edited_holes[0].new_center.x(), "edited_holes[0] local center X");
+    near(24., res.edited_holes[1].new_center.x(), "edited_holes[1] local center X");
+    near(3.30, res.edited_holes[0].new_diameters.front(), "edited_holes[0] new diameter");
+
+    const auto a_after = prepare(res.mesh);
+    auto after_holes = find_all_holes(*a_after, run);
+    check(after_holes.size() == 9, "all 9 holes remain valid after batch resize");
+    std::sort(after_holes.begin(), after_holes.end(), [&](const auto &x, const auto &y) {
+        return (a_after->geometry->local_origin + x->center).x() < (a_after->geometry->local_origin + y->center).x();
+    });
+    near(3.30, after_holes[0]->diameters.front(), "tile 0 resized to Ø3.30");
+    near(3.30, after_holes[1]->diameters.front(), "tile 1 resized to Ø3.30");
+    near(3.04, after_holes[2]->diameters.front(), "tile 2 Ø3.04 untouched");
+    near(3.00, after_holes[3]->diameters.front(), "tile 3 blind Ø3.00 untouched");
+    near(3.00, after_holes[4]->diameters.front(), "tile 4 counterbore untouched");
+    near(3.00, after_holes[7]->diameters.front(), "tile 7 countersink untouched");
+}
+
+void check_wall_breach_skipped_and_provenance()
+{
+    // 1. Adjacent-hole wall-breach self-intersection rejection:
+    // Two Ø4.0 through-holes separated by 4.6 mm pitch (half_w = 2.3 mm -> 0.6 mm separating wall).
+    const std::vector<indexed_triangle_set> close_tiles{
+        custom_tile(32, 2.3f, 6.f, {{6.f, 2.0f}, {0.f, 2.0f}}, true),
+        custom_tile(32, 2.3f, 6.f, {{6.f, 2.0f}, {0.f, 2.0f}}, true)
+    };
+    const auto close_mesh = weld_tiles_x(close_tiles, 2.3f, 4.6f);
+    const auto close_a = prepare(close_mesh);
+    const auto close_holes = find_all_holes(*close_a, run);
+    check(close_holes.size() == 2, "two close holes recognized");
+
+    Request safe_expand;
+    safe_expand.operation = Operation::Diameter;
+    safe_expand.use_batch_targets = true;
+    safe_expand.target_holes = {close_holes[0], close_holes[1]};
+    safe_expand.diameter_mode = DiameterEditMode::DeltaOffset;
+    safe_expand.value = 0.20; // Ø4.0 -> Ø4.2, remaining wall = 0.4 mm
+    check(edit(*close_a, safe_expand, run).error == Error::None, "safe adjacent hole expansion succeeds");
+
+    Request breach_expand = safe_expand;
+    breach_expand.value = 0.80; // Ø4.0 -> Ø4.8, radii sum 2.4 + 2.4 = 4.8 > 4.6 pitch -> wall breach!
+    check(edit(*close_a, breach_expand, run).error == Error::Boundary,
+        "adjacent-hole wall-breach self-intersection must be rejected");
+
+    // 2. SkippedHoleInfo reporting for < 8-gon coarse circular opening (hexagon) and non-circular cutout (square)
+    const std::vector<indexed_triangle_set> mixed_tiles{
+        custom_tile(24, 10.f, 6.f, {{6.f, 2.0f}, {0.f, 2.0f}}, true, InnerShape::Circle),
+        custom_tile(24, 10.f, 6.f, {{6.f, 2.0f}, {0.f, 2.0f}}, true, InnerShape::Hexagon),
+        custom_tile(24, 10.f, 6.f, {{6.f, 2.0f}, {0.f, 2.0f}}, true, InnerShape::Square)
+    };
+    const auto mixed_mesh = weld_tiles_x(mixed_tiles, 10.f, 20.f);
+    const auto mixed_a = prepare(mixed_mesh);
+    SkippedHoleInfo skipped;
+    const auto valid_holes = find_all_holes(*mixed_a, run, &skipped);
+    check(valid_holes.size() == 1 && valid_holes[0]->profile.min_gon_sides == 24, "only 24-gon circular hole accepted");
+    check(skipped.coarse_polygon_openings == 2, "6-gon through-hole reports 2 coarse polygon openings");
+    check(skipped.non_closed_or_irregular == 2, "square through-cutout reports 2 non-circular openings");
+
+    // 3. EditedPlaneMap & source_facets provenance on planar offset
+    const auto b_mesh = boss();
+    const auto b_a = prepare(b_mesh);
+    const int cap = planar(*b_a, Vec3::UnitZ(), 8.);
+    Request offset_req;
+    offset_req.patches = {cap};
+    offset_req.value = 2.5;
+    const auto off_res = edit(*b_a, offset_req, run);
+    check(off_res.error == Error::None, "boss offset provenance");
+    check(off_res.edited_planes.size() == 1 && off_res.edited_planes[0].old_patch == cap, "EditedPlaneMap recorded");
+    near(8.0, off_res.edited_planes[0].old_origin.z(), "old plane Z");
+    near(10.5, off_res.edited_planes[0].new_origin.z(), "new plane Z");
+    check(off_res.source_facets.size() == off_res.mesh.indices.size(), "planar offset source_facets size");
+    for (uint32_t sf : off_res.source_facets)
+        check(sf < b_mesh.indices.size(), "valid source_facet index");
+}
+
 void benchmark()
 {
     using Clock = std::chrono::steady_clock;
@@ -675,6 +1134,9 @@ try {
     hole_cases(directory);
     cached_validation_cases();
     check_multiple_holes(directory);
+    check_bidirectional_chamfer_and_resize();
+    check_hole_spec_matrix_and_batch(directory);
+    check_wall_breach_skipped_and_provenance();
     std::cout << "Face edit cases passed\n";
     return 0;
 } catch (const std::exception &error) {

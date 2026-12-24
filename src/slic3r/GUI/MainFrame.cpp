@@ -577,7 +577,7 @@ void MainFrame::update_title()
     }
 
     if (wxGetApp().is_editor()) {
-        SetTitle(title + wxString(MEASURE_SECTION_NAME " " MEASURE_SECTION_VERSION));
+        SetTitle(title + wxString(MEASURE_SECTION_NAME " " MEASURE_SECTION_DISPLAY_VERSION " (PrusaSlicer " SLIC3R_VERSION ")"));
         return;
     }
 

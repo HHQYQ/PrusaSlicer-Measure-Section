@@ -7,7 +7,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <functional>
 #include <iostream>
+#include <map>
+#include <set>
 #include <stdexcept>
 
 namespace {
@@ -183,6 +187,40 @@ Result require_finish(const Analysis &a, const std::vector<size_t> &edges, Opera
 
 void check_booleans()
 {
+    std::vector<Eigen::Vector2f> circle;
+    for (int i = 0; i < 32; ++i)
+        circle.emplace_back(float(5. * std::cos(i * pi / 16.)), float(5. * std::sin(i * pi / 16.)));
+    const auto cylinder = analyze(prism(circle), Eigen::Matrix3d::Identity(), never_cancel);
+    check(cylinder && rims(*cylinder).size() == 2, "recognize both exterior cylinder rims");
+    const auto outside = rims(*cylinder);
+    check(limits(*cylinder, outside, Operation::Fillet).maximum < 5., "outer fillet cannot cross the axis");
+    const auto rounded = finish(*cylinder, outside, Operation::Fillet, 0.6, 0.45, never_cancel);
+    check(rounded.error == Error::None && valid_edited_mesh(rounded.mesh, cylinder->euler),
+        "paired outer fillets produce a closed cylinder");
+    const auto stretched = analyze(prism(circle), Eigen::Vector3d(2., 1., 1.).asDiagonal().toDenseMatrix(), never_cancel);
+    check(stretched && rims(*stretched).empty(), "reject elliptical outer rim");
+    auto washer_mesh = plate(64, true);
+    for (size_t i = 0; i < washer_mesh.vertices.size(); ++i) {
+        auto &p = washer_mesh.vertices[i];
+        p.head<2>() = p.head<2>().normalized() * (i < 128 ? 15.f : 6.f);
+        if (p.z() > 0.f)
+            p.z() = 8.f;
+    }
+    const auto washer = analyze(washer_mesh, Eigen::Matrix3d::Identity(), never_cancel);
+    check(washer && rims(*washer).size() == 4, "washer has four independent circular edges");
+    std::vector<size_t> top_rims;
+    for (size_t id : rims(*washer))
+        if (washer->edges[id].normal.z() > 0.99)
+            top_rims.push_back(id);
+    check(top_rims.size() == 2 && washer->edges[top_rims[0]].outer_rim != washer->edges[top_rims[1]].outer_rim,
+        "distinguish concentric inner and outer rims");
+    const auto pair = finish(*washer, top_rims, Operation::Fillet, 0.6, 0.45, never_cancel);
+    check(pair.error == Error::None && valid_edited_mesh(pair.mesh, washer->euler),
+        "inner and outer fillets preserve the through hole");
+    std::reverse(top_rims.begin(), top_rims.end());
+    const auto reversed = finish(*washer, top_rims, Operation::Fillet, 0.6, 0.45, never_cancel);
+    check(reversed.error == Error::None && valid_edited_mesh(reversed.mesh, washer->euler),
+        "concentric fillets also work in reverse selection order");
     const auto box = prism({{0.f, 0.f}, {40.f, 0.f}, {40.f, 30.f}, {0.f, 30.f}});
     const auto a = analyze(box, Eigen::Matrix3d::Identity(), never_cancel);
     const size_t first = upright_at(*a, 0., 0.), opposite = upright_at(*a, 40., 30.);
@@ -310,12 +348,367 @@ void check_booleans()
     check(std::abs(bore(tilted_round.mesh, 3.25) - bore(tilted_input, 3.25)) < 1e-5, "rotated rim does not change lower bore");
 }
 #endif
+
+indexed_triangle_set make_voxel_solid(const std::vector<float> &xs, const std::vector<float> &ys,
+    const std::vector<float> &zs, const std::function<bool(int, int, int)> &occupied)
+{
+    const int nx = int(xs.size()), ny = int(ys.size()), nz = int(zs.size());
+    indexed_triangle_set raw;
+    auto vid = [&](int ix, int iy, int iz) { return (iz * ny + iy) * nx + ix; };
+    std::vector<int> remap(size_t(nx * ny * nz), -1);
+    auto get_v = [&](int ix, int iy, int iz) {
+        const int id = vid(ix, iy, iz);
+        if (remap[id] < 0) {
+            remap[id] = int(raw.vertices.size());
+            raw.vertices.emplace_back(xs[ix], ys[iy], zs[iz]);
+        }
+        return remap[id];
+    };
+    for (int iz = 0; iz + 1 < nz; ++iz)
+        for (int iy = 0; iy + 1 < ny; ++iy)
+            for (int ix = 0; ix + 1 < nx; ++ix) {
+                if (!occupied(ix, iy, iz))
+                    continue;
+                if (iz == 0 || !occupied(ix, iy, iz - 1))
+                    quad(raw, get_v(ix, iy, iz), get_v(ix, iy + 1, iz), get_v(ix + 1, iy + 1, iz), get_v(ix + 1, iy, iz));
+                if (iz + 2 == nz || !occupied(ix, iy, iz + 1))
+                    quad(raw, get_v(ix, iy, iz + 1), get_v(ix + 1, iy, iz + 1), get_v(ix + 1, iy + 1, iz + 1), get_v(ix, iy + 1, iz + 1));
+                if (iy == 0 || !occupied(ix, iy - 1, iz))
+                    quad(raw, get_v(ix, iy, iz), get_v(ix + 1, iy, iz), get_v(ix + 1, iy, iz + 1), get_v(ix, iy, iz + 1));
+                if (iy + 2 == ny || !occupied(ix, iy + 1, iz))
+                    quad(raw, get_v(ix + 1, iy + 1, iz), get_v(ix, iy + 1, iz), get_v(ix, iy + 1, iz + 1), get_v(ix + 1, iy + 1, iz + 1));
+                if (ix == 0 || !occupied(ix - 1, iy, iz))
+                    quad(raw, get_v(ix, iy + 1, iz), get_v(ix, iy, iz), get_v(ix, iy, iz + 1), get_v(ix, iy + 1, iz + 1));
+                if (ix + 2 == nx || !occupied(ix + 1, iy, iz))
+                    quad(raw, get_v(ix + 1, iy, iz), get_v(ix + 1, iy + 1, iz), get_v(ix + 1, iy + 1, iz + 1), get_v(ix + 1, iy, iz + 1));
+            }
+    return raw;
+}
+
+indexed_triangle_set multi_hole_plate_d3(int n, int count)
+{
+    auto tile = plate(n, true);
+    for (int i = 2 * n; i < 4 * n; ++i) {
+        tile.vertices[i].x() *= 0.3f;
+        tile.vertices[i].y() *= 0.3f;
+    }
+    if (count <= 1)
+        return tile;
+    indexed_triangle_set mesh;
+    std::map<std::array<int, 3>, int> verts;
+    for (int i = 0; i < count; ++i) {
+        for (const auto &t : tile.indices) {
+            auto at = [&](float x) {
+                for (int j = 0; j < 3; ++j)
+                    if (std::abs(tile.vertices[t[j]].x() - x) > 1e-5f)
+                        return false;
+                return true;
+            };
+            if ((i > 0 && at(-16.f)) || (i + 1 < count && at(16.f)))
+                continue;
+            stl_triangle_vertex_indices out;
+            for (int j = 0; j < 3; ++j) {
+                auto p = tile.vertices[t[j]];
+                p.x() += 32.f * float(i);
+                std::array<int, 3> key{
+                    int(std::lround(double(p.x()) * 10000.)),
+                    int(std::lround(double(p.y()) * 10000.)),
+                    int(std::lround(double(p.z()) * 10000.))};
+                auto [it, ok] = verts.try_emplace(key, int(mesh.vertices.size()));
+                if (ok)
+                    mesh.vertices.emplace_back(float(key[0]) / 10000.f, float(key[1]) / 10000.f, float(key[2]) / 10000.f);
+                out[j] = it->second;
+            }
+            mesh.indices.push_back(out);
+        }
+    }
+    return mesh;
+}
+
+void check_bed_contact_selection()
+{
+    using Affine3d = Eigen::Transform<double, 3, Eigen::Affine>;
+    using Affine3dDontAlign = Eigen::Transform<double, 3, Eigen::Affine, Eigen::DontAlign>;
+
+    // 1. Flat plate on Z = 0 with circular through-hole (N = 32).
+    const auto p32 = plate(32, true);
+    const auto a32 = analyze(p32, Eigen::Matrix3d::Identity(), never_cancel);
+    check(bool(a32), "analyze N=32 through-hole plate");
+    const BedContactSelection flat_sel = analyze_bed_contact_edges(*a32, Affine3d::Identity());
+    check(flat_sel.status == BedContactStatus::Ok, "flat plate on Z=0 status Ok");
+    check(std::abs(flat_sel.world_min_z) < 1e-6, "flat plate world_min_z == 0");
+    check(flat_sel.bed_patches.size() == 1, "flat plate has 1 bed patch");
+    check(flat_sel.outer_contour_edges.size() == 4, "flat plate has 4 outer contour bed edges");
+    check(flat_sel.inner_hole_rims.size() == 1, "flat plate selects only bottom Z=0 circular hole rim");
+    check(flat_sel.inner_cutout_straight_edges.empty(), "flat circular-hole plate has no inner straight cutout edges");
+    check(flat_sel.skipped.count_coarse_circle == 0 && flat_sel.skipped.count_non_circular == 0 &&
+          flat_sel.skipped.count_limit_zero == 0, "flat N=32 plate skips zero loops");
+
+    // Verify DontAlign Transform3d overload returns identical selection.
+    Affine3dDontAlign unaligned_id = Affine3dDontAlign::Identity();
+    const BedContactSelection flat_unaligned = analyze_bed_contact_edges(*a32, unaligned_id);
+    check(flat_unaligned.status == BedContactStatus::Ok &&
+          flat_unaligned.outer_contour_edges == flat_sel.outer_contour_edges &&
+          flat_unaligned.inner_hole_rims == flat_sel.inner_hole_rims,
+          "DontAlign Transform3d overload matches aligned Affine3d");
+
+    // 2. Rotated + scaled + flipped + mirrored instances (verifying scale is NEVER applied twice!).
+    {
+        // Upside-down (180 deg around X) + Z scale 2.5 (local z=6 -> -15, shifted +15 to Z=0) + XY rotation + uniform XY scale 1.8.
+        Affine3d flipped = Affine3d::Identity();
+        const Eigen::Matrix3d rot_z = Eigen::AngleAxisd(0.61, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        const Eigen::Matrix3d flip_x = Eigen::AngleAxisd(pi, Eigen::Vector3d::UnitX()).toRotationMatrix();
+        flipped.linear() = rot_z * flip_x * Eigen::Vector3d(1.8, 1.8, 2.5).asDiagonal();
+        flipped.translation() = Eigen::Vector3d(42., -19., 15.);
+        const auto a_flip = analyze(p32, flipped.linear(), never_cancel);
+        check(bool(a_flip), "analyze upside-down scaled rotated plate");
+        const BedContactSelection sel_flip = analyze_bed_contact_edges(*a_flip, flipped);
+        check(sel_flip.status == BedContactStatus::Ok, "upside-down scaled plate on Z=0 status Ok (no double scale)");
+        check(std::abs(sel_flip.world_min_z) < 1e-5, "upside-down scaled plate world_min_z == 0");
+        check(sel_flip.outer_contour_edges.size() == 4 && sel_flip.inner_hole_rims.size() == 1,
+            "upside-down scaled plate selects former top perimeter and rim now resting on Z=0");
+
+        // Mirrored in X (det = -6 < 0): X * -2.0, Y * 2.0, Z * 1.5, local z=0 sits on Z=0.
+        Affine3d mirrored = Affine3d::Identity();
+        mirrored.linear() = rot_z * Eigen::Vector3d(-2.0, 2.0, 1.5).asDiagonal();
+        mirrored.translation() = Eigen::Vector3d(-30., 55., 0.);
+        const auto a_mir = analyze(p32, mirrored.linear(), never_cancel);
+        check(a_mir && a_mir->mirrored, "analyze X-mirrored scaled rotated plate");
+        const BedContactSelection sel_mir = analyze_bed_contact_edges(*a_mir, mirrored);
+        check(sel_mir.status == BedContactStatus::Ok && std::abs(sel_mir.world_min_z) < 1e-5,
+            "X-mirrored scaled rotated plate on Z=0 status Ok");
+        check(sel_mir.outer_contour_edges.size() == 4 && sel_mir.inner_hole_rims.size() == 1,
+            "X-mirrored scaled rotated plate selects 4 outer edges and 1 bottom rim");
+
+        // Mirrored in Z (det = -6 < 0): X * 2.0, Y * 2.0, Z * -1.5 + translated +9.0 so local z=6 sits on Z=0.
+        Affine3d mirrored_z = Affine3d::Identity();
+        mirrored_z.linear() = rot_z * Eigen::Vector3d(2.0, 2.0, -1.5).asDiagonal();
+        mirrored_z.translation() = Eigen::Vector3d(15., -25., 9.0);
+        const auto a_mir_z = analyze(p32, mirrored_z.linear(), never_cancel);
+        check(a_mir_z && a_mir_z->mirrored, "analyze Z-mirrored scaled rotated plate");
+        const BedContactSelection sel_mir_z = analyze_bed_contact_edges(*a_mir_z, mirrored_z);
+        check(sel_mir_z.status == BedContactStatus::Ok && std::abs(sel_mir_z.world_min_z) < 1e-5,
+            "Z-mirrored scaled rotated plate on Z=0 status Ok");
+        check(sel_mir_z.outer_contour_edges.size() == 4 && sel_mir_z.inner_hole_rims.size() == 1,
+            "Z-mirrored scaled rotated plate selects former top 4 edges and 1 rim now on Z=0");
+    }
+
+    // 3. Square hole cutout + U-tabbed inner cutout: inner straight edges NEVER mixed into outer_contour_edges.
+    {
+        const auto sq_hole_plate = make_voxel_solid(
+            {-20.f, -6.f, 6.f, 20.f},
+            {-20.f, -6.f, 6.f, 20.f},
+            {0.f, 8.f},
+            [](int ix, int iy, int) { return !(ix == 1 && iy == 1); });
+        const auto a_sq = analyze(sq_hole_plate, Eigen::Matrix3d::Identity(), never_cancel);
+        check(bool(a_sq), "analyze square-hole plate");
+        const BedContactSelection sel_sq = analyze_bed_contact_edges(*a_sq, Affine3d::Identity());
+        check(sel_sq.status == BedContactStatus::Ok, "square-hole plate status Ok");
+        check(sel_sq.outer_contour_edges.size() == 4, "square-hole plate has 4 outer contour edges");
+        check(sel_sq.inner_hole_rims.empty(), "square hole is not a circular rim");
+        check(sel_sq.inner_cutout_straight_edges.empty(), "concave 4-corner square hole has no standalone straight cutters");
+        check(sel_sq.skipped.count_non_circular == 1 && sel_sq.skipped.count_coarse_circle == 0,
+            "square hole counted as 1 non-circular skipped bed loop");
+
+        // U-shaped inner cutout with a protruding rectangular tab whose tip edge at y = -2, z = 0 is a selectable straight edge.
+        const auto tabbed_cutout_plate = make_voxel_solid(
+            {-20.f, -10.f, -4.f, 4.f, 10.f, 20.f},
+            {-20.f, -10.f, -2.f, 10.f, 20.f},
+            {0.f, 8.f},
+            [](int ix, int iy, int) {
+                const bool in_upper_slot = (ix >= 1 && ix <= 3 && iy == 2);
+                const bool in_side_arms  = ((ix == 1 || ix == 3) && iy == 1);
+                return !(in_upper_slot || in_side_arms);
+            });
+        const auto a_tab = analyze(tabbed_cutout_plate, Eigen::Matrix3d::Identity(), never_cancel);
+        check(bool(a_tab), "analyze U-tabbed cutout plate");
+        const BedContactSelection sel_tab = analyze_bed_contact_edges(*a_tab, Affine3d::Identity());
+        check(sel_tab.status == BedContactStatus::Ok, "U-tabbed cutout plate status Ok");
+        check(sel_tab.outer_contour_edges.size() == 4, "U-tabbed cutout plate keeps exactly 4 outer contour edges");
+        check(sel_tab.inner_cutout_straight_edges.size() == 1,
+            "protruding tab edge inside inner cutout classified into inner_cutout_straight_edges");
+        check(std::find(sel_tab.outer_contour_edges.begin(), sel_tab.outer_contour_edges.end(),
+                        sel_tab.inner_cutout_straight_edges.front()) == sel_tab.outer_contour_edges.end(),
+            "inner cutout straight edge is never mixed into outer_contour_edges");
+        check(sel_tab.skipped.count_non_circular == 1, "U-tabbed cutout loop recorded in count_non_circular");
+    }
+
+    // 4. Coarse N = 16 circular hole count (single-hole and 4-hole plates).
+    {
+        const auto p16 = multi_hole_plate_d3(16, 1);
+        const auto a16 = analyze(p16, Eigen::Matrix3d::Identity(), never_cancel);
+        check(bool(a16), "analyze H1-N16 plate");
+        const BedContactSelection sel16 = analyze_bed_contact_edges(*a16, Affine3d::Identity());
+        check(sel16.status == BedContactStatus::Ok && sel16.outer_contour_edges.size() == 4 &&
+              sel16.inner_hole_rims.empty() && sel16.skipped.count_coarse_circle == 1 &&
+              sel16.skipped.count_non_circular == 0,
+              "H1-N16 reports 1 skipped coarse circular hole and 4 outer edges");
+
+        const auto h4_16 = multi_hole_plate_d3(16, 4);
+        const auto ah4_16 = analyze(h4_16, Eigen::Matrix3d::Identity(), never_cancel);
+        check(bool(ah4_16), "analyze H4-N16 plate");
+        const BedContactSelection sel4_16 = analyze_bed_contact_edges(*ah4_16, Affine3d::Identity());
+        check(sel4_16.status == BedContactStatus::Ok && sel4_16.outer_contour_edges.size() == 4 &&
+              sel4_16.inner_hole_rims.empty() && sel4_16.skipped.count_coarse_circle == 4,
+              "H4-N16 reports 4 skipped coarse circular holes");
+    }
+
+    // 5. Floating above bed & 6. Sinking below bed.
+    {
+        Affine3d floating = Affine3d::Identity();
+        floating.translation() = Eigen::Vector3d(0., 0., 0.25);
+        const BedContactSelection sel_float = analyze_bed_contact_edges(*a32, floating);
+        check(sel_float.status == BedContactStatus::FloatingAboveBed &&
+              std::abs(sel_float.world_min_z - 0.25) < 1e-6 &&
+              sel_float.bed_patches.empty() && sel_float.outer_contour_edges.empty() &&
+              sel_float.inner_hole_rims.empty(),
+              "reject floating part above Z=0 bed");
+
+        Affine3d sinking = Affine3d::Identity();
+        sinking.translation() = Eigen::Vector3d(0., 0., -0.15);
+        const BedContactSelection sel_sink = analyze_bed_contact_edges(*a32, sinking);
+        check(sel_sink.status == BedContactStatus::SinkingBelowBed &&
+              std::abs(sel_sink.world_min_z + 0.15) < 1e-6 &&
+              sel_sink.bed_patches.empty() && sel_sink.outer_contour_edges.empty() &&
+              sel_sink.inner_hole_rims.empty(),
+              "reject sinking part below Z=0 bed");
+    }
+
+    // 7. 100 mm plate tilted 1 deg (and 0.3 deg!) with low edge touching Z = 0 -> rejected (high end ~1.745 mm / ~0.524 mm).
+    {
+        const auto long_plate = prism({{0.f, 0.f}, {100.f, 0.f}, {100.f, 30.f}, {0.f, 30.f}});
+        for (double deg : {1.0, 0.3}) {
+            const double rad = deg * pi / 180.;
+            // Rotate around Y by -rad so (x=0, z=0) stays at Z=0 and (x=100, z=0) rises to +100*sin(rad) > 0.
+            Affine3d tilt = Affine3d::Identity();
+            tilt.linear() = Eigen::AngleAxisd(-rad, Eigen::Vector3d::UnitY()).toRotationMatrix();
+            const auto a_tilt = analyze(long_plate, tilt.linear(), never_cancel);
+            check(bool(a_tilt), "analyze tilted 100mm plate");
+            const BedContactSelection sel_tilt = analyze_bed_contact_edges(*a_tilt, tilt);
+            check(sel_tilt.status == BedContactStatus::NoFlatBedFace &&
+                  std::abs(sel_tilt.world_min_z) < 1e-5 &&
+                  sel_tilt.bed_patches.empty() && sel_tilt.outer_contour_edges.empty(),
+                  "reject 100mm plate tilted off Z=0 bed even when low edge touches Z=0");
+        }
+    }
+
+    // 8. Stepped block with foot on Z = 0 and elevated horizontal step at Z = 2.0 mm.
+    {
+        const auto stepped = make_voxel_solid(
+            {0.f, 12.f, 40.f},
+            {0.f, 30.f},
+            {0.f, 2.f, 10.f},
+            [](int ix, int, int iz) { return !(ix == 1 && iz == 0); });
+        const auto a_step = analyze(stepped, Eigen::Matrix3d::Identity(), never_cancel);
+        check(bool(a_step), "analyze stepped block");
+        const BedContactSelection sel_step = analyze_bed_contact_edges(*a_step, Affine3d::Identity());
+        check(sel_step.status == BedContactStatus::Ok && sel_step.bed_patches.size() == 1 &&
+              sel_step.outer_contour_edges.size() == 4,
+              "stepped block selects only the Z=0 foot patch and its 4 bottom edges");
+        for (size_t eid : sel_step.outer_contour_edges) {
+            const Edge &e = a_step->edges[eid];
+            for (int c : e.corners) {
+                const Vec3 local = a_step->local_origin + a_step->from_work * a_step->mesh.vertices[c];
+                check(std::abs(local.z()) < 1e-5 && local.x() <= 12.001,
+                    "elevated Z=2mm step edges are excluded from bed contact selection");
+            }
+        }
+    }
+}
+
+#ifndef EDGE_FINISH_GEOMETRY_ONLY
+void check_source_facets_provenance(const Analysis &a, const Result &res)
+{
+    check(res.error == Error::None, "provenance check requires successful result");
+    check(res.source_facets.size() == res.mesh.indices.size() &&
+          res.cut_faces.size() == res.mesh.indices.size(),
+          "source_facets and cut_faces match output triangle count");
+    const uint32_t orig_count = static_cast<uint32_t>(a.mesh.indices.size());
+    size_t cut_count = 0, retained_count = 0;
+    for (size_t f = 0; f < res.mesh.indices.size(); ++f) {
+        const uint32_t sf = res.source_facets[f];
+        if (res.cut_faces[f]) {
+            check(sf == UINT32_MAX, "newly machined cut face must have source_facets == UINT32_MAX");
+            ++cut_count;
+        } else {
+            check(sf < orig_count, "retained/subdivided face must reference a valid 0-based original facet");
+            const auto &orig_tri = a.mesh.indices[sf];
+            const Vec3 oa = a.original_vertices[orig_tri[0]].cast<double>();
+            const Vec3 ob = a.original_vertices[orig_tri[1]].cast<double>();
+            const Vec3 oc = a.original_vertices[orig_tri[2]].cast<double>();
+            const Vec3 orig_n = (ob - oa).cross(oc - oa).normalized();
+
+            const auto &new_tri = res.mesh.indices[f];
+            const Vec3 na = res.mesh.vertices[new_tri[0]].cast<double>();
+            const Vec3 nb = res.mesh.vertices[new_tri[1]].cast<double>();
+            const Vec3 nc = res.mesh.vertices[new_tri[2]].cast<double>();
+            const Vec3 new_n = (nb - na).cross(nc - na).normalized();
+
+            check(orig_n.dot(new_n) > 0.999, "retained triangle normal matches referenced source facet");
+            const double plane_tol = std::max(1e-3, 4. * a.tolerance);
+            check(std::abs((na - oa).dot(orig_n)) <= plane_tol &&
+                  std::abs((nb - oa).dot(orig_n)) <= plane_tol &&
+                  std::abs((nc - oa).dot(orig_n)) <= plane_tol,
+                  "retained triangle vertices lie on referenced source facet plane");
+            ++retained_count;
+        }
+    }
+    check(cut_count > 0 && retained_count > 0, "both machined and retained source facets present");
+}
+
+void check_combined_outer_and_rims()
+{
+    using Affine3d = Eigen::Transform<double, 3, Eigen::Affine>;
+    // Test single-hole (N=24, 32, 64) and quantized 4-hole (H4-N32, H4-N64) plates in BOTH outer+rims and rims+outer orders!
+    struct Case { int n; int holes; };
+    for (const Case tc : {Case{24, 1}, Case{32, 1}, Case{64, 1}, Case{32, 4}, Case{64, 4}}) {
+        const auto input = multi_hole_plate_d3(tc.n, tc.holes);
+        const auto a = analyze(input, Eigen::Matrix3d::Identity(), never_cancel);
+        check(bool(a), "analyze multi_hole_plate_d3 baseline");
+        const BedContactSelection sel = analyze_bed_contact_edges(*a, Affine3d::Identity());
+        check(sel.status == BedContactStatus::Ok &&
+              sel.outer_contour_edges.size() == 4 &&
+              int(sel.inner_hole_rims.size()) == tc.holes,
+              "bed contact finds 4 outer edges and all bottom hole rims");
+
+        std::vector<size_t> outer_plus_rims = sel.outer_contour_edges;
+        outer_plus_rims.insert(outer_plus_rims.end(), sel.inner_hole_rims.begin(), sel.inner_hole_rims.end());
+
+        std::vector<size_t> rims_plus_outer = sel.inner_hole_rims;
+        rims_plus_outer.insert(rims_plus_outer.end(), sel.outer_contour_edges.begin(), sel.outer_contour_edges.end());
+
+        const Result only_outer = require_finish(*a, sel.outer_contour_edges, Operation::Chamfer, 0.4, 0.45);
+        const Result only_rims  = require_finish(*a, sel.inner_hole_rims, Operation::Chamfer, 0.4, 0.45);
+        const Result res_ab     = require_finish(*a, outer_plus_rims, Operation::Chamfer, 0.4, 0.45);
+        const Result res_ba     = require_finish(*a, rims_plus_outer, Operation::Chamfer, 0.4, 0.45);
+
+        check_source_facets_provenance(*a, only_outer);
+        check_source_facets_provenance(*a, only_rims);
+        check_source_facets_provenance(*a, res_ab);
+        check_source_facets_provenance(*a, res_ba);
+
+        const double v0 = volume(input);
+        const double expected_removed = (v0 - volume(only_outer.mesh)) + (v0 - volume(only_rims.mesh));
+        check(std::abs((v0 - volume(res_ab.mesh)) - expected_removed) < 1e-3,
+            "outer+rims removed volume equals sum of disjoint outer and rim chamfers");
+        check(std::abs(volume(res_ab.mesh) - volume(res_ba.mesh)) < 1e-3,
+            "outer+rims and rims+outer produce identical machined volume");
+
+        // Every successful result MUST be 100% re-analyzable by MeshEdgeFinish::analyze!
+        const auto re_ab = analyze(res_ab.mesh, Eigen::Matrix3d::Identity(), never_cancel);
+        const auto re_ba = analyze(res_ba.mesh, Eigen::Matrix3d::Identity(), never_cancel);
+        check(re_ab && re_ab->euler == a->euler, "outer+rims output is 100% re-analyzable with preserved Euler characteristic");
+        check(re_ba && re_ba->euler == a->euler, "rims+outer output is 100% re-analyzable with preserved Euler characteristic");
+    }
+}
+#endif
 } // namespace
 
 int main()
 {
     try {
         check_geometry();
+        check_bed_contact_selection();
 #ifdef EDGE_FINISH_TEST_PRINT_CONFIG
         const std::string width_key = "external_perimeter_extrusion_width";
         const Slic3r::DynamicPrintConfig viewport_config;
@@ -332,6 +725,7 @@ int main()
 #endif
 #ifndef EDGE_FINISH_GEOMETRY_ONLY
         check_booleans();
+        check_combined_outer_and_rims();
 #endif
         std::cout << "Mesh edge finishing checks passed\n";
         return 0;

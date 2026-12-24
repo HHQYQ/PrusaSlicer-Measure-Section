@@ -297,10 +297,12 @@ private:
         void init(wxFont init_font)
         {
             // title
-            title = wxGetApp().is_editor() ? SLIC3R_APP_NAME : GCODEVIEWER_APP_NAME;
+            title = wxGetApp().is_editor() ? MEASURE_SECTION_NAME : GCODEVIEWER_APP_NAME;
 
             // dynamically get the version to display
-            version = _L("Version") + " " + std::string(SLIC3R_VERSION);
+            version = wxGetApp().is_editor()
+                ? (_L("Version") + " " + std::string(MEASURE_SECTION_DISPLAY_VERSION) + " (" + _L("based on PrusaSlicer") + " " + std::string(SLIC3R_VERSION) + ")")
+                : (_L("Version") + " " + std::string(SLIC3R_VERSION));
 
             // credits infornation
             credits = "\n" + title + " " +
@@ -856,8 +858,6 @@ void GUI_App::post_init()
             // Keep the system information prompt out of unconfigured startup, as before.
             if (configured && !wizard_shown)
                 show_send_system_info_dialog_if_needed();
-            // app version check is asynchronous and triggers blocking dialog window, better call it last
-            this->app_version_check(false);
         });
     }
 
@@ -3728,9 +3728,7 @@ void GUI_App::on_version_read(wxCommandEvent& event)
     const auto current = ProjectRelease::parse_version(MEASURE_SECTION_VERSION);
     if (!plater_ || !available || !current)
         return;
-    const bool manual = m_app_updater->get_triggered_by_user();
-    const std::string preference = app_config->get("notify_release");
-    if (!manual && preference != "all" && preference != "release")
+    if (!m_app_updater->get_triggered_by_user())
         return;
 
     app_config->set("version_online", online);
@@ -3744,7 +3742,7 @@ void GUI_App::on_version_read(wxCommandEvent& event)
                 wxGetApp().open_browser_with_warning_dialog(ProjectRelease::page_url);
                 return true;
             });
-    } else if (manual) {
+    } else {
         notifications->push_version_notification(NotificationType::NoNewReleaseAvailable,
             NotificationManager::NotificationLevel::RegularNotificationLevel,
             Slic3r::format(_u8L("No newer %1% release is available. Latest release: %2%."), MEASURE_SECTION_NAME, online),
@@ -3754,8 +3752,7 @@ void GUI_App::on_version_read(wxCommandEvent& event)
 
 void GUI_App::app_version_check(bool from_user)
 {
-    const std::string preference = app_config->get("notify_release");
-    if (from_user || preference == "all" || preference == "release")
+    if (from_user)
         m_app_updater->sync_version(app_config->version_check_url(), from_user);
 }
 

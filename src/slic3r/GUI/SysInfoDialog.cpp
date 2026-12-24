@@ -46,10 +46,15 @@ std::string get_main_info(bool format_as_html)
     std::string line_end = format_as_html ? "<br>" : "\n";
 
     if (!format_as_html)
-        out << b_start << (wxGetApp().is_editor() ? SLIC3R_APP_NAME : GCODEVIEWER_APP_NAME) << b_end << line_end;
-    out << b_start << "Version:   "             << b_end << SLIC3R_VERSION << line_end;
+        out << b_start << (wxGetApp().is_editor() ? MEASURE_SECTION_NAME : GCODEVIEWER_APP_NAME) << b_end << line_end;
+    if (wxGetApp().is_editor())
+        out << b_start << "Version:   "             << b_end << MEASURE_SECTION_DISPLAY_VERSION " (based on PrusaSlicer " SLIC3R_VERSION ")" << line_end;
+    else
+        out << b_start << "Version:   "             << b_end << SLIC3R_VERSION << line_end;
     
-    std::string build_id = SLIC3R_BUILD_ID;
+    std::string build_id = wxGetApp().is_editor()
+        ? std::string(MEASURE_SECTION_NAME " " MEASURE_SECTION_VERSION " (base " SLIC3R_VERSION ")")
+        : std::string(SLIC3R_BUILD_ID);
     if (! wxGetApp().is_editor())
         boost::replace_first(build_id, SLIC3R_APP_NAME, GCODEVIEWER_APP_NAME);
     out << b_start << "Build:     " << b_end << build_id << line_end;

@@ -90,6 +90,7 @@ public:
         EdgeFinish,
         Transparency,
         FaceEdit,
+        HoleEdit,
         Undefined
     };
 

@@ -107,6 +107,7 @@ void GLGizmoEdgeFinish::invalidate_preview()
     m_related_edge.reset();
     m_status.clear();
     m_lines_dirty = true;
+    m_limits_dirty = true;
     set_dirty();
 }
 
@@ -117,6 +118,7 @@ void GLGizmoEdgeFinish::sync_target()
         return;
     invalidate_preview();
     m_target = std::move(next);
+    m_bed.reset();
     m_analysis.reset();
     m_analysis_failed = false;
     m_down.reset();
@@ -132,6 +134,7 @@ void GLGizmoEdgeFinish::on_set_state()
     } else {
         invalidate_preview();
         m_target.reset();
+        m_bed.reset();
         m_analysis.reset();
         m_analysis_failed = false;
         m_down.reset();
@@ -170,8 +173,10 @@ void GLGizmoEdgeFinish::poll()
         m_cancel.reset();
         m_preparing_apply = false;
         if (!cancelled) {
-            if (work.analysis)
+            if (work.analysis) {
                 m_analysis = std::move(work.analysis);
+                m_limits_dirty = true;
+            }
             else if (work.hull) {
                 m_preview.mesh = std::move(work.mesh);
                 m_preview.hull = std::move(work.hull);
@@ -358,7 +363,7 @@ std::vector<GLGizmoEdgeFinish::Pick> GLGizmoEdgeFinish::pick(const Vec2d &mouse)
     for (const auto &[edge_id, segment_id] : candidates) {
         const EF::Edge &edge = m_analysis->edges[edge_id];
         if ((m_mode == PickMode::Straight && edge.kind != EF::Kind::Straight) ||
-            (m_mode == PickMode::Rim && edge.kind != EF::Kind::Rim))
+            ((m_mode == PickMode::Rim || m_mode == PickMode::AutoCircle) && edge.kind != EF::Kind::Rim))
             continue;
         const auto &segment = edge.segments[segment_id];
         const Vec3d u = m_analysis->mesh.vertices[segment.from], v = m_analysis->mesh.vertices[segment.to];
@@ -401,13 +406,14 @@ void GLGizmoEdgeFinish::accept_pick(std::vector<Pick> picks)
         return;
     }
     const double ambiguity = 2. * m_imgui->get_style_scaling();
-    if (m_mode == PickMode::Direct && picks.size() > 1 && picks[1].pixels - picks[0].pixels < ambiguity) {
+    const bool single_click = m_mode == PickMode::Direct || m_mode == PickMode::AutoCircle;
+    if (single_click && picks.size() > 1 && picks[1].pixels - picks[0].pixels < ambiguity) {
         m_status = _u8L("More than one edge is nearby. Rotate the view or use point selection.");
         return;
     }
     size_t edge = picks.front().edge;
     invalidate_preview();
-    if (m_mode != PickMode::Direct) {
+    if (!single_click) {
         std::vector<Pick> matches;
         for (const Pick &candidate : picks)
             if (std::all_of(m_anchors.begin(), m_anchors.end(), [&](const auto &anchor) {
@@ -415,7 +421,7 @@ void GLGizmoEdgeFinish::accept_pick(std::vector<Pick> picks)
             }))
                 matches.push_back(candidate);
         if (matches.empty()) {
-            m_status = _u8L("Pick points on the same straight edge or hole rim.");
+            m_status = _u8L("Pick points on the same straight or circular edge.");
             return;
         }
         const size_t needed = m_mode == PickMode::Straight ? 2 : 3;
@@ -444,6 +450,7 @@ void GLGizmoEdgeFinish::accept_pick(std::vector<Pick> picks)
     else
         m_selected.erase(it);
     m_lines_dirty = true;
+    m_limits_dirty = true;
 }
 
 bool GLGizmoEdgeFinish::on_mouse(const wxMouseEvent &event)
@@ -619,7 +626,7 @@ void GLGizmoEdgeFinish::on_render_input_window(float x, float y, float bottom_li
     } else if (!m_analysis) {
         ImGuiPureWrap::text(_u8L("Finding eligible edges..."));
     } else if (m_analysis->edges.empty()) {
-        ImGuiPureWrap::text(_u8L("No supported straight edges or cylindrical hole rims were found."));
+        ImGuiPureWrap::text(_u8L("No supported straight or circular edges were found."));
     } else {
         auto mode = [&](const std::string &label, PickMode value) {
             if (ImGui::RadioButton(label.c_str(), m_mode == value)) {
@@ -631,15 +638,62 @@ void GLGizmoEdgeFinish::on_render_input_window(float x, float y, float bottom_li
             }
         };
         mode(_u8L("Direct"), PickMode::Direct); ImGui::SameLine();
+        mode(_u8L("Auto circle"), PickMode::AutoCircle); ImGui::SameLine();
         mode(_u8L("Two points"), PickMode::Straight); ImGui::SameLine();
         mode(_u8L("Three points"), PickMode::Rim);
-        if (m_mode != PickMode::Direct)
+        if (m_mode == PickMode::AutoCircle) {
+            if (m_hover_edge) {
+                const auto &rim = m_analysis->edges[*m_hover_edge];
+                const double diameter = 2. * (m_analysis->mesh.vertices[rim.corners.front()] - rim.center).norm();
+                ImGui::Text(rim.outer_rim ? _u8L("Outer rim Ø %.3f mm").c_str() : _u8L("Hole rim Ø %.3f mm").c_str(), diameter);
+            } else
+                ImGuiPureWrap::text(_u8L("Click a circular edge to select the entire rim."));
+        } else if (m_mode != PickMode::Direct)
             ImGui::Text(_u8L("Points: %d / %d").c_str(), int(m_anchors.size()), m_mode == PickMode::Straight ? 2 : 3);
+        const bool select_bed = ImGuiPureWrap::button(_u8L("Select bed edges"));
+        ImGui::SameLine();
+        const bool toggle_rims = ImGui::Checkbox(_u8L("Include hole rims").c_str(), &m_include_bed_rims);
+        if (select_bed || (toggle_rims && m_bed)) {
+            invalidate_preview();
+            m_anchors.clear();
+            m_selected.clear();
+            m_mode = PickMode::Direct;
+            m_operation = EF::Operation::Chamfer;
+            if (!m_bed) {
+                m_bed = EF::analyze_bed_contact_edges(*m_analysis, m_target->pose);
+                m_size = 0.4;
+            }
+            if (m_bed->status == EF::BedContactStatus::Ok) {
+                m_selected = m_bed->outer_contour_edges;
+                if (m_include_bed_rims)
+                    m_selected.insert(m_selected.end(), m_bed->inner_hole_rims.begin(), m_bed->inner_hole_rims.end());
+            }
+        }
+        if (m_bed) {
+            if (m_bed->status != EF::BedContactStatus::Ok)
+                ImGuiPureWrap::text(_u8L("Place a flat face on the bed at Z = 0."));
+            else {
+                const auto &skip = m_bed->skipped;
+                ImGui::Text(_u8L("Skipped: %d coarse, %d non-circular, %d too small").c_str(),
+                    int(skip.count_coarse_circle), int(skip.count_non_circular), int(skip.count_limit_zero));
+                if (const auto *presets = wxGetApp().preset_bundle) {
+                    const auto &cfg = presets->prints.get_edited_preset().config;
+                    const double foot = cfg.has("elefant_foot_compensation") ? cfg.opt_float("elefant_foot_compensation") : 0.;
+                    const double xy = cfg.has("xy_size_compensation") ? cfg.opt_float("xy_size_compensation") : 0.;
+                    if (foot != 0. || xy != 0.) {
+                        ImGui::Text(_u8L("Print preset: elephant foot %.3f mm, XY %+.3f mm").c_str(), foot, xy);
+                        if (m_operation == EF::Operation::Chamfer && m_size > 0.)
+                            ImGui::Text(_u8L("Nominal inset at Z=0 with chamfer: %+.3f mm per side").c_str(), m_size + foot - xy);
+                    }
+                }
+            }
+        }
         ImGui::Text(_u8L("Selected edges: %d").c_str(), int(m_selected.size()));
         if (!m_selected.empty() || !m_anchors.empty()) {
             ImGui::SameLine();
             if (ImGuiPureWrap::button(_u8L("Clear"))) {
                 m_selected.clear();
+                m_bed.reset();
                 m_anchors.clear();
                 invalidate_preview();
             }
@@ -659,7 +713,11 @@ void GLGizmoEdgeFinish::on_render_input_window(float x, float y, float bottom_li
         if (ImGui::InputDouble("##edge_finish_size", &m_size, 0., 0., "%.4f"))
             invalidate_preview();
 
-        const EF::Limits limit = EF::limits(*m_analysis, m_selected, m_operation);
+        if (m_limits_dirty) {
+            m_cached_limits = EF::limits(*m_analysis, m_selected, m_operation);
+            m_limits_dirty = false;
+        }
+        const EF::Limits &limit = m_cached_limits;
         const bool valid_size = std::isfinite(m_size) && m_size > m_analysis->tolerance;
         const EF::Error check = limit.error != EF::Error::None ? limit.error :
             !valid_size ? EF::Error::InvalidSize : m_size > limit.maximum ? EF::Error::TooLarge : EF::Error::None;

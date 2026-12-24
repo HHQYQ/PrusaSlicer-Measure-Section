@@ -3,11 +3,16 @@
 #define slic3r_MeshEdgeFinish_hpp_
 
 #include <admesh/stl.h>
+#include <Eigen/Geometry>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <type_traits>
+#include <vector>
 
 namespace Slic3r::MeshEdgeFinish {
 
@@ -25,6 +30,7 @@ struct Segment {
 
 struct Edge {
     Kind kind = Kind::Straight;
+    bool outer_rim = false;
     std::vector<Segment> segments;
     std::vector<int> corners;
     std::vector<int> patches;
@@ -96,6 +102,30 @@ struct Result {
     bool thin_wall = false;
     std::optional<size_t> other_edge;
     std::vector<bool> cut_faces; // one tag per stored triangle
+    std::vector<uint32_t> source_facets; // parallel to cut_faces: 0-based index in analysis.mesh.indices, or UINT32_MAX
+};
+
+enum class BedContactStatus : uint8_t {
+    Ok = 0,
+    FloatingAboveBed,
+    SinkingBelowBed,
+    NoFlatBedFace
+};
+
+struct SkippedBedLoopInfo {
+    size_t count_coarse_circle = 0;
+    size_t count_non_circular  = 0;
+    size_t count_limit_zero    = 0;
+};
+
+struct BedContactSelection {
+    BedContactStatus    status = BedContactStatus::Ok;
+    double              world_min_z = 0.;
+    std::vector<int>    bed_patches;
+    std::vector<size_t> outer_contour_edges;
+    std::vector<size_t> inner_cutout_straight_edges;
+    std::vector<size_t> inner_hole_rims;
+    SkippedBedLoopInfo  skipped;
 };
 
 std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen::Matrix3d &linear,
@@ -113,6 +143,18 @@ Surface make_rectangular_perimeter_cutter(const Analysis &analysis, const std::v
     Operation operation, double size, std::pair<size_t, size_t> &profile_faces);
 Result finish(const Analysis &analysis, const std::vector<size_t> &edges, Operation operation,
     double size, double reference_wall, const Cancelled &cancelled);
+
+BedContactSelection analyze_bed_contact_edges(const Analysis &analysis,
+    const Eigen::Transform<double, 3, Eigen::Affine> &world_pose);
+
+template<int Options, std::enable_if_t<Options != Eigen::AutoAlign, int> = 0>
+inline BedContactSelection analyze_bed_contact_edges(const Analysis &analysis,
+    const Eigen::Transform<double, 3, Eigen::Affine, Options> &world_pose)
+{
+    Eigen::Transform<double, 3, Eigen::Affine> aligned;
+    aligned.matrix() = world_pose.matrix();
+    return analyze_bed_contact_edges(analysis, aligned);
+}
 
 } // namespace Slic3r::MeshEdgeFinish
 #endif

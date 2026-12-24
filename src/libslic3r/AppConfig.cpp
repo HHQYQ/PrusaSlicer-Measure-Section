@@ -127,9 +127,6 @@ void AppConfig::set_defaults()
         if (get("use_binary_gcode_when_supported").empty())
             set("use_binary_gcode_when_supported", "1");
  
-       if (get("notify_release").empty())
-           set("notify_release", "all"); // or "none" or "release"
-
 #if ENABLE_ENVIRONMENT_MAP
         if (get("use_environment_map").empty())
             set("use_environment_map", "0");

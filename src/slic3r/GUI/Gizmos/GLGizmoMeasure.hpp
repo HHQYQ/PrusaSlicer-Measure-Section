@@ -169,7 +169,7 @@ class GLGizmoMeasure : public GLGizmoBase
 
     void render_dimensioning();
 
-    enum class InputMode { Standard, Circles, CircleDistance, Perpendicular };
+    enum class InputMode { Standard, Circles, CircleDistance, Perpendicular, Chamfer };
     InputMode m_input_mode{ InputMode::Standard };
     std::optional<Vec2d> m_pick_press;
     bool m_pick_through{ false };
@@ -208,6 +208,13 @@ class GLGizmoMeasure : public GLGizmoBase
     std::optional<PointPick> m_target;
     int m_reference_plane_index{ -1 };
 
+    std::optional<Measure::ChamferMeasurement> m_hover_chamfer;
+    std::optional<Measure::ChamferMeasurement> m_selected_chamfer;
+    bool m_invalid_chamfer_pick{ false };
+    int m_chamfer_model_plane{ -1 };
+    bool m_chamfer_model_conical{ false };
+    GLModel m_chamfer_model;
+
     std::optional<PointPick> pick_point(const Vec2d& mouse_pos, bool snap_to_vertex) const;
     std::optional<Measure::SurfaceFeature> detected_circle(size_t face, const Vec3d& position) const;
     bool circle_hidden(const CircleSelection& selection) const;
@@ -215,12 +222,16 @@ class GLGizmoMeasure : public GLGizmoBase
     CircleSelection& circle_to_pick();
     void commit_circle_pick();
     void commit_perpendicular_pick(bool snap_to_vertex);
+    void commit_chamfer_pick();
     void render_constructed_circle();
     void render_perpendicular();
+    void render_chamfer();
     void render_circle_options();
     void render_perpendicular_options();
+    void render_chamfer_options();
     void clear_reference_plane();
     void clear_circle_points();
+    void clear_chamfer();
     void undo_circle_point();
     void set_input_mode(InputMode mode);
 

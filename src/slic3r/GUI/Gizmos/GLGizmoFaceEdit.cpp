@@ -64,9 +64,12 @@ bool hole_operation(FE::Operation operation)
 
 } // namespace
 
-GLGizmoFaceEdit::GLGizmoFaceEdit(GLCanvas3D &canvas)
-    : GLGizmoBase(canvas, "face_edit.svg", 18)
-{}
+GLGizmoFaceEdit::GLGizmoFaceEdit(GLCanvas3D &canvas, bool holes)
+    : GLGizmoBase(canvas, holes ? "hole_edit.svg" : "face_edit.svg", holes ? 19 : 18), m_holes(holes)
+{
+    if (holes)
+        m_request.operation = FE::Operation::Diameter;
+}
 
 GLGizmoFaceEdit::~GLGizmoFaceEdit()
 {
@@ -91,7 +94,7 @@ bool GLGizmoFaceEdit::on_is_activable() const
     return on_is_selectable() && !selection.is_empty() && !selection.is_wipe_tower() && !m_parent.is_layers_editing_enabled();
 }
 
-std::string GLGizmoFaceEdit::on_get_name() const { return _u8L("Face Edit"); }
+std::string GLGizmoFaceEdit::on_get_name() const { return m_holes ? _u8L("Hole Edit") : _u8L("Face Edit"); }
 
 std::optional<GLGizmoFaceEdit::Target> GLGizmoFaceEdit::selected_target() const
 {
@@ -132,6 +135,12 @@ void GLGizmoFaceEdit::reset_selection()
     m_request.hole.reset();
     m_request.diameter_index = 0;
     m_request.diameter_targets.clear();
+    m_request.diameter_deltas.clear();
+    m_request.diameter_mode = FE::DiameterEditMode::TargetDiameter;
+    m_scope = FE::HoleMatchScope::Single;
+    m_matches.clear();
+    m_request.target_holes.clear();
+    m_request.use_batch_targets = false;
     m_request.feature_angle = 0.;
     m_pick_reference = false;
     m_down.reset();
@@ -186,7 +195,7 @@ void GLGizmoFaceEdit::start(Job job, int face)
     m_job = job;
     m_stop = std::make_shared<std::atomic_bool>(false);
     m_worker = std::async(std::launch::async,
-        [job, face, target = *m_target, analysis = m_analysis, request = m_request, preview = m_preview.shape, stop = m_stop] {
+        [job, face, scope = m_scope, target = *m_target, analysis = m_analysis, request = m_request, preview = m_preview.shape, stop = m_stop] {
             Work work;
             const auto cancelled = [&] { return stop->load(); };
             try {
@@ -198,6 +207,9 @@ void GLGizmoFaceEdit::start(Job job, int face)
                     work.hole = FE::find_hole(*analysis, face, cancelled);
                     if (!work.hole)
                         work.error = FE::Error::Selection;
+                } else if (job == Job::MatchHoles) {
+                    auto holes = FE::find_all_holes(*analysis, cancelled, &work.skipped);
+                    work.matches = FE::match_same_spec_holes(*analysis, holes, *request.hole, scope);
                 } else if (job == Job::Hull) {
                     auto mesh = std::make_shared<const TriangleMesh>(*preview);
                     auto hull = std::make_shared<const TriangleMesh>(mesh->convex_hull_3d());
@@ -237,8 +249,15 @@ void GLGizmoFaceEdit::poll()
             } else if (m_job == Job::FindHole) {
                 m_request.hole = std::move(work.hole);
                 m_request.diameter_index = 0;
-                if (m_request.hole && m_request.operation == FE::Operation::Diameter)
+                if (m_request.hole && m_request.operation == FE::Operation::Diameter) {
                     m_request.diameter_targets = m_request.hole->diameters;
+                    m_request.diameter_deltas.assign(m_request.diameter_targets.size(), 0.);
+                }
+                m_lines_dirty = true;
+            } else if (m_job == Job::MatchHoles) {
+                m_matches = std::move(work.matches);
+                m_skipped = work.skipped;
+                m_request.target_holes.assign(m_matches.begin(), m_matches.end());
                 m_lines_dirty = true;
             } else if (m_job == Job::Hull) {
                 if (work.hull) {
@@ -412,7 +431,7 @@ void GLGizmoFaceEdit::pick(const Vec2d &mouse)
         }
         m_pick_reference = false;
     } else if (hole_operation(operation)) {
-        m_request.hole.reset();
+        reset_selection();
         start(Job::FindHole, *face);
     } else if (operation == FE::Operation::Translate) {
         auto &selected = m_request.patches;
@@ -447,12 +466,12 @@ void GLGizmoFaceEdit::apply()
     if (volume->is_fdm_support_painted() || volume->is_seam_painted() || volume->is_mm_painted() || volume->is_fuzzy_skin_painted()) {
         MessageDialog confirm(plater,
             _L("Applying this edit clears painted supports, seams, materials and fuzzy skin on this part. Continue?"),
-            _L("Face Edit"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING);
+            m_holes ? _L("Hole Edit") : _L("Face Edit"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING);
         if (confirm.ShowModal() != wxID_YES || !(selected_target() == target) || !m_preview.shape)
             return;
     }
     Work result = std::move(m_preview);
-    Plater::TakeSnapshot snapshot(plater, _u8L("Face Edit"));
+    Plater::TakeSnapshot snapshot(plater, on_get_name());
     auto *object = plater->model().objects[index];
     volume = object->volumes.front();
     plater->clear_before_change_mesh(index, _u8L("Surface painting was removed after face editing."));
@@ -521,8 +540,7 @@ void GLGizmoFaceEdit::update_lines()
                 for (const auto &[bevel, backing] : FE::attached_chamfers(*m_analysis, patch))
                     fill_patch(selected, selected_fill, bevel);
         }
-        if (m_request.hole) {
-            const auto &hole = *m_request.hole;
+        auto highlight_hole = [&](const FE::Hole &hole) {
             const std::set<int> selected_hole(hole.faces.begin(), hole.faces.end());
             fill(selected_fill, hole.faces);
             for (int patch : hole.openings)
@@ -530,7 +548,12 @@ void GLGizmoFaceEdit::update_lines()
                     for (const auto &edge : loop)
                         if (selected_hole.count(edge.outside))
                             append(selected, a.mesh.vertices[edge.from], a.mesh.vertices[edge.to]);
-        }
+        };
+        if (m_request.use_batch_targets) {
+            for (const auto &h : m_request.target_holes)
+                highlight_hole(*h);
+        } else if (m_request.hole)
+            highlight_hole(*m_request.hole);
         const auto full_edge = [&](Geometry &model, const std::array<int, 2> &edge) {
             const auto &p = a.mesh.vertices[edge[0]];
             const auto &q = a.mesh.vertices[edge[1]];
@@ -599,14 +622,20 @@ void GLGizmoFaceEdit::update_lines()
                 for (const auto &loop : m_analysis->patches[patch].loops)
                     for (const auto &e : loop)
                         append(guide, moved(a.mesh.vertices[e.from]), moved(a.mesh.vertices[e.to]));
-            if (op == FE::Operation::MoveHole && m_request.hole) {
-                const auto &hole = *m_request.hole;
+            auto guide_hole = [&](const FE::Hole &hole) {
                 const std::set<int> wall(hole.faces.begin(), hole.faces.end());
                 for (int patch : hole.openings)
                     for (const auto &loop : m_analysis->patches[patch].loops)
                         for (const auto &e : loop)
                             if (wall.count(e.outside))
                                 append(guide, moved(a.mesh.vertices[e.from]), moved(a.mesh.vertices[e.to]));
+            };
+            if (op == FE::Operation::MoveHole && m_request.hole) {
+                if (m_request.use_batch_targets) {
+                    for (const auto &h : m_request.target_holes)
+                        guide_hole(*h);
+                } else
+                    guide_hole(*m_request.hole);
             }
         }
         put(m_guide_lines, guide);
@@ -774,12 +803,7 @@ void GLGizmoFaceEdit::on_render_input_window(float x, float y, float bottom_limi
             _u8L("Translate Feature"), _u8L("Resize Hole"), _u8L("Move Hole")
         };
         if (ImGui::BeginCombo(_u8L("Operation").c_str(), labels[size_t(m_request.operation)].c_str())) {
-            for (size_t i = 0; i < labels.size(); ++i) {
-                if (i == 0 || i == 4) {
-                    if (i == 4)
-                        ImGui::Separator();
-                    ImGui::TextDisabled("%s", (i == 0 ? _u8L("Edit Faces") : _u8L("Edit Holes")).c_str());
-                }
+            for (size_t i = m_holes ? 4 : 0; i < (m_holes ? labels.size() : 4); ++i) {
                 if (ImGui::Selectable(labels[i].c_str(), i == size_t(m_request.operation)) && i != size_t(m_request.operation)) {
                     reset_selection();
                     m_request.operation = FE::Operation(i);
@@ -808,7 +832,7 @@ void GLGizmoFaceEdit::on_render_input_window(float x, float y, float bottom_limi
         ImGui::TextColored(ImVec4(1.f, .58f, .18f, 1.f), "%s", _u8L("Orange: editing selection").c_str());
         if (op == FE::Operation::Offset)
             help(_u8L("Supported perimeter chamfers follow the selected face."));
-        if (op == FE::Operation::MoveHole && ImGui::Checkbox(_u8L("Set distance to reference edge").c_str(), &m_by_edge)) {
+        if (op == FE::Operation::MoveHole && !m_request.use_batch_targets && ImGui::Checkbox(_u8L("Set distance to reference edge").c_str(), &m_by_edge)) {
             m_request.edge.reset();
             m_pick_reference = false;
             m_hover_edge.reset();
@@ -906,22 +930,90 @@ void GLGizmoFaceEdit::on_render_input_window(float x, float y, float bottom_limi
                 invalidate_preview();
             }
         }
+        if (hole && m_request.hole && (op == FE::Operation::Diameter || !m_by_edge)) {
+            const auto &diameters = m_request.hole->diameters;
+            const int sides = m_request.hole->profile.min_gon_sides;
+            if (sides >= 3 && sides <= 32 && !diameters.empty()) {
+                const double bore = *std::min_element(diameters.begin(), diameters.end());
+                ImGui::Text(_u8L("Reference hole: %d sides, estimated inscribed Ø %.4f %s").c_str(),
+                    sides, bore * std::cos(PI / sides) * scale, unit);
+            }
+            using Scope = FE::HoleMatchScope;
+            m_imgui->disabled_begin(m_worker.valid());
+            auto scope_button = [&](const std::string &title, Scope scope) {
+                if (!ImGui::RadioButton(title.c_str(), m_scope == scope) || scope == m_scope)
+                    return;
+                invalidate_preview();
+                m_scope = scope;
+                m_request.use_batch_targets = scope != Scope::Single;
+                m_request.target_holes.clear();
+                m_matches.clear();
+                m_skipped = {};
+                m_lines_dirty = true;
+                if (m_request.use_batch_targets)
+                    start(Job::MatchHoles);
+            };
+            scope_button(_u8L("Single hole"), Scope::Single);
+            ImGui::SameLine();
+            scope_button(_u8L("Parallel matches"), Scope::ParallelSameSpec);
+            if (op == FE::Operation::Diameter) {
+                ImGui::SameLine();
+                scope_button(_u8L("All directions"), Scope::AllSameSpec);
+            } else if (m_request.use_batch_targets)
+                help(_u8L("Move selected parallel holes together, keeping their spacing."));
+            if (m_request.use_batch_targets) {
+                auto &targets = m_request.target_holes;
+                ImGui::Text(_u8L("Selected holes: %d / %d").c_str(), int(targets.size()), int(m_matches.size()));
+                ImGui::Text(_u8L("Skipped openings: %d coarse, %d irregular").c_str(),
+                    int(m_skipped.coarse_polygon_openings), int(m_skipped.non_closed_or_irregular));
+                if (ImGui::TreeNode(_u8L("Review matching holes").c_str())) {
+                    ImGui::BeginChild("##matched", ImVec2(0, 105.f * m_imgui->get_style_scaling()));
+                    for (size_t i = 0; i < m_matches.size(); ++i) {
+                        const auto &h = m_matches[i];
+                        const auto it = std::find(targets.begin(), targets.end(), h);
+                        bool checked = it != targets.end();
+                        const auto &a = *m_analysis->geometry;
+                        const Vec3d p = m_target->pose * (a.local_origin + a.from_work * h->center);
+                        char label[128];
+                        std::snprintf(label, sizeof(label), "#%d  X %.3f  Y %.3f  Z %.3f %s", int(i + 1),
+                            p.x() * scale, p.y() * scale, p.z() * scale, unit);
+                        if (ImGui::Checkbox(label, &checked)) {
+                            if (checked) targets.push_back(h);
+                            else targets.erase(it);
+                            m_lines_dirty = true;
+                            invalidate_preview();
+                        }
+                    }
+                    ImGui::EndChild();
+                    ImGui::TreePop();
+                }
+            }
+            m_imgui->disabled_end();
+        }
         if (op == FE::Operation::Diameter && m_request.hole) {
             const auto &diameters = m_request.hole->diameters;
+            m_imgui->disabled_begin(m_worker.valid());
+            bool delta = m_request.diameter_mode == FE::DiameterEditMode::DeltaOffset;
+            if (ImGui::Checkbox(_u8L("Diameter offset (ΔØ)").c_str(), &delta)) {
+                m_request.diameter_mode = delta ? FE::DiameterEditMode::DeltaOffset : FE::DiameterEditMode::TargetDiameter;
+                invalidate_preview();
+            }
+            auto &values = delta ? m_request.diameter_deltas : m_request.diameter_targets;
             help(_u8L("Set each diameter independently. A countersink keeps its depth and adjusts its slope to join the new rims."));
             for (size_t i = 0; i < diameters.size(); ++i) {
                 char label[120];
                 const auto format = _u8L("Stage %d: current Ø %.4f %s");
                 std::snprintf(label, sizeof(label), format.c_str(), int(i + 1), diameters[i] * scale, unit);
-                double target = m_request.diameter_targets[i] * scale;
+                double target = values[i] * scale;
                 ImGui::PushID(int(i));
                 ImGui::SetNextItemWidth(92.f * m_imgui->get_style_scaling());
                 if (ImGui::InputDouble(label, &target, 0., 0., "%.4f")) {
-                    m_request.diameter_targets[i] = target / scale;
+                    values[i] = target / scale;
                     invalidate_preview();
                 }
                 ImGui::PopID();
             }
+            m_imgui->disabled_end();
         }
 
         if (op != FE::Operation::Diameter) {
@@ -942,7 +1034,8 @@ void GLGizmoFaceEdit::on_render_input_window(float x, float y, float bottom_limi
             invalidate_preview();
         }
 
-        m_imgui->disabled_begin(!selected || (needs_ref && (!has_ref || m_pick_reference)) || m_worker.valid());
+        m_imgui->disabled_begin(!selected || (m_request.use_batch_targets && m_request.target_holes.empty()) ||
+            (needs_ref && (!has_ref || m_pick_reference)) || m_worker.valid());
         const bool preview = ImGuiPureWrap::button(_u8L("Preview"));
         m_imgui->disabled_end();
         ImGui::SameLine();
@@ -982,7 +1075,7 @@ void GLGizmoFaceEdit::on_render_input_window(float x, float y, float bottom_limi
     const bool close = ImGuiPureWrap::button(_u8L("Cancel"));
     ImGuiPureWrap::end();
     if (close) {
-        m_parent.get_gizmos_manager().open_gizmo(GLGizmosManager::FaceEdit);
+        m_parent.get_gizmos_manager().open_gizmo(m_holes ? GLGizmosManager::HoleEdit : GLGizmosManager::FaceEdit);
         return;
     }
     render_handles();

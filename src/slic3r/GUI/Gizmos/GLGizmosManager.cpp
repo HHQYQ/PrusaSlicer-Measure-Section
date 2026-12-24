@@ -92,11 +92,13 @@ std::vector<size_t> GLGizmosManager::get_selectable_idxs() const
             out.erase(edge_finish);
             out.insert(out.begin() + section_idx + 1, size_t(EdgeFinish));
         }
-        const auto face_edit = std::find(out.begin(), out.end(), size_t(FaceEdit));
-        if (face_edit != out.end()) {
-            out.erase(face_edit);
+        for (EType tool : { HoleEdit, FaceEdit }) {
+            const auto item = std::find(out.begin(), out.end(), size_t(tool));
+            if (item == out.end())
+                continue;
+            out.erase(item);
             const auto anchor = std::find(out.begin(), out.end(), size_t(EdgeFinish));
-            out.insert(anchor == out.end() ? out.end() : anchor + 1, size_t(FaceEdit));
+            out.insert(anchor == out.end() ? out.end() : anchor + 1, size_t(tool));
         }
     }
     return out;
@@ -163,6 +165,7 @@ bool GLGizmosManager::init()
     m_gizmos.emplace_back(new GLGizmoEdgeFinish(m_parent));
     m_gizmos.emplace_back(new GLGizmoTransparency(m_parent));
     m_gizmos.emplace_back(new GLGizmoFaceEdit(m_parent));
+    m_gizmos.emplace_back(new GLGizmoFaceEdit(m_parent, true));
 
     m_common_gizmos_data.reset(new CommonGizmosDataPool(&m_parent));
 

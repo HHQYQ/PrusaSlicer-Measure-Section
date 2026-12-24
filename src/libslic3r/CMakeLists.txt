@@ -274,6 +274,8 @@ set(SLIC3R_SOURCES
     Model.hpp
     ViewTransparency.cpp
     ViewTransparency.hpp
+    StepTopology.cpp
+    StepTopology.hpp
     ModelProcessing.cpp
     ModelProcessing.hpp
     FileReader.cpp
@@ -630,7 +632,6 @@ find_package(nlohmann_json REQUIRED)
 target_link_libraries(libslic3r PRIVATE
     sla_time_estimate
     libnest2d
-    libcereal
     boost_libs
     clipper
     libexpat
@@ -650,6 +651,7 @@ target_link_libraries(libslic3r PRIVATE
 )
 target_link_libraries(libslic3r PUBLIC
     Eigen3::Eigen
+    libcereal
     semver
     admesh
     localesutils

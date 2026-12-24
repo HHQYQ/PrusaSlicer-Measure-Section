@@ -1,9 +1,11 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
 #include "MeshEdgeFinish.hpp"
 
+#include <Eigen/LU>
 #include <Eigen/SVD>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -292,6 +294,7 @@ void recognize_rim(Analysis &a, const Borders &borders, int patch, const std::ve
 
     Edge e;
     e.kind = Kind::Rim;
+    e.outer_rim = !inner;
     e.normal = normal;
     e.center = origin + c.x() * x + c.y() * y;
     e.corners = std::move(corners);
@@ -305,15 +308,16 @@ void recognize_rim(Analysis &a, const Borders &borders, int patch, const std::ve
             (inner ? 1. : -1.) * wall_normal.dot(e.center - p) <= a.tolerance)
             return;
         e.patches.push_back(wall);
-        if (inner) {
-            e.depth = std::min(e.depth, strip_limit(a, borders[wall], s.from, s.to, -normal, {patch}, true));
-            const Vec3 outward = normal.cross(q - p).normalized();
-            e.retreat = std::min(e.retreat, strip_limit(a, borders[patch], s.from, s.to, outward, {}));
-        }
+        e.depth = std::min(e.depth, strip_limit(a, borders[wall], s.from, s.to, -normal, {patch}, true));
+        // Loop winding points the setback into material at both holes and outer rims.
+        const Vec3 inward = normal.cross(q - p).normalized();
+        e.retreat = std::min(e.retreat, strip_limit(a, borders[patch], s.from, s.to, inward, {}));
+        if (!inner)
+            e.retreat = std::min(e.retreat, inward.dot(e.center - p));
     }
     for (size_t i = 1; i < e.patches.size(); ++i)
         curved[e.patches[i]] = true;
-    if (inner && std::isfinite(e.depth) && e.depth > a.tolerance && e.retreat > a.tolerance) {
+    if (std::isfinite(e.depth) && e.depth > a.tolerance && e.retreat > a.tolerance) {
         e.segments = loop;
         a.edges.push_back(std::move(e));
     }
@@ -444,17 +448,18 @@ int arc_segments(double radius, double angle)
     return std::max(3, int(std::ceil(angle / (2. * half_step))));
 }
 
-void join_rings(Surface &mesh, int count, int first_fan_corner = 0)
+void join_rings(Surface &mesh, int count, int first_fan_corner = 0, bool annular = false)
 {
     const int rings = int(mesh.vertices.size()) / count;
-    for (int i = 0; i < rings - 1; ++i)
+    for (int i = 0; i < (annular ? rings : rings - 1); ++i)
         for (int j = 0; j < count; ++j) {
             const int next = (j + 1) % count, k = i * count;
-            mesh.indices.emplace_back(k + j, k + next, k + count + next);
-            mesh.indices.emplace_back(k + j, k + count + next, k + count + j);
+            const int other = ((i + 1) % rings) * count;
+            mesh.indices.emplace_back(k + j, k + next, other + next);
+            mesh.indices.emplace_back(k + j, other + next, other + j);
         }
     const int end = (rings - 1) * count;
-    for (int j = 1; j < count - 1; ++j) {
+    for (int j = 1; !annular && j < count - 1; ++j) {
         const int i0 = first_fan_corner, i1 = (i0 + j) % count, i2 = (i0 + j + 1) % count;
         mesh.indices.emplace_back(i0, i2, i1);
         mesh.indices.emplace_back(end + i0, end + i1, end + i2);
@@ -656,7 +661,10 @@ Surface make_cutter(const Analysis &a, size_t id, Operation operation, double si
         }
         append(size, 0.);
         append(size + pad, -pad);
-        join_rings(result, count);
+        // Close outside the wall so the cutter never removes the cylinder core.
+        if (edge.outer_rim)
+            append(-pad, -pad);
+        join_rings(result, count, 0, edge.outer_rim);
         profile_faces = {2 * size_t(count), 2 * size_t(count) * (n + 1)};
     } else {
         const Vec3 normal_a = a.patch_normals[edge.patches[0]], normal_b = a.patch_normals[edge.patches[1]];
@@ -748,6 +756,13 @@ Surface make_rectangular_perimeter_cutter(const Analysis &a, const std::vector<s
         }
     if (std::find(found.begin(), found.end(), false) != found.end())
         return {};
+    const Vec3 rect_center = origin + 0.5 * (lo.x() + hi.x()) * u + 0.5 * (lo.y() + hi.y()) * v;
+    for (size_t id : ids) {
+        const Edge &e = a.edges[id];
+        const Vec3 &in_plane_side = (e.patches[0] == shared_patch) ? e.side_a : e.side_b;
+        if (in_plane_side.dot(rect_center - a.mesh.vertices[e.corners[0]]) <= 0.)
+            return {};
+    }
 
     Surface result;
     auto add_ring = [&](double depth, double inset) {
@@ -785,6 +800,417 @@ Surface make_rectangular_perimeter_cutter(const Analysis &a, const std::vector<s
     join(previous, bottom);
     join(bottom, outer_bottom);
     join(outer_bottom, outer_top);
+    return result;
+}
+
+namespace {
+
+struct PatchBoundaryHalfEdge {
+    int face;
+    int slot;
+    int from;
+    int to;
+    int other_face;
+};
+
+uint64_t undirected_vertex_pair_key(int a, int b)
+{
+    const uint32_t lo = static_cast<uint32_t>(std::min(a, b));
+    const uint32_t hi = static_cast<uint32_t>(std::max(a, b));
+    return (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
+}
+
+bool is_inner_polygonal_circle(const Analysis &a, int patch, const std::vector<PatchBoundaryHalfEdge> &loop, bool strict_24_gon)
+{
+    if (strict_24_gon && loop.size() < 24)
+        return false;
+    if (loop.size() < 8)
+        return false;
+    const Vec3 &normal = a.patch_normals[patch];
+    std::vector<int> corners;
+    corners.reserve(loop.size());
+    for (size_t i = 0; i < loop.size(); ++i) {
+        const Vec3 &p = a.mesh.vertices[loop[i].from];
+        const Vec3 u = p - a.mesh.vertices[loop[(i + loop.size() - 1) % loop.size()].from];
+        const Vec3 v = a.mesh.vertices[loop[i].to] - p;
+        if (u.dot(v) <= 0. || u.cross(v).norm() > a.tolerance * std::max(u.norm(), v.norm()))
+            corners.push_back(loop[i].from);
+    }
+    const size_t min_corners = strict_24_gon ? 24 : 8;
+    if (corners.size() < min_corners)
+        return false;
+
+    const Vec3 &origin = a.mesh.vertices[corners[0]];
+    const Vec3 dx = a.mesh.vertices[corners[1]] - origin;
+    if (dx.norm() <= a.tolerance)
+        return false;
+    const Vec3 x = (dx - dx.dot(normal) * normal).normalized();
+    if (!x.allFinite() || x.squaredNorm() < 0.5)
+        return false;
+    const Vec3 y = normal.cross(x).normalized();
+
+    std::vector<Vec2> xy;
+    xy.reserve(corners.size());
+    Vec2 mean = Vec2::Zero();
+    for (int vi : corners) {
+        const Vec3 p = a.mesh.vertices[vi] - origin;
+        xy.emplace_back(p.dot(x), p.dot(y));
+        mean += xy.back();
+    }
+    mean /= double(xy.size());
+    Eigen::Matrix2d fit = Eigen::Matrix2d::Zero();
+    Vec2 rhs = Vec2::Zero();
+    for (const Vec2 &p : xy) {
+        const Vec2 q = p - mean;
+        fit += q * q.transpose();
+        rhs += q.squaredNorm() * q;
+    }
+    if (fit.determinant() <= 0.)
+        return false;
+    const Vec2 c = mean + 0.5 * (fit.inverse() * rhs);
+    if (!c.allFinite())
+        return false;
+    double radius = 0.;
+    for (const Vec2 &p : xy)
+        radius += (p - c).norm();
+    radius /= double(xy.size());
+    if (!std::isfinite(radius) || radius <= a.tolerance)
+        return false;
+
+    const double rad_tol = strict_24_gon ? std::max(3. * a.tolerance, 0.002 * radius)
+                                         : std::max(4. * a.tolerance, 0.005 * radius);
+    const double max_step = strict_24_gon ? (pi / 12. + 1e-5) : (pi / 4. + 0.05);
+    const double sum_tol = strict_24_gon ? 1e-5 : 1e-3;
+    double angle_sum = 0.;
+    for (size_t i = 0; i < xy.size(); ++i) {
+        const Vec2 u = xy[i] - c, v = xy[(i + 1) % xy.size()] - c;
+        // Inner hole loop winds clockwise around outward patch normal.
+        const double angle = std::atan2(-(u.x() * v.y() - u.y() * v.x()), u.dot(v));
+        if (std::abs(u.norm() - radius) > rad_tol || angle <= 0. || angle > max_step)
+            return false;
+        if (!strict_24_gon && (v - u).norm() > 1.5 * radius)
+            return false;
+        angle_sum += angle;
+    }
+    if (std::abs(angle_sum - 2. * pi) > sum_tol)
+        return false;
+
+    const Vec3 center3d = origin + c.x() * x + c.y() * y;
+    for (const auto &s : loop) {
+        if (s.other_face < 0)
+            return false;
+        const int wall = a.face_patch[s.other_face];
+        if (wall < 0 || wall >= int(a.patch_normals.size()))
+            return false;
+        const Vec3 &wall_normal = a.patch_normals[wall];
+        const Vec3 &p = a.mesh.vertices[s.from];
+        if (strict_24_gon) {
+            if (std::abs(wall_normal.dot(normal)) > a.tolerance / std::max(radius, 1.) ||
+                wall_normal.dot(center3d - p) <= a.tolerance)
+                return false;
+        } else {
+            const Vec3 radial_wall = wall_normal - wall_normal.dot(normal) * normal;
+            if (radial_wall.norm() <= 1e-3 || radial_wall.dot(center3d - p) <= a.tolerance)
+                return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+BedContactSelection analyze_bed_contact_edges(const Analysis &analysis,
+    const Eigen::Transform<double, 3, Eigen::Affine> &world_pose)
+{
+    BedContactSelection result;
+    const size_t num_verts = analysis.mesh.vertices.size();
+    const size_t num_faces = analysis.mesh.indices.size();
+    if (num_verts < 4 || num_faces < 4 ||
+        analysis.face_patch.size() != num_faces ||
+        analysis.face_neighbors.size() != num_faces ||
+        !world_pose.matrix().allFinite() ||
+        std::abs(world_pose.linear().determinant()) <= 0.) {
+        result.status = BedContactStatus::NoFlatBedFace;
+        return result;
+    }
+
+    // analysis.mesh is ALREADY in scaled metric workspace: work = metric * (local - local_origin).
+    // Map workspace point w to world via world_pose * (local_origin + from_work * w) so scale is never applied twice.
+    const Vec3 world_origin = world_pose * analysis.local_origin;
+    const Eigen::Matrix3d to_world = world_pose.linear() * analysis.from_work;
+    if (!world_origin.allFinite() || !to_world.allFinite() || std::abs(to_world.determinant()) <= 0.) {
+        result.status = BedContactStatus::NoFlatBedFace;
+        return result;
+    }
+
+    std::vector<double> world_z(num_verts, 0.);
+    double min_z = std::numeric_limits<double>::infinity();
+    const bool filter_unused = !analysis.all_vertices_used && analysis.incident.size() == num_verts;
+    for (size_t v = 0; v < num_verts; ++v) {
+        const double z = world_origin.z() + to_world.row(2).dot(analysis.mesh.vertices[v]);
+        if (!std::isfinite(z)) {
+            result.status = BedContactStatus::NoFlatBedFace;
+            return result;
+        }
+        world_z[v] = z;
+        if (!filter_unused || !analysis.incident[v].empty())
+            min_z = std::min(min_z, z);
+    }
+    if (!std::isfinite(min_z)) {
+        result.status = BedContactStatus::NoFlatBedFace;
+        return result;
+    }
+    result.world_min_z = min_z;
+
+    const double bed_tol = std::max(0.02, 4. * analysis.tolerance);
+    if (min_z > bed_tol) {
+        result.status = BedContactStatus::FloatingAboveBed;
+        return result;
+    }
+    if (min_z < -bed_tol) {
+        result.status = BedContactStatus::SinkingBelowBed;
+        return result;
+    }
+
+    // True outward normal in world space for any invertible linear part (including mirrored det < 0
+    // and non-uniform scaling): (p_world - p0_world)^T (J^{-T} n_work) == (p_work - p0_work)^T n_work.
+    const Eigen::Matrix3d normal_to_world = to_world.inverse().transpose();
+    if (!normal_to_world.allFinite()) {
+        result.status = BedContactStatus::NoFlatBedFace;
+        return result;
+    }
+
+    const double cos_half_deg = std::cos(0.5 * pi / 180.);
+    const int num_patches = int(analysis.patch_normals.size());
+    const size_t patch_count = static_cast<size_t>(num_patches);
+    std::vector<uint8_t> patch_normal_ok(patch_count, 0);
+    for (int p = 0; p < num_patches; ++p) {
+        const Vec3 nw = normal_to_world * analysis.patch_normals[p];
+        const double n_len = nw.norm();
+        if (std::isfinite(n_len) && n_len > 0. && (-nw.z() / n_len) >= cos_half_deg)
+            patch_normal_ok[p] = 1;
+    }
+
+    std::vector<std::vector<PatchBoundaryHalfEdge>> patch_borders(patch_count);
+    std::vector<uint8_t> patch_boundary_z_failed(patch_count, 0);
+    for (int f = 0; f < int(num_faces); ++f) {
+        const int p = analysis.face_patch[f];
+        if (p < 0 || p >= num_patches || !patch_normal_ok[p] || patch_boundary_z_failed[p])
+            continue;
+        const auto &tri = analysis.mesh.indices[f];
+        for (int slot = 0; slot < 3; ++slot) {
+            const int other = analysis.face_neighbors[f][slot];
+            if (other < 0 || analysis.face_patch[other] != p) {
+                const int u = tri[slot], v = tri[(slot + 1) % 3];
+                if (std::abs(world_z[u]) > bed_tol || std::abs(world_z[v]) > bed_tol) {
+                    patch_boundary_z_failed[p] = 1;
+                    patch_borders[p].clear();
+                    break;
+                }
+                patch_borders[p].push_back({f, slot, u, v, other});
+            }
+        }
+    }
+
+    std::vector<uint8_t> is_bed_patch(patch_count, 0);
+    for (int p = 0; p < num_patches; ++p) {
+        if (patch_normal_ok[p] && !patch_boundary_z_failed[p] && !patch_borders[p].empty()) {
+            is_bed_patch[p] = 1;
+            result.bed_patches.push_back(p);
+        }
+    }
+    if (result.bed_patches.empty()) {
+        result.status = BedContactStatus::NoFlatBedFace;
+        return result;
+    }
+
+    // Index recognized edges touching each bed patch by (patch, undirected segment vertex pair).
+    std::unordered_map<int, std::unordered_map<uint64_t, size_t>> rim_by_patch_seg;
+    std::unordered_map<int, std::unordered_map<uint64_t, size_t>> straight_by_patch_seg;
+    for (size_t eid = 0; eid < analysis.edges.size(); ++eid) {
+        const Edge &e = analysis.edges[eid];
+        if (e.kind == Kind::Rim) {
+            if (!e.patches.empty()) {
+                const int rp = e.patches.front();
+                if (rp >= 0 && rp < num_patches && is_bed_patch[rp]) {
+                    auto &lut = rim_by_patch_seg[rp];
+                    for (const Segment &s : e.segments)
+                        lut.emplace(undirected_vertex_pair_key(s.from, s.to), eid);
+                }
+            }
+        } else if (e.kind == Kind::Straight && e.patches.size() >= 2) {
+            const int p0 = e.patches[0], p1 = e.patches[1];
+            const bool b0 = (p0 >= 0 && p0 < num_patches && is_bed_patch[p0]);
+            const bool b1 = (p1 >= 0 && p1 < num_patches && is_bed_patch[p1]);
+            if (b0 && !b1) {
+                auto &lut = straight_by_patch_seg[p0];
+                for (const Segment &s : e.segments)
+                    lut.emplace(undirected_vertex_pair_key(s.from, s.to), eid);
+            } else if (b1 && !b0) {
+                auto &lut = straight_by_patch_seg[p1];
+                for (const Segment &s : e.segments)
+                    lut.emplace(undirected_vertex_pair_key(s.from, s.to), eid);
+            }
+        }
+    }
+
+    std::set<size_t> outer_set, inner_straight_set, rim_set, zero_limit_edges_counted;
+
+    for (int p : result.bed_patches) {
+        const auto &b_list = patch_borders[p];
+        std::unordered_map<uint64_t, size_t> he_to_idx;
+        he_to_idx.reserve(b_list.size() * 2);
+        for (size_t i = 0; i < b_list.size(); ++i)
+            he_to_idx.emplace(uint64_t(uint32_t(b_list[i].face)) * 3ull + uint64_t(b_list[i].slot), i);
+
+        auto next_boundary_he = [&](size_t idx) -> int {
+            int cf = b_list[idx].face;
+            int cs = b_list[idx].slot;
+            const int v = b_list[idx].to;
+            const size_t max_steps = (analysis.incident.size() == num_verts)
+                ? (analysis.incident[v].size() + 1) : (num_faces + 1);
+            for (size_t step = 0; step < max_steps; ++step) {
+                const int exit_slot = (cs + 1) % 3;
+                const int nbr = analysis.face_neighbors[cf][exit_slot];
+                if (nbr < 0 || analysis.face_patch[nbr] != p) {
+                    const auto it = he_to_idx.find(uint64_t(uint32_t(cf)) * 3ull + uint64_t(exit_slot));
+                    return it != he_to_idx.end() ? int(it->second) : -1;
+                }
+                const auto &ntri = analysis.mesh.indices[nbr];
+                int enter_slot = -1;
+                for (int s = 0; s < 3; ++s)
+                    if (ntri[(s + 1) % 3] == v) {
+                        enter_slot = s;
+                        break;
+                    }
+                if (enter_slot < 0)
+                    break;
+                cf = nbr;
+                cs = enter_slot;
+            }
+            return -1;
+        };
+
+        std::vector<uint8_t> visited(b_list.size(), 0);
+        const auto rim_lut_it = rim_by_patch_seg.find(p);
+        const auto straight_lut_it = straight_by_patch_seg.find(p);
+
+        for (size_t start = 0; start < b_list.size(); ++start) {
+            if (visited[start])
+                continue;
+            std::vector<PatchBoundaryHalfEdge> loop;
+            int cur = int(start);
+            while (cur >= 0 && !visited[size_t(cur)]) {
+                visited[size_t(cur)] = 1;
+                loop.push_back(b_list[size_t(cur)]);
+                cur = next_boundary_he(size_t(cur));
+            }
+            if (cur != int(start) || loop.size() < 3)
+                continue;
+
+            const Vec3 &patch_normal = analysis.patch_normals[p];
+            const Vec3 &loop_origin = analysis.mesh.vertices[loop.front().from];
+            Vec3 area_vec = Vec3::Zero();
+            for (const auto &s : loop)
+                area_vec += (analysis.mesh.vertices[s.from] - loop_origin)
+                                .cross(analysis.mesh.vertices[s.to] - loop_origin);
+            const double signed_area2 = area_vec.dot(patch_normal);
+            if (std::abs(signed_area2) <= analysis.tolerance * analysis.tolerance)
+                continue;
+
+            if (signed_area2 > 0.) {
+                // Outer contour loop of bed patch p.
+                if (straight_lut_it != straight_by_patch_seg.end()) {
+                    const auto &slut = straight_lut_it->second;
+                    std::set<size_t> loop_edges;
+                    for (const auto &s : loop) {
+                        const auto it = slut.find(undirected_vertex_pair_key(s.from, s.to));
+                        if (it != slut.end())
+                            loop_edges.insert(it->second);
+                    }
+                    for (size_t eid : loop_edges) {
+                        const Edge &e = analysis.edges[eid];
+                        const bool corners_on_bed = std::all_of(e.corners.begin(), e.corners.end(), [&](int c) {
+                            return c >= 0 && size_t(c) < num_verts && std::abs(world_z[c]) <= bed_tol;
+                        });
+                        if (!corners_on_bed)
+                            continue;
+                        if (e.retreat - analysis.tolerance > analysis.tolerance) {
+                            outer_set.insert(eid);
+                        } else if (zero_limit_edges_counted.insert(eid).second) {
+                            ++result.skipped.count_limit_zero;
+                        }
+                    }
+                }
+            } else {
+                // Inner hole / cutout loop of bed patch p (2D signed area < 0).
+                std::optional<size_t> matched_rim;
+                if (rim_lut_it != rim_by_patch_seg.end()) {
+                    const auto &rlut = rim_lut_it->second;
+                    for (const auto &s : loop) {
+                        const auto it = rlut.find(undirected_vertex_pair_key(s.from, s.to));
+                        if (it != rlut.end()) {
+                            matched_rim = it->second;
+                            break;
+                        }
+                    }
+                }
+                if (matched_rim) {
+                    const size_t eid = *matched_rim;
+                    const Edge &e = analysis.edges[eid];
+                    const double usable = std::min(e.retreat - analysis.tolerance, e.depth - 5. * analysis.tolerance);
+                    if (usable > analysis.tolerance) {
+                        rim_set.insert(eid);
+                    } else if (zero_limit_edges_counted.insert(eid).second) {
+                        ++result.skipped.count_limit_zero;
+                    }
+                    continue;
+                }
+
+                // Collect any selectable straight edges on this inner cutout loop (NEVER in outer_contour_edges).
+                if (straight_lut_it != straight_by_patch_seg.end()) {
+                    const auto &slut = straight_lut_it->second;
+                    std::set<size_t> loop_straight_edges;
+                    for (const auto &s : loop) {
+                        const auto it = slut.find(undirected_vertex_pair_key(s.from, s.to));
+                        if (it != slut.end())
+                            loop_straight_edges.insert(it->second);
+                    }
+                    for (size_t eid : loop_straight_edges) {
+                        const Edge &e = analysis.edges[eid];
+                        const bool corners_on_bed = std::all_of(e.corners.begin(), e.corners.end(), [&](int c) {
+                            return c >= 0 && size_t(c) < num_verts && std::abs(world_z[c]) <= bed_tol;
+                        });
+                        if (!corners_on_bed)
+                            continue;
+                        if (e.retreat - analysis.tolerance > analysis.tolerance) {
+                            inner_straight_set.insert(eid);
+                        } else if (zero_limit_edges_counted.insert(eid).second) {
+                            ++result.skipped.count_limit_zero;
+                        }
+                    }
+                }
+
+                if (is_inner_polygonal_circle(analysis, p, loop, true)) {
+                    // Passed 24+-gon rim geometry, so it was skipped only due to zero depth/retreat clearance.
+                    ++result.skipped.count_limit_zero;
+                } else if (is_inner_polygonal_circle(analysis, p, loop, false)) {
+                    ++result.skipped.count_coarse_circle;
+                } else {
+                    ++result.skipped.count_non_circular;
+                }
+            }
+        }
+    }
+
+    // Strict guarantee: inner cutout straight edges are never mixed into outer_contour_edges.
+    for (size_t eid : inner_straight_set)
+        outer_set.erase(eid);
+
+    result.outer_contour_edges.assign(outer_set.begin(), outer_set.end());
+    result.inner_cutout_straight_edges.assign(inner_straight_set.begin(), inner_straight_set.end());
+    result.inner_hole_rims.assign(rim_set.begin(), rim_set.end());
+    result.status = BedContactStatus::Ok;
     return result;
 }
 

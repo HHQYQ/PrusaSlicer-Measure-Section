@@ -59,6 +59,40 @@ if (WIN32)
 endif ()
 add_test(NAME measure_reference_tests COMMAND measure_reference_tests)
 
+# The review fixtures are local validation data, outside the source tree.
+set(STEP0_VALIDATION_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../PrusaSlicer-validation" CACHE PATH "Step 0 validation directory")
+if (WIN32 AND EXISTS "${STEP0_VALIDATION_ROOT}/step0-gate/evidence")
+    find_package(OpenCASCADE 7.6.1 REQUIRED)
+    set(STEP0_GATE_OCCT_LIBS
+        TKSTEP
+        TKSTEP209
+        TKSTEPAttr
+        TKSTEPBase
+        TKXSBase
+        TKBO
+        TKPrim
+        TKShHealing
+        TKTopAlgo
+        TKGeomAlgo
+        TKBRep
+        TKGeomBase
+        TKG3d
+        TKG2d
+        TKMath
+        TKernel
+    )
+    slic3r_remap_configs("${STEP0_GATE_OCCT_LIBS}" RelWithDebInfo Release)
+
+    add_executable(step0_gate_tests libslic3r/test_step0_gate.cpp)
+    target_include_directories(step0_gate_tests PRIVATE ${OpenCASCADE_INCLUDE_DIR})
+    target_link_libraries(step0_gate_tests PRIVATE libslic3r ${STEP0_GATE_OCCT_LIBS})
+    add_dependencies(step0_gate_tests OCCTWrapper)
+    if (WIN32)
+        prusaslicer_copy_dlls(step0_gate_tests)
+    endif ()
+    add_test(NAME step0_gate_tests COMMAND step0_gate_tests "${STEP0_VALIDATION_ROOT}")
+endif()
+
 if (SLIC3R_GUI)
     add_subdirectory(slic3rutils)
 endif()

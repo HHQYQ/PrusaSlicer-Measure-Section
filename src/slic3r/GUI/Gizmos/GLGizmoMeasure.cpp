@@ -523,6 +523,8 @@ bool GLGizmoMeasure::on_mouse(const wxMouseEvent &mouse_event)
                 cancel_pending_pick();
                 if (measures_circles())
                     commit_circle_pick();
+                else if (m_input_mode == InputMode::Chamfer)
+                    commit_chamfer_pick();
                 else
                     commit_perpendicular_pick(mouse_event.ShiftDown());
                 m_parent.request_extra_frame();
@@ -735,6 +737,20 @@ bool GLGizmoMeasure::gizmo_event(SLAGizmoEventType action, const Vec2d& mouse_po
         m_parent.request_extra_frame();
         return true;
     }
+    if (m_input_mode == InputMode::Chamfer) {
+        if (action == SLAGizmoEventType::Delete) {
+            clear_chamfer();
+        } else if (action == SLAGizmoEventType::Escape) {
+            if (!m_selected_chamfer)
+                set_input_mode(InputMode::Standard);
+            else
+                clear_chamfer();
+        } else {
+            return false;
+        }
+        m_parent.request_extra_frame();
+        return true;
+    }
     if (measures_circles()) {
         if (action == SLAGizmoEventType::Delete) {
             clear_circle_points();
@@ -876,6 +892,7 @@ void GLGizmoMeasure::on_render()
     m_hover_plane.reset();
     m_hover_target.reset();
     m_hover_circle.reset();
+    m_hover_chamfer.reset();
     if (m_parent.is_section_offset_adjusting())
         return;
     update_if_needed();
@@ -884,7 +901,7 @@ void GLGizmoMeasure::on_render()
 
     const Camera& camera = wxGetApp().plater()->get_camera();
     const bool fff = advanced_measurement_available();
-    if (!fff && (m_input_mode == InputMode::Perpendicular || m_input_mode == InputMode::CircleDistance))
+    if (!fff && (m_input_mode == InputMode::Perpendicular || m_input_mode == InputMode::CircleDistance || m_input_mode == InputMode::Chamfer))
         set_input_mode(InputMode::Standard);
     const bool detect_circle = fff && m_pick_detected_circle;
     const bool hover_slope = fff && m_show_overhang && can_hover() && !m_parent.is_mouse_dragging();
@@ -894,6 +911,7 @@ void GLGizmoMeasure::on_render()
     const bool check_hit = m_input_mode == InputMode::Standard ||
         (can_hover() && (hover_slope ||
             (m_input_mode == InputMode::Perpendicular && !m_reference_plane) ||
+            (m_input_mode == InputMode::Chamfer && !m_selected_chamfer) ||
             (measures_circles() && detect_circle && !circle_to_pick().circle)));
     const bool mouse_on_object = check_hit &&
         unproject_measurement(m_mouse_pos, camera, position_on_model, normal_on_model, &model_facet_idx);
@@ -918,6 +936,12 @@ void GLGizmoMeasure::on_render()
                 m_hover_target = pick_point(m_mouse_pos, wxGetMouseState().ShiftDown());
         }
         render_perpendicular();
+        return;
+    }
+    if (m_input_mode == InputMode::Chamfer) {
+        if (can_hover() && !m_selected_chamfer && mouse_on_object && !m_facet_sources[model_facet_idx].is_cap())
+            m_hover_chamfer = m_measuring->get_chamfer(model_facet_idx, position_on_model.cast<double>());
+        render_chamfer();
         return;
     }
 
@@ -1471,9 +1495,14 @@ std::optional<GLGizmoMeasure::PointPick> GLGizmoMeasure::pick_point(const Vec2d&
 
 std::optional<Measure::SurfaceFeature> GLGizmoMeasure::detected_circle(size_t face, const Vec3d& position) const
 {
+    if (m_input_mode == InputMode::Circles && m_facet_sources[face].is_cap())
+        if (auto arc = m_measuring->get_fillet_arc(face, position))
+            return arc;
     auto feature = m_measuring->get_feature(face, position);
     if (feature && feature->get_type() == Measure::SurfaceFeatureType::Circle)
         return feature;
+    if (m_input_mode == InputMode::CircleDistance || !m_facet_sources[face].is_cap())
+        return m_measuring->get_fillet_arc(face, position);
     return std::nullopt;
 }
 
@@ -1684,6 +1713,130 @@ void GLGizmoMeasure::render_perpendicular()
         draw_distance(*m_hover_target, MEASUREMENT_HOVER);
 }
 
+void GLGizmoMeasure::clear_chamfer()
+{
+    m_selected_chamfer.reset();
+    m_hover_chamfer.reset();
+    m_invalid_chamfer_pick = false;
+    m_chamfer_model_plane = -1;
+    m_chamfer_model.reset();
+}
+
+void GLGizmoMeasure::commit_chamfer_pick()
+{
+    if (m_selected_chamfer)
+        return;
+    const Camera& camera = wxGetApp().plater()->get_camera();
+    Vec3f position, normal;
+    size_t face = 0;
+    if (unproject_measurement(m_mouse_pos, camera, position, normal, &face) && !m_facet_sources[face].is_cap()) {
+        m_selected_chamfer = m_measuring->get_chamfer(face, position.cast<double>());
+        m_invalid_chamfer_pick = !m_selected_chamfer;
+    } else {
+        m_invalid_chamfer_pick = true;
+    }
+}
+
+void GLGizmoMeasure::render_chamfer()
+{
+    const auto& active = m_selected_chamfer ? m_selected_chamfer : m_hover_chamfer;
+    if (!active || active->facets.empty())
+        return;
+    const Camera& camera = wxGetApp().plater()->get_camera();
+    if (m_chamfer_model_plane != active->plane_idx || m_chamfer_model_conical != active->conical) {
+        m_chamfer_model.reset();
+        m_chamfer_model.init_from(init_plane_data(m_measuring->get_its(), active->facets));
+        m_chamfer_model_plane = active->plane_idx;
+        m_chamfer_model_conical = active->conical;
+    }
+    if (GLShaderProgram* shader = wxGetApp().get_shader("flat")) {
+        const bool blend_enabled = ::glIsEnabled(GL_BLEND);
+        const bool offset_enabled = ::glIsEnabled(GL_POLYGON_OFFSET_FILL);
+        GLfloat factor, units;
+        glsafe(::glGetFloatv(GL_POLYGON_OFFSET_FACTOR, &factor));
+        glsafe(::glGetFloatv(GL_POLYGON_OFFSET_UNITS, &units));
+        glsafe(::glEnable(GL_BLEND));
+        glsafe(::glEnable(GL_POLYGON_OFFSET_FILL));
+        glsafe(::glPolygonOffset(-1.5f, -1.5f));
+        shader->start_using();
+        shader->set_uniform("projection_matrix", camera.get_projection_matrix());
+        shader->set_uniform("view_model_matrix", camera.get_view_matrix());
+        if (m_selected_chamfer)
+            m_chamfer_model.set_color({0.10f, 0.85f, 0.90f, 0.50f});
+        else
+            m_chamfer_model.set_color({1.0f, 0.78f, 0.15f, 0.45f});
+        m_chamfer_model.render();
+        shader->stop_using();
+        glsafe(::glPolygonOffset(factor, units));
+        if (!offset_enabled)
+            glsafe(::glDisable(GL_POLYGON_OFFSET_FILL));
+        if (!blend_enabled)
+            glsafe(::glDisable(GL_BLEND));
+    }
+    if (!active->conical) {
+        const Matrix4d pv = camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix();
+        const auto& vp = camera.get_viewport();
+        ImDrawList* draw = ImGui::GetBackgroundDrawList();
+        const auto draw_seg = [&](const Vec3d& a, const Vec3d& b, ImU32 color, float thickness) {
+            const auto sa = measurement_screen_point(a, pv, vp);
+            const auto sb = measurement_screen_point(b, pv, vp);
+            if (sa && sb) {
+                draw->AddLine(*sa, *sb, MEASUREMENT_OUTLINE, thickness + 2.0f);
+                draw->AddLine(*sa, *sb, color, thickness);
+            }
+        };
+        const ImU32 edge_color = m_selected_chamfer ? MEASUREMENT_PICKED : MEASUREMENT_HOVER;
+        draw_seg(active->edge_a_start, active->edge_a_end, edge_color, 2.5f);
+        draw_seg(active->edge_b_start, active->edge_b_end, edge_color, 2.5f);
+        if ((active->virtual_end - active->virtual_start).squaredNorm() > 1e-8)
+            draw_seg(active->virtual_start, active->virtual_end, IM_COL32(255, 130, 40, 230), 2.0f);
+    }
+}
+
+void GLGizmoMeasure::render_chamfer_options()
+{
+    const auto& active = m_selected_chamfer ? m_selected_chamfer : m_hover_chamfer;
+    const bool use_inches = wxGetApp().app_config->get_bool("use_inches");
+    const double scale = use_inches ? ObjectManipulation::mm_to_in : 1.0;
+    const std::string unit = use_inches ? " in" : " mm";
+    if (!m_selected_chamfer) {
+        ImGuiPureWrap::text_wrapped(_u8L("Hover over a flat bevel or conical hole chamfer face and click to lock its dimensions."), 360.0f * m_imgui->get_style_scaling());
+        if (m_invalid_chamfer_pick)
+            ImGuiPureWrap::text_wrapped(_u8L("No chamfer face was detected here. Use Circle measurement for rounded fillets."), 360.0f * m_imgui->get_style_scaling());
+    }
+    if (active) {
+        if (active->conical) {
+            ImGuiPureWrap::text(_u8L("Conical chamfer"));
+            ImGuiPureWrap::text(_u8L("Outer diameter") + ": " + measurement_length(2.0 * active->outer_radius));
+            ImGuiPureWrap::text(_u8L("Inner diameter") + ": " + measurement_length(2.0 * active->inner_radius));
+            ImGuiPureWrap::text(_u8L("Radial setback") + ": " + measurement_length(active->setback_a));
+            ImGuiPureWrap::text(_u8L("Axial depth") + ": " + measurement_length(active->setback_b));
+            ImGuiPureWrap::text(_u8L("Slant width") + ": " + measurement_length(active->width));
+            ImGuiPureWrap::text(_u8L("Angle to face") + ": " + slope_angle_text(active->angle_a));
+            ImGuiPureWrap::text(_u8L("Included cone angle") + ": " + slope_angle_text(active->included_angle));
+            ImGuiPureWrap::text(_u8L("Circle center") + ": " + format_vec3(active->center * scale) + unit);
+        } else {
+            const bool symmetric_c = std::abs(active->corner_angle - 0.5 * PI) < 1.0 * PI / 180.0 &&
+                std::abs(active->angle_a - 0.25 * PI) < 1.0 * PI / 180.0 &&
+                std::abs(active->setback_a - active->setback_b) <= std::max(0.005, 0.015 * active->setback_a);
+            if (symmetric_c)
+                ImGuiPureWrap::text(_u8L("Chamfer") + ": C" + measurement_length(0.5 * (active->setback_a + active->setback_b)));
+            else
+                ImGuiPureWrap::text(_u8L("Chamfer"));
+            ImGuiPureWrap::text(_u8L("Slant width") + ": " + measurement_length(active->width));
+            ImGuiPureWrap::text(_u8L("Setback A") + ": " + measurement_length(active->setback_a));
+            ImGuiPureWrap::text(_u8L("Setback B") + ": " + measurement_length(active->setback_b));
+            ImGuiPureWrap::text(_u8L("Angle A / B") + ": " + slope_angle_text(active->angle_a) + " / " + slope_angle_text(active->angle_b));
+            ImGuiPureWrap::text(_u8L("Corner angle") + ": " + slope_angle_text(active->corner_angle));
+            ImGuiPureWrap::text(_u8L("Edge length") + ": " + measurement_length(active->length));
+        }
+    }
+    if (m_selected_chamfer && ImGuiPureWrap::button(_u8L("Restart selection"))) {
+        clear_chamfer();
+        m_parent.request_extra_frame();
+    }
+}
+
 void GLGizmoMeasure::clear_reference_plane()
 {
     m_reference_plane.reset();
@@ -1720,9 +1873,10 @@ void GLGizmoMeasure::set_input_mode(InputMode mode)
     cancel_pending_pick();
     if (measures_circles()) {
         m_snap_circle_vertices = true;
-        m_pick_detected_circle = mode == InputMode::CircleDistance;
+        m_pick_detected_circle = true;
     }
     clear_reference_plane();
+    clear_chamfer();
     m_mouse_left_down = false;
     m_selected_features.reset();
     m_selected_sphere_raycasters.clear();
@@ -1765,6 +1919,7 @@ void GLGizmoMeasure::update_if_needed()
             clear_circle_points();
             m_first_circle = {};
             clear_reference_plane();
+            clear_chamfer();
         } else if (planes_changed) {
             const auto uses_section = [](const CircleSelection& selection) {
                 return std::any_of(selection.points.begin(), selection.points.end(),
@@ -1779,6 +1934,9 @@ void GLGizmoMeasure::update_if_needed()
                 clear_reference_plane();
             if (m_target && m_target->section_dependent)
                 m_target.reset();
+            m_hover_chamfer.reset();
+            m_chamfer_model_plane = -1;
+            m_chamfer_model.reset();
         }
 
         indexed_triangle_set composite_mesh;
@@ -2631,7 +2789,7 @@ void GLGizmoMeasure::render_circle_options()
         if (method_changed)
             m_pick_detected_circle = method == 0;
     } else if (detection_available) {
-        method_changed = ImGui::Checkbox(_u8L("Pick detected circular edges").c_str(), &m_pick_detected_circle);
+        method_changed = ImGui::Checkbox(_u8L("Auto-detect circles and fillet arcs").c_str(), &m_pick_detected_circle);
     }
     if (method_changed) {
         if (!pair || !selection.circle)
@@ -2643,7 +2801,10 @@ void GLGizmoMeasure::render_circle_options()
     if (pair && !selection.circle)
         ImGuiPureWrap::text(m_first_circle.circle ? _u8L("Select the second circle.") : _u8L("Select the first circle."));
     if (!selection.circle && detection_available && m_pick_detected_circle) {
-        ImGuiPureWrap::text(_u8L("Click a highlighted circular edge."));
+        if (pair)
+            ImGuiPureWrap::text(_u8L("Click a highlighted circular edge."));
+        else
+            ImGuiPureWrap::text_wrapped(_u8L("Click the middle of a rounded surface to measure its fillet, or click a circular edge. If no circle appears, section through the axis and pick the arc on the filled cut."), 360.0f * m_imgui->get_style_scaling());
         if (m_invalid_circle_pick)
             ImGuiPureWrap::text_wrapped(pair ? _u8L("No circular edge detected. Choose Three-point circle to pick manually.") :
                 _u8L("No circular edge was detected here."), 360.0f * m_imgui->get_style_scaling());
@@ -2668,6 +2829,10 @@ void GLGizmoMeasure::render_circle_options()
         const double scale = use_inches ? ObjectManipulation::mm_to_in : 1.0;
         ImGuiPureWrap::text(_u8L("Diameter") + ": " + measurement_length(2.0 * radius));
         ImGuiPureWrap::text(_u8L("Radius") + ": " + measurement_length(radius));
+        if (std::any_of(selection.points.begin(), selection.points.end(), [](const PointPick& p) { return p.from_cap; }))
+            ImGuiPureWrap::text_wrapped(_u8L("Section radius. An offset or oblique cut can change the result. For a round hole, cut through its axis."), 360.0f * m_imgui->get_style_scaling());
+        else
+            ImGuiPureWrap::text_wrapped(_u8L("Fitted to the mesh. Tessellation can affect the measured radius."), 360.0f * m_imgui->get_style_scaling());
         ImGuiPureWrap::text(_u8L("Circle center") + ": " + format_vec3(center * scale) + (use_inches ? " in" : " mm"));
         if (circle_hidden(m_current_circle))
             ImGuiPureWrap::text_colored(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), _u8L("Current circle hidden by section."));
@@ -2792,7 +2957,7 @@ void GLGizmoMeasure::on_render_input_window(float x, float y, float bottom_limit
         int mode = int(m_input_mode);
         if (ImGuiPureWrap::combo(_u8L("Measurement mode"), {
                 _u8L("Standard measurement"), _u8L("Circle measurement"), _u8L("Circle center distance"),
-                _u8L("Perpendicular distance")}, mode))
+                _u8L("Perpendicular distance"), _u8L("Chamfer measurement")}, mode))
             set_input_mode(InputMode(mode));
         if (ImGui::Checkbox(_u8L("Pick through transparent surfaces").c_str(), &m_pick_through))
             m_parent.request_extra_frame();
@@ -2816,6 +2981,11 @@ void GLGizmoMeasure::on_render_input_window(float x, float y, float bottom_limit
     }
     if (m_input_mode == InputMode::Perpendicular) {
         render_perpendicular_options();
+        ImGuiPureWrap::end();
+        return;
+    }
+    if (m_input_mode == InputMode::Chamfer) {
+        render_chamfer_options();
         ImGuiPureWrap::end();
         return;
     }
