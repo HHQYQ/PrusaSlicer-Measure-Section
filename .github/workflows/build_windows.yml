@@ -1,38 +1,20 @@
-name: Build windows
+name: Windows installer entry point
 
+# Keep this path on the default branch so GitHub can dispatch the installer
+# workflow from the release branch. The default branch does not build installers.
 on:
-  push:
-    branches:
-      - '**'
-    tags:
-      - 'version_*'
   workflow_dispatch:
-    inputs:
-      create_pdb:
-        description: 'Zip pdbs'
-        default: false
-        type: boolean
-      create_installer:
-        description: 'Create installer'
-        default: false
-        type: boolean
-      enable_sentry:
-        description: 'Enable sentry'
-        default: false
-        type: boolean
-      release_build:
-        description: 'Release build'
-        default: false
-        type: boolean
 
+permissions: {}
 
 jobs:
-  build_win:
-    uses: Prusa-Development/PrusaSlicer-Actions/.github/workflows/build_windows.yml@master
-    secrets: inherit
-    with:
-      actions_branch: master
-      create_pdb: ${{ inputs.create_pdb || false }}
-      create_installer: ${{ inputs.create_installer || false }}
-      enable_sentry: ${{ inputs.enable_sentry || false }}
-      release_build: ${{ inputs.release_build || startsWith(github.ref, 'refs/tags/version_') }}
+  installer-instructions:
+    name: Show installer build instructions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Show the installer branch
+        shell: bash
+        run: |
+          printf '%s\n' 'No installer was built in this run.' \
+            'To build an installer without publishing a release, choose Run workflow and select codex/prusaslicer-2.9.7-three-point-circle.' \
+            >> "$GITHUB_STEP_SUMMARY"
