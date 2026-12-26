@@ -4,24 +4,23 @@
 
 ## Windows x64 下载
 
-**当前正式版为 1.0.0（基于 PrusaSlicer 2.9.7，PE 文件版本 1.0.0.0）**。覆盖安装可保留打印机预设。使用便携版时，解压后运行 `prusa-slicer.exe`。已移除启动自动检查应用更新，可按需手动检查本项目 GitHub Releases。
+**当前正式版为 1.0.1（基于 PrusaSlicer 2.9.7，PE 文件版本 1.0.1.0）**。覆盖安装可保留打印机预设。使用便携版时，解压后运行 `prusa-slicer.exe`。已移除启动自动检查应用更新，可按需手动检查本项目 GitHub Releases。
 
-- [Windows x64 安装包](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v1.0.0.0/PrusaSlicer-1.0.0.0-Three-Point-Circle-x64-Setup.exe)
-- [便携版 ZIP](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v1.0.0.0/PrusaSlicer-1.0.0.0-Portable.zip)
-- [正式发布说明、对应源码和 SHA-256 校验](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/tag/v1.0.0.0)
+- [Windows x64 安装包](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v1.0.1.0/PrusaSlicer-1.0.1.0-Three-Point-Circle-x64-Setup.exe)
+- [便携版 ZIP](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v1.0.1.0/PrusaSlicer-1.0.1.0-Portable.zip)
+- [正式发布说明、对应源码和 SHA-256 校验](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/tag/v1.0.1.0)
 - [最近一次已发布的正式版](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/latest)
 
-## 1.0.0 更新内容
+## 1.0.1 更新内容
 
-- **独立版本号与界面统一**：采用独立主版本号 `1.0.0`（PE `1.0.0.0`），启动画面、标题栏、“关于”、“系统信息”及文件属性统一标注基于 PrusaSlicer `2.9.7`；内部预设兼容版本保持 `2.9.7`。
-- **独立孔编辑入口**：新增左侧工具栏「孔编辑」工具，支持批量改孔径（目标直径 / ΔØ 偏置）、平行批量移孔（保持孔心距）以及逐孔核对与排除。
-- **贴床底边倒角优化**：「一键选贴床底边」支持任意 N 边闭合平面直边轮廓并显著加快预览；「包含底孔口」默认不勾选，避免浅边孔口限制默认 0.4 mm 倒角。
-- **圆角直接测量与倒角识别测量**：圆测量支持不剖切直接点击圆角曲面中段并修复偏置网格拟合误差；新增「倒角测量」模式，自动识别直边倒角与圆孔/外圆锥面倒角。
-- **自动识圆与更新策略**：倒角/圆角工具新增「自动识圆」模式；移除启动自动检查应用更新，仅保留手动检查。
+- **常驻测量标注与预览联动**：5 种测量模式均支持钉住为视口常驻标注（单次撤销、退出测量后常驻显示、3MF `v1`/`v2` 兼容保存）；在「面编辑」「孔编辑」「倒角/圆角」预览期间以琥珀色实时显示 `旧值 → 新值 (Δ)`。
+- **3D 悬浮胶囊、悬停预览与连续测量**：统一暗色圆角尺寸胶囊；锁定未钉住时持续橙色悬停预览并去重；钉住后自动解锁连续测量（`圆心距` 保留第一圆、`垂直距离` 保留基准面）；已钉住直径改为整圈圆环 + 圆心点显示；圆心距支持勾选钉住 `3D / ΔX / ΔY / ΔZ / α`，以红/绿/蓝正交分线段显示并避让标签重叠。
+- **「圆/圆角测量」更名与 `R0.5` 识别优化**：「圆测量」更名为「圆/圆角测量」，支持 `R0.5`、3 段 90°、噪点与拆分条带圆角，引入 PCA 平面与 Gauss-Newton 几何精修。
+- **孔口识别与翻译完善**：修复大尺寸零件高细分小孔（如 720 段 Ø2.5 mm）在倒角/圆角工具中的漏识；补齐全部新增简体中文提示并通过 6 组原生回归测试。
 
 ## 主要功能
 
-### 圆测量与圆心距
+### 圆/圆角测量与圆心距
 
 圆心距默认自动捕捉圆心，依次点选两个高亮圆边。识别不到圆边时可切换到「三点取圆」。视口显示三维中心距、ΔX、ΔY、ΔZ 和两圆面法线夹角，可保留第一圆来连续测量。
 
