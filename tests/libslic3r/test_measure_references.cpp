@@ -89,6 +89,32 @@ int main(int argc, char **argv)
                     if (e.kind == EF::Kind::Rim && e.outer_rim == outer && e.normal.z() > 0.99)
                         edges.push_back(i);
                 }
+                const auto result = EF::finish(*shape, edges, EF::Operation::Fillet, 0.5, 0.45, run);
+                require(result.error == EF::Error::None, "fillet ring R0.5");
+                Measuring measured(result.mesh);
+                size_t hits = 0, total = 0;
+                double max_error = 0.;
+                for (size_t i = 0; i < result.cut_faces.size(); ++i) {
+                    if (!result.cut_faces[i]) continue;
+                    const auto &t = result.mesh.indices[i];
+                    const Vec3d p = (result.mesh.vertices[t[0]] + result.mesh.vertices[t[1]] + result.mesh.vertices[t[2]]).cast<double>() / 3.;
+                    if (p.z() < 7.51 || p.z() > 7.99) continue;
+                    ++total;
+                    if (auto c = measured.get_fillet_arc(i, p)) {
+                        ++hits;
+                        max_error = std::max(max_error, std::abs(std::get<1>(c->get_circle()) - 0.5));
+                    }
+                }
+                std::cout << "R0.5 outer=" << outer << " picks " << hits << "/" << total << " error " << max_error << " mm\n";
+                require(hits > 0 && hits == total && max_error < 0.01, "round and remeasure R0.5");
+            }
+            for (bool outer : {false, true}) {
+                std::vector<size_t> edges;
+                for (size_t i = 0; i < shape->edges.size(); ++i) {
+                    const auto &e = shape->edges[i];
+                    if (e.kind == EF::Kind::Rim && e.outer_rim == outer && e.normal.z() > 0.99)
+                        edges.push_back(i);
+                }
                 const auto result = EF::finish(*shape, edges, EF::Operation::Chamfer, 1.25, 0.45, run);
                 require(result.error == EF::Error::None, "chamfer ring 1.25");
                 Measuring measured(result.mesh);
@@ -169,6 +195,80 @@ int main(int argc, char **argv)
         const auto fillet = section.get_fillet_arc(7, cap.vertices[9].cast<double>());
         require(fillet && std::abs(std::get<1>(fillet->get_circle()) - 5.) < 0.001, "section R5 arc");
         require(!section.get_fillet_arc(0, Vec3d(112., 100., 3.)), "ignore straight section boundary");
+        // Small R0.5 fillets: 3-segment (30°/step), 4-segment with noise, split quad strip, and 3-segment section cap.
+        auto make_edge_fillet_box = [](int segs, double noise_mm, bool split_mid_quad) {
+            // 2D XZ profile of a 10x10 block with R0.5 rounded top-right corner, extruded along Y in [0, 20].
+            std::vector<Vec2d> prof{{0., 0.}, {10., 0.}, {10., 9.5}};
+            for (int i = 1; i < segs; ++i) {
+                const double a = 0.5 * PI * i / segs;
+                const double r = 0.5 + ((i % 2 == 1) ? noise_mm : -noise_mm);
+                prof.emplace_back(9.5 + r * std::cos(a), 9.5 + r * std::sin(a));
+            }
+            prof.emplace_back(9.5, 10.);
+            prof.emplace_back(0., 10.);
+            indexed_triangle_set box;
+            const int n = int(prof.size());
+            for (double y : {0., 20.})
+                for (const auto &p : prof)
+                    box.vertices.emplace_back(float(p.x()), float(y), float(p.y()));
+            const int mid_strip = 2 + segs / 2;
+            for (int i = 0; i < n; ++i) {
+                const int j = (i + 1) % n;
+                if (split_mid_quad && i == mid_strip) {
+                    const int v_mid = int(box.vertices.size());
+                    box.vertices.emplace_back(0.5f * (box.vertices[i] + box.vertices[n + i]));
+                    box.indices.emplace_back(i, j, v_mid);
+                    box.indices.emplace_back(v_mid, j, n + j);
+                    box.indices.emplace_back(v_mid, n + j, n + i);
+                } else {
+                    box.indices.emplace_back(i, j, n + j);
+                    box.indices.emplace_back(i, n + j, n + i);
+                }
+            }
+            for (int i = 1; i + 1 < n; ++i) {
+                box.indices.emplace_back(0, i + 1, i);
+                box.indices.emplace_back(n, n + i, n + i + 1);
+            }
+            return std::make_pair(box, 2 * mid_strip);
+        };
+        for (const auto &[segs, noise, split] : std::vector<std::tuple<int, double, bool>>{
+                 {8, 0.0, false}, {4, 0.0, false}, {3, 0.0, false}, {4, 0.0015, false}, {6, 0.0, true}}) {
+            const auto [box, face_idx] = make_edge_fillet_box(segs, noise, split);
+            Measuring m(box);
+            const auto &t = box.indices[face_idx];
+            const Vec3d p = (box.vertices[t[0]] + box.vertices[t[1]] + box.vertices[t[2]]).cast<double>() / 3.;
+            const auto f = m.get_fillet_arc(face_idx, p);
+            const double max_err = noise > 0. ? 0.005 : 0.0005;
+            require(bool(f) && std::abs(std::get<1>(f->get_circle()) - 0.5) < max_err, "detect R0.5 edge fillet");
+            // Flat bottom face (0) must still be rejected.
+            require(!m.get_fillet_arc(0, Vec3d(5., 10., 0.)), "reject flat face as R0.5 fillet");
+        }
+        // 2-segment bevel (3 vertices) must NOT be misclassified as a fillet.
+        {
+            const auto [bevel, face_idx] = make_edge_fillet_box(2, 0.0, false);
+            Measuring m(bevel);
+            const auto &t = bevel.indices[face_idx];
+            const Vec3d p = (bevel.vertices[t[0]] + bevel.vertices[t[1]] + bevel.vertices[t[2]]).cast<double>() / 3.;
+            require(!m.get_fillet_arc(face_idx, p), "reject 2-segment bevel as fillet");
+        }
+        // 3-segment R0.5 fillet on a section cap (open boundary).
+        {
+            indexed_triangle_set cap05;
+            std::vector<Vec3f> loop{{0.f, 0.f, 0.f}, {5.f, 0.f, 0.f}, {5.f, 0.f, 4.5f}};
+            for (int i = 1; i < 3; ++i) {
+                const double a = 0.5 * PI * i / 3.;
+                loop.emplace_back(float(4.5 + 0.5 * std::cos(a)), 0.f, float(4.5 + 0.5 * std::sin(a)));
+            }
+            loop.emplace_back(4.5f, 0.f, 5.f);
+            loop.emplace_back(0.f, 0.f, 5.f);
+            cap05.vertices = loop;
+            for (int i = 1; i + 1 < int(loop.size()); ++i)
+                cap05.indices.emplace_back(0, i, i + 1);
+            Measuring m05(cap05, true);
+            const Vec3d hit_pt = 0.5 * (loop[3] + loop[4]).cast<double>();
+            const auto f05 = m05.get_fillet_arc(2, hit_pt);
+            require(bool(f05) && std::abs(std::get<1>(f05->get_circle()) - 0.5) < 0.005, "section 3-segment R0.5 arc");
+        }
         // Direct picks on a revolved fillet must return the small profile radius,
         // even far from the original coordinate axes and without a section.
         for (double radius : {5., 4.992, 2.75}) {

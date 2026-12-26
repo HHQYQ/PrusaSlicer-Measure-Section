@@ -1,6 +1,7 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
 #include <chrono>
 #include "GLGizmoEdgeFinish.hpp"
+#include "slic3r/GUI/PinnedMeasurementsOverlay.hpp"
 #include "slic3r/GUI/3DScene.hpp"
 #include "slic3r/GUI/Camera.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
@@ -92,13 +93,14 @@ std::optional<GLGizmoEdgeFinish::Target> GLGizmoEdgeFinish::selected_target() co
     const ModelVolume &volume = *object->volumes.front();
     if (!volume.is_model_part() || volume.is_text() || volume.is_svg())
         return std::nullopt;
-    return Target{scene.geometry_id, volume.mesh_ptr(), scene.world_matrix()};
+    return Target{scene.geometry_id, volume.mesh_ptr(), scene.world_matrix(), volume.id().id};
 }
 
 void GLGizmoEdgeFinish::invalidate_preview()
 {
     if (m_cancel)
         m_cancel->store(true);
+    ++m_preview_generation;
     m_preview = {};
     m_preview_model.reset();
     m_preview_cut.reset();
@@ -118,6 +120,7 @@ void GLGizmoEdgeFinish::sync_target()
         return;
     invalidate_preview();
     m_target = std::move(next);
+    m_target_topo_sig = m_target && m_target->mesh ? ViewTransparency::topology_signature(m_target->mesh->its) : 0;
     m_bed.reset();
     m_analysis.reset();
     m_analysis_failed = false;
@@ -182,8 +185,11 @@ void GLGizmoEdgeFinish::poll()
                 m_preview.hull = std::move(work.hull);
                 apply();
             } else if (work.shape) {
-                m_preview = std::move(work);
-                m_show_preview = true;
+                if (m_target && work.sync_token.matches_active(
+                        m_target->volume_uid, m_target_topo_sig, m_preview_generation, m_target->pose, work.dz)) {
+                    m_preview = std::move(work);
+                    m_show_preview = true;
+                }
             } else if (!m_analysis) {
                 m_analysis_failed = true;
             } else {
@@ -227,8 +233,10 @@ void GLGizmoEdgeFinish::start_preview()
             // Geometry preview works without the optional reference extrusion width.
         }
     m_cancel = std::make_shared<std::atomic_bool>(false);
+    const uint64_t generation = m_preview_generation;
+    const uint64_t topo_sig = m_target_topo_sig;
     m_worker = std::async(std::launch::async,
-        [analysis = m_analysis, edges = m_selected, operation = m_operation, size = m_size, width, target = *m_target, stop = m_cancel] {
+        [analysis = m_analysis, edges = m_selected, operation = m_operation, size = m_size, width, target = *m_target, generation, topo_sig, stop = m_cancel] {
         Work work;
         try {
             EF::Result result = EF::finish(*analysis, edges, operation, size, width, [&] { return stop->load(); });
@@ -237,6 +245,8 @@ void GLGizmoEdgeFinish::start_preview()
             work.other_edge = result.other_edge;
             work.thin_wall = result.thin_wall;
             if (result.error == EF::Error::None && !stop->load()) {
+                work.correspondence = std::make_shared<PinnedMeasure::EditCorrespondence>(
+                    PinnedMeasure::EditCorrespondence::from_edge_finish(*analysis, edges, result, size));
                 for (auto &surface : work.preview_surfaces)
                     surface.format = {GLModel::Geometry::EPrimitiveType::Triangles, GLModel::Geometry::EVertexLayout::P3N3};
                 for (size_t i = 0; i < result.mesh.indices.size(); ++i) {
@@ -253,6 +263,7 @@ void GLGizmoEdgeFinish::start_preview()
                 const double before = min_z(target.mesh->its, target.pose), after = min_z(result.mesh, target.pose);
                 if (std::abs(before) <= analysis->tolerance && after > analysis->tolerance)
                     work.dz = -after;
+                work.sync_token = {target.volume_uid, topo_sig, generation, target.pose, work.dz};
                 work.shape = std::make_shared<const indexed_triangle_set>(std::move(result.mesh));
             }
         } catch (const std::exception &) {
@@ -316,10 +327,25 @@ void GLGizmoEdgeFinish::apply()
     Plater::TakeSnapshot snapshot(plater, action);
     object = plater->model().objects[idx];
     volume = object->volumes.front();
+    const uint64_t old_uid = volume->id().id;
+    const indexed_triangle_set old_mesh = !object->pinned_measurements.empty() ? volume->mesh().its : indexed_triangle_set{};
     plater->clear_before_change_mesh(idx, _u8L("Surface painting was removed after edge finishing."));
     volume->set_mesh_and_convex_hull(std::move(result.mesh), std::move(result.hull));
     volume->discard_splittable();
     volume->set_new_unique_id();
+    if (!object->pinned_measurements.empty()) {
+        if (result.correspondence)
+            PinnedMeasure::commit_edit_rebind(object->pinned_measurements, old_uid, volume->mesh().its, *result.correspondence, &old_mesh);
+        else
+            PinnedMeasure::rebind_items_after_mesh_change(object->pinned_measurements, old_uid, volume->mesh().its, volume->get_matrix().linear());
+        const uint64_t new_uid = volume->id().id;
+        for (PinnedMeasure::Item &item : object->pinned_measurements) {
+            if (item.first.volume_uid == old_uid)
+                item.first.volume_uid = new_uid;
+            if (item.uses_second_anchor() && item.second.volume_uid == old_uid)
+                item.second.volume_uid = new_uid;
+        }
+    }
     volume->source = ModelVolume::Source();
     if (result.dz != 0.)
         object->translate_instance(0, Vec3d(0., 0., result.dz));
@@ -498,6 +524,22 @@ bool GLGizmoEdgeFinish::replaces_volume(const GLVolume &volume) const
 {
     return m_show_preview && m_preview.shape && m_target && m_target->id == volume.geometry_id &&
         m_target->pose.matrix() == volume.world_matrix().matrix();
+}
+
+std::optional<PinnedMeasure::VolumeEvalInput> GLGizmoEdgeFinish::preview_eval_input(const ModelVolume &volume, const Transform3d &world_pose) const
+{
+    if (!m_show_preview || !m_preview.shape || !m_target)
+        return std::nullopt;
+    if (!m_preview.sync_token.matches_active(volume.id().id, m_target_topo_sig, m_preview_generation, world_pose, m_preview.dz))
+        return std::nullopt;
+    PinnedMeasure::VolumeEvalInput in;
+    in.volume_uid = volume.id().id;
+    in.committed_mesh = &volume.mesh().its;
+    in.world_trafo = world_pose;
+    in.preview_mesh = m_preview.shape.get();
+    in.preview_world_dz = m_preview.dz;
+    in.preview_correspondence = m_preview.correspondence.get();
+    return in;
 }
 
 void GLGizmoEdgeFinish::update_lines(GLModel &model, const std::vector<size_t> &ids)
@@ -745,6 +787,13 @@ void GLGizmoEdgeFinish::on_render_input_window(float x, float y, float bottom_li
                 ImGuiPureWrap::text(_u8L("A wall near the cut is thinner than the reference extrusion width. Check the sliced toolpaths."));
             if (m_preview.dz != 0.)
                 ImGui::Text(_u8L("Z change to keep the part on the bed: %.4f mm").c_str(), m_preview.dz);
+            if (const int obj_idx = m_parent.get_selection().get_object_idx(); obj_idx >= 0) {
+                const bool use_inches = wxGetApp().app_config->get_bool("use_inches");
+                const auto *model_obj = wxGetApp().plater()->model().objects[obj_idx];
+                PinnedMeasurementsOverlay::render_preview_summary(
+                    *model_obj, size_t(std::max(0, m_parent.get_selection().get_instance_idx())),
+                    m_parent.section_planes(), this, use_inches, 360.f * m_imgui->get_style_scaling());
+            }
         }
         m_imgui->disabled_begin(m_worker.valid() || check != EF::Error::None || !m_anchors.empty());
         const bool preview = ImGuiPureWrap::button(_u8L("Preview"));

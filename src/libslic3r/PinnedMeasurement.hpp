@@ -37,7 +37,15 @@ enum class Kind : uint8_t {
     FeaturePair    = 0,
     CircleDiameter = 1,
     CircleDistance = 2,
-    Perpendicular  = 3
+    Perpendicular  = 3,
+    Chamfer        = 4
+};
+
+enum class CircleDistanceComponent : uint8_t {
+    Center3D = 0,
+    DeltaX   = 1,
+    DeltaY   = 2,
+    DeltaZ   = 3
 };
 
 enum class AnchorSourceKind : uint8_t {
@@ -147,8 +155,9 @@ struct Item {
     std::string   label;
     FeatureAnchor first{};
     FeatureAnchor second{};
-    double        committed_value         = 0.; // mm or radians according to unit
-    bool          prefer_strict_distance  = false;
+    double                  committed_value           = 0.; // mm or radians according to unit
+    bool                    prefer_strict_distance    = false;
+    CircleDistanceComponent circle_distance_component = CircleDistanceComponent::Center3D;
 
     bool uses_second_anchor() const noexcept { return kind != Kind::CircleDiameter; }
     bool references_volume(uint64_t vol_uid) const noexcept
@@ -160,7 +169,7 @@ struct Item {
     void serialize(Archive &ar)
     {
         ar(id, kind, unit, visible, invalidated_permanently, invalid_reason,
-           label, first, second, committed_value, prefer_strict_distance);
+           label, first, second, committed_value, prefer_strict_distance, circle_distance_component);
     }
 };
 

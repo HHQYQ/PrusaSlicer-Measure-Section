@@ -3,6 +3,7 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #include "GLGizmoMeasure.hpp"
+#include "slic3r/GUI/PinnedMeasurementsOverlay.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/Plater.hpp"
@@ -330,6 +331,33 @@ static void draw_hover_slope(const Vec2d& mouse, double slope, const std::array<
     draw->PushClipRect(corner, limit, true);
     draw->AddRectFilled(pos, pos + size, IM_COL32(24, 28, 35, 236), 3.0f * scale);
     draw->AddText(pos + padding, IM_COL32(255, 255, 255, 255), text.c_str());
+    draw->PopClipRect();
+}
+
+static void draw_measure_pill(ImDrawList* draw, const ImVec2& anchor, const std::string& text,
+    bool locked, float scaling, const std::array<int, 4>& viewport, float offset_y = 8.0f)
+{
+    if (!draw || text.empty())
+        return;
+    const ImVec2 corner{float(viewport[0]), float(viewport[1])};
+    const ImVec2 limit{corner.x + float(viewport[2]), corner.y + float(viewport[3])};
+    const float pad_x = 6.0f * scaling;
+    const float pad_y = 3.0f * scaling;
+    const ImVec2 ts = ImGui::CalcTextSize(text.c_str());
+    const float box_w = ts.x + 2.0f * pad_x;
+    const float box_h = ts.y + 2.0f * pad_y;
+    const ImVec2 box_min(
+        std::clamp(anchor.x - 0.5f * box_w, corner.x, std::max(corner.x, limit.x - box_w)),
+        std::clamp(anchor.y - box_h - offset_y * scaling, corner.y, std::max(corner.y, limit.y - box_h)));
+    const ImVec2 box_max(box_min.x + box_w, box_min.y + box_h);
+    const ImU32 border = locked ? IM_COL32(24, 215, 225, 240) : IM_COL32(255, 198, 40, 240);
+    const ImU32 bg     = locked ? IM_COL32(22, 32, 42, 225)   : IM_COL32(56, 42, 12, 225);
+    const ImU32 txt    = locked ? IM_COL32(235, 248, 255, 255): IM_COL32(255, 236, 168, 255);
+    draw->PushClipRect(corner, limit, true);
+    draw->AddCircleFilled(anchor, 3.0f * scaling, border);
+    draw->AddRectFilled(box_min, box_max, bg, 4.0f * scaling);
+    draw->AddRect(box_min, box_max, border, 4.0f * scaling, 0, 1.2f * scaling);
+    draw->AddText(ImVec2(box_min.x + pad_x, box_min.y + pad_y), txt, text.c_str());
     draw->PopClipRect();
 }
 
@@ -820,6 +848,7 @@ void GLGizmoMeasure::on_set_state()
         m_first_circle = {};
         cancel_pending_pick();
         clear_reference_plane();
+        clear_chamfer();
         m_hover_slope.reset();
         m_mouse_in_viewport = false;
         m_mouse_left_down = false;
@@ -873,6 +902,29 @@ bool GLGizmoMeasure::advanced_measurement_available() const
     return wxGetApp().preset_bundle->printers.get_edited_preset().printer_technology() == ptFFF;
 }
 
+static bool same_circle_feature(const Measure::SurfaceFeature& a, const Measure::SurfaceFeature& b)
+{
+    if (a.get_type() != Measure::SurfaceFeatureType::Circle || b.get_type() != Measure::SurfaceFeatureType::Circle)
+        return false;
+    const auto [c1, r1, n1] = a.get_circle();
+    const auto [c2, r2, n2] = b.get_circle();
+    return (c1 - c2).norm() < 1e-3 && std::abs(r1 - r2) < 1e-3 && std::abs(n1.dot(n2)) > 0.999;
+}
+
+static bool same_chamfer_measurement(const Measure::ChamferMeasurement& a, const Measure::ChamferMeasurement& b)
+{
+    if (a.conical != b.conical)
+        return false;
+    if (a.plane_idx == b.plane_idx)
+        return true;
+    if (!a.conical)
+        return false;
+    return (a.center - b.center).norm() < 1e-3 &&
+        std::abs(a.outer_radius - b.outer_radius) < 1e-3 &&
+        std::abs(a.inner_radius - b.inner_radius) < 1e-3 &&
+        std::abs(a.axis.dot(b.axis)) > 0.999;
+}
+
 bool GLGizmoMeasure::can_hover() const
 {
     return m_mouse_in_viewport && !ImGui::GetIO().WantCaptureMouse && !wxGetMouseState().LeftIsDown();
@@ -905,14 +957,16 @@ void GLGizmoMeasure::on_render()
         set_input_mode(InputMode::Standard);
     const bool detect_circle = fff && m_pick_detected_circle;
     const bool hover_slope = fff && m_show_overhang && can_hover() && !m_parent.is_mouse_dragging();
+    const bool allow_circle_hover = measures_circles() && detect_circle &&
+        (m_input_mode == InputMode::Circles || !circle_to_pick().circle);
     Vec3f position_on_model;
     Vec3f normal_on_model;
     size_t model_facet_idx = 0;
     const bool check_hit = m_input_mode == InputMode::Standard ||
         (can_hover() && (hover_slope ||
             (m_input_mode == InputMode::Perpendicular && !m_reference_plane) ||
-            (m_input_mode == InputMode::Chamfer && !m_selected_chamfer) ||
-            (measures_circles() && detect_circle && !circle_to_pick().circle)));
+            m_input_mode == InputMode::Chamfer ||
+            allow_circle_hover));
     const bool mouse_on_object = check_hit &&
         unproject_measurement(m_mouse_pos, camera, position_on_model, normal_on_model, &model_facet_idx);
     if (hover_slope && mouse_on_object) {
@@ -923,8 +977,17 @@ void GLGizmoMeasure::on_render()
             draw_hover_slope(m_mouse_pos, *m_hover_slope, camera.get_viewport(), m_imgui->get_style_scaling());
     }
     if (measures_circles()) {
-        if (detect_circle && !circle_to_pick().circle && mouse_on_object)
-            m_hover_circle = detected_circle(model_facet_idx, position_on_model.cast<double>());
+        if (allow_circle_hover && mouse_on_object) {
+            auto candidate = detected_circle(model_facet_idx, position_on_model.cast<double>());
+            if (candidate) {
+                const bool matches_current = m_current_circle.circle && !circle_hidden(m_current_circle) &&
+                    same_circle_feature(*candidate, *m_current_circle.circle);
+                const bool matches_first = m_first_circle.circle && !circle_hidden(m_first_circle) &&
+                    same_circle_feature(*candidate, *m_first_circle.circle);
+                if (!matches_current && !matches_first)
+                    m_hover_circle = std::move(candidate);
+            }
+        }
         render_constructed_circle();
         return;
     }
@@ -939,8 +1002,11 @@ void GLGizmoMeasure::on_render()
         return;
     }
     if (m_input_mode == InputMode::Chamfer) {
-        if (can_hover() && !m_selected_chamfer && mouse_on_object && !m_facet_sources[model_facet_idx].is_cap())
-            m_hover_chamfer = m_measuring->get_chamfer(model_facet_idx, position_on_model.cast<double>());
+        if (can_hover() && mouse_on_object && !m_facet_sources[model_facet_idx].is_cap()) {
+            auto candidate = m_measuring->get_chamfer(model_facet_idx, position_on_model.cast<double>());
+            if (candidate && (!m_selected_chamfer || !same_chamfer_measurement(*candidate, *m_selected_chamfer)))
+                m_hover_chamfer = std::move(candidate);
+        }
         render_chamfer();
         return;
     }
@@ -1396,6 +1462,41 @@ void GLGizmoMeasure::on_render()
         glsafe(::glEnable(GL_CULL_FACE));
 
     render_dimensioning();
+
+    // Floating 3D dimension pills for hovered features and a lone selected edge in Standard mode.
+    {
+        const Matrix4d pv = camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix();
+        const auto& vp = camera.get_viewport();
+        ImDrawList* draw = ImGui::GetBackgroundDrawList();
+        const float scaling = m_imgui->get_style_scaling();
+        const auto draw_feature_pill = [&](const Measure::SurfaceFeature& feat, bool locked) {
+            if (feat.get_type() == Measure::SurfaceFeatureType::Circle) {
+                const auto [center, radius, normal] = feat.get_circle();
+                if (const auto sc = measurement_screen_point(center, pv, vp))
+                    draw_measure_pill(draw, *sc,
+                        "Ø" + measurement_length(2.0 * radius) + " (R" + measurement_length(radius) + ")",
+                        locked, scaling, vp);
+            } else if (feat.get_type() == Measure::SurfaceFeatureType::Edge) {
+                const auto [a, b] = feat.get_edge();
+                if (const auto sm = measurement_screen_point(0.5 * (a + b), pv, vp))
+                    draw_measure_pill(draw, *sm, measurement_length((b - a).norm()), locked, scaling, vp);
+            }
+        };
+        const bool first_only_edge = m_selected_features.first.feature.has_value() &&
+            !m_selected_features.second.feature.has_value() &&
+            m_selected_features.first.feature->get_type() == Measure::SurfaceFeatureType::Edge;
+        if (first_only_edge)
+            draw_feature_pill(*m_selected_features.first.feature, true);
+        if (can_hover() && m_mode == EMode::FeatureSelection && m_curr_feature.has_value()) {
+            const bool same_as_first = m_selected_features.first.feature.has_value() && *m_curr_feature == *m_selected_features.first.feature;
+            const bool same_as_second = m_selected_features.second.feature.has_value() && *m_curr_feature == *m_selected_features.second.feature;
+            const bool first_single_circle = m_selected_features.first.feature.has_value() &&
+                !m_selected_features.second.feature.has_value() &&
+                m_selected_features.first.feature->get_type() == Measure::SurfaceFeatureType::Circle;
+            if (!same_as_second && !(same_as_first && (first_only_edge || first_single_circle)))
+                draw_feature_pill(*m_curr_feature, false);
+        }
+    }
 }
 
 bool GLGizmoMeasure::unproject_measurement(const Vec2d& mouse_pos, const Camera& camera,
@@ -1441,7 +1542,7 @@ std::optional<GLGizmoMeasure::PointPick> GLGizmoMeasure::pick_point(const Vec2d&
     if (!snap_to_vertex) {
         if (unproject_measurement(mouse_pos, camera, hit, normal, &facet)) {
             const bool cap = m_facet_sources[facet].is_cap();
-            return PointPick{hit.cast<double>(), false, cap, cap, normal.cast<double>()};
+            return PointPick{hit.cast<double>(), false, cap, cap, normal.cast<double>(), m_facet_sources[facet].volume};
         }
         return std::nullopt;
     }
@@ -1487,7 +1588,7 @@ std::optional<GLGizmoMeasure::PointPick> GLGizmoMeasure::pick_point(const Vec2d&
         const bool cut_vertex = std::any_of(m_section_planes.begin(), m_section_planes.end(),
             [&vertex](const ClippingPlane& plane) { return std::abs(plane.distance(vertex)) < EPSILON; });
         closest_distance_sq = distance_sq;
-        pick = PointPick{vertex, true, cap, cap || cut_vertex, std::nullopt};
+        pick = PointPick{vertex, true, cap, cap || cut_vertex, std::nullopt, m_facet_sources[facet].volume};
     }
     // In vertex mode an empty candidate must never silently become a point inside a facet.
     return pick;
@@ -1525,25 +1626,31 @@ GLGizmoMeasure::CircleSelection& GLGizmoMeasure::circle_to_pick()
 void GLGizmoMeasure::commit_circle_pick()
 {
     CircleSelection& selection = circle_to_pick();
-    if (selection.circle)
+    const bool pair = m_input_mode == InputMode::CircleDistance;
+    const bool auto_detect = m_pick_detected_circle && advanced_measurement_available();
+    if (selection.circle && (pair || !auto_detect))
         return;
-    if (m_pick_detected_circle && advanced_measurement_available()) {
+    if (auto_detect) {
         const Camera& camera = wxGetApp().plater()->get_camera();
         Vec3f position, normal;
         size_t face = 0;
+        std::optional<Measure::SurfaceFeature> circle;
         if (unproject_measurement(m_mouse_pos, camera, position, normal, &face))
-            selection.circle = detected_circle(face, position.cast<double>());
-        if (selection.circle) {
-            const auto [center, radius, axis] = selection.circle->get_circle();
+            circle = detected_circle(face, position.cast<double>());
+        if (circle) {
+            const auto [center, radius, axis] = circle->get_circle();
             const bool cap = m_facet_sources[face].is_cap();
             const bool touches_cut = std::any_of(m_section_planes.begin(), m_section_planes.end(),
                 [&](const ClippingPlane& plane) {
                     const double extent = radius * axis.cross(plane.get_normal()).norm();
                     return std::abs(plane.distance(center)) <= extent + EPSILON;
                 });
-            selection.points = {{position.cast<double>(), false, cap, cap || touches_cut, std::nullopt}};
+            selection.circle = std::move(circle);
+            selection.points = {{position.cast<double>(), false, cap, cap || touches_cut, std::nullopt, m_facet_sources[face].volume}};
+            m_invalid_circle_pick = false;
+        } else if (!selection.circle) {
+            m_invalid_circle_pick = true;
         }
-        m_invalid_circle_pick = !selection.circle;
     } else {
         const auto pick = pick_point(m_mouse_pos, m_snap_circle_vertices);
         auto& points = selection.points;
@@ -1635,6 +1742,24 @@ void GLGizmoMeasure::render_constructed_circle()
     const Matrix4d projection_view = camera.get_projection_matrix().matrix() * view.matrix();
     const auto& viewport = camera.get_viewport();
     ImDrawList* draw_list = ImGui::GetBackgroundDrawList();
+    const float scaling = m_imgui->get_style_scaling();
+    const bool pair = m_input_mode == InputMode::CircleDistance;
+    const auto draw_circle_pill = [&](const Measure::SurfaceFeature& feature, bool locked, bool compact) {
+        const auto [center, radius, normal] = feature.get_circle();
+        if (const auto s_center = measurement_screen_point(center, projection_view, viewport)) {
+            const std::string text = compact
+                ? ("Ø" + measurement_length(2.0 * radius))
+                : ("Ø" + measurement_length(2.0 * radius) + " (R" + measurement_length(radius) + ")");
+            draw_measure_pill(draw_list, *s_center, text, locked, scaling, viewport);
+        }
+    };
+    if (show_current)
+        draw_circle_pill(*m_current_circle.circle, true, pair);
+    if (show_first)
+        draw_circle_pill(*m_first_circle.circle, true, pair);
+    if (m_hover_circle)
+        draw_circle_pill(*m_hover_circle, false, false);
+
     const auto& selection = circle_to_pick();
     const auto& points = selection.points;
     const bool current_is_detected = points.size() == 1 && selection.circle;
@@ -1693,7 +1818,7 @@ void GLGizmoMeasure::render_perpendicular()
         return;
 
     const Matrix4d projection_view = camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix();
-    const auto draw_distance = [&](const PointPick& point, ImU32 color) {
+    const auto draw_distance = [&](const PointPick& point, ImU32 color, bool locked) {
         if (section_hides(point.position, point.from_cap))
             return;
         const auto result = Measure::get_measurement(Measure::SurfaceFeature(point.position), m_reference_plane->plane);
@@ -1705,12 +1830,15 @@ void GLGizmoMeasure::render_perpendicular()
             draw->AddLine(*start, *end, color, 3.0f);
             draw->AddCircleFilled(*end, 3.0f, color);
             draw_circle_hover_marker(*draw, *start, point.snapped_to_vertex);
+            const ImVec2 mid(0.5f * (start->x + end->x), 0.5f * (start->y + end->y));
+            draw_measure_pill(draw, mid, measurement_length(result.distance_infinite->dist), locked,
+                m_imgui->get_style_scaling(), camera.get_viewport());
         }
     };
     if (m_target)
-        draw_distance(*m_target, MEASUREMENT_PICKED);
+        draw_distance(*m_target, MEASUREMENT_PICKED, true);
     if (m_hover_target)
-        draw_distance(*m_hover_target, MEASUREMENT_HOVER);
+        draw_distance(*m_hover_target, MEASUREMENT_HOVER, false);
 }
 
 void GLGizmoMeasure::clear_chamfer()
@@ -1719,36 +1847,50 @@ void GLGizmoMeasure::clear_chamfer()
     m_hover_chamfer.reset();
     m_invalid_chamfer_pick = false;
     m_chamfer_model_plane = -1;
+    m_chamfer_model_conical = false;
+    m_chamfer_volume_cache_idx = 0;
     m_chamfer_model.reset();
+    m_hover_chamfer_model_plane = -1;
+    m_hover_chamfer_model_conical = false;
+    m_hover_chamfer_model.reset();
 }
 
 void GLGizmoMeasure::commit_chamfer_pick()
 {
-    if (m_selected_chamfer)
-        return;
     const Camera& camera = wxGetApp().plater()->get_camera();
     Vec3f position, normal;
     size_t face = 0;
     if (unproject_measurement(m_mouse_pos, camera, position, normal, &face) && !m_facet_sources[face].is_cap()) {
-        m_selected_chamfer = m_measuring->get_chamfer(face, position.cast<double>());
-        m_invalid_chamfer_pick = !m_selected_chamfer;
-    } else {
-        m_invalid_chamfer_pick = true;
+        if (auto chamfer = m_measuring->get_chamfer(face, position.cast<double>())) {
+            m_selected_chamfer = std::move(chamfer);
+            m_chamfer_volume_cache_idx = m_facet_sources[face].volume;
+            m_invalid_chamfer_pick = false;
+            return;
+        }
     }
+    if (!m_selected_chamfer)
+        m_invalid_chamfer_pick = true;
 }
 
 void GLGizmoMeasure::render_chamfer()
 {
-    const auto& active = m_selected_chamfer ? m_selected_chamfer : m_hover_chamfer;
-    if (!active || active->facets.empty())
+    const bool has_selected = m_selected_chamfer && !m_selected_chamfer->facets.empty();
+    const bool has_hover = m_hover_chamfer && !m_hover_chamfer->facets.empty();
+    if (!has_selected && !has_hover)
         return;
     const Camera& camera = wxGetApp().plater()->get_camera();
-    if (m_chamfer_model_plane != active->plane_idx || m_chamfer_model_conical != active->conical) {
-        m_chamfer_model.reset();
-        m_chamfer_model.init_from(init_plane_data(m_measuring->get_its(), active->facets));
-        m_chamfer_model_plane = active->plane_idx;
-        m_chamfer_model_conical = active->conical;
-    }
+    const auto ensure_chamfer_model = [&](const Measure::ChamferMeasurement& ch, GLModel& model, int& cached_plane, bool& cached_conical) {
+        if (cached_plane != ch.plane_idx || cached_conical != ch.conical || !model.is_initialized()) {
+            model.reset();
+            model.init_from(init_plane_data(m_measuring->get_its(), ch.facets));
+            cached_plane = ch.plane_idx;
+            cached_conical = ch.conical;
+        }
+    };
+    if (has_selected)
+        ensure_chamfer_model(*m_selected_chamfer, m_chamfer_model, m_chamfer_model_plane, m_chamfer_model_conical);
+    if (has_hover)
+        ensure_chamfer_model(*m_hover_chamfer, m_hover_chamfer_model, m_hover_chamfer_model_plane, m_hover_chamfer_model_conical);
     if (GLShaderProgram* shader = wxGetApp().get_shader("flat")) {
         const bool blend_enabled = ::glIsEnabled(GL_BLEND);
         const bool offset_enabled = ::glIsEnabled(GL_POLYGON_OFFSET_FILL);
@@ -1761,11 +1903,14 @@ void GLGizmoMeasure::render_chamfer()
         shader->start_using();
         shader->set_uniform("projection_matrix", camera.get_projection_matrix());
         shader->set_uniform("view_model_matrix", camera.get_view_matrix());
-        if (m_selected_chamfer)
+        if (has_selected) {
             m_chamfer_model.set_color({0.10f, 0.85f, 0.90f, 0.50f});
-        else
-            m_chamfer_model.set_color({1.0f, 0.78f, 0.15f, 0.45f});
-        m_chamfer_model.render();
+            m_chamfer_model.render();
+        }
+        if (has_hover) {
+            m_hover_chamfer_model.set_color({1.0f, 0.78f, 0.15f, 0.45f});
+            m_hover_chamfer_model.render();
+        }
         shader->stop_using();
         glsafe(::glPolygonOffset(factor, units));
         if (!offset_enabled)
@@ -1773,24 +1918,50 @@ void GLGizmoMeasure::render_chamfer()
         if (!blend_enabled)
             glsafe(::glDisable(GL_BLEND));
     }
-    if (!active->conical) {
-        const Matrix4d pv = camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix();
-        const auto& vp = camera.get_viewport();
-        ImDrawList* draw = ImGui::GetBackgroundDrawList();
-        const auto draw_seg = [&](const Vec3d& a, const Vec3d& b, ImU32 color, float thickness) {
-            const auto sa = measurement_screen_point(a, pv, vp);
-            const auto sb = measurement_screen_point(b, pv, vp);
-            if (sa && sb) {
-                draw->AddLine(*sa, *sb, MEASUREMENT_OUTLINE, thickness + 2.0f);
-                draw->AddLine(*sa, *sb, color, thickness);
+    const Matrix4d pv = camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix();
+    const auto& vp = camera.get_viewport();
+    ImDrawList* draw = ImGui::GetBackgroundDrawList();
+    const auto draw_chamfer_overlay = [&](const Measure::ChamferMeasurement& ch, bool locked) {
+        if (!ch.conical) {
+            const auto draw_seg = [&](const Vec3d& a, const Vec3d& b, ImU32 color, float thickness) {
+                const auto sa = measurement_screen_point(a, pv, vp);
+                const auto sb = measurement_screen_point(b, pv, vp);
+                if (sa && sb) {
+                    draw->AddLine(*sa, *sb, MEASUREMENT_OUTLINE, thickness + 2.0f);
+                    draw->AddLine(*sa, *sb, color, thickness);
+                }
+            };
+            const ImU32 edge_color = locked ? MEASUREMENT_PICKED : MEASUREMENT_HOVER;
+            draw_seg(ch.edge_a_start, ch.edge_a_end, edge_color, 2.5f);
+            draw_seg(ch.edge_b_start, ch.edge_b_end, edge_color, 2.5f);
+            if ((ch.virtual_end - ch.virtual_start).squaredNorm() > 1e-8)
+                draw_seg(ch.virtual_start, ch.virtual_end, IM_COL32(255, 130, 40, 230), 2.0f);
+        }
+        // Render floating dimension pill directly on the 3D model.
+        if (const auto s_label = measurement_screen_point(ch.center, pv, vp)) {
+            const bool symmetric_c = !ch.conical &&
+                std::abs(ch.corner_angle - 0.5 * PI) < 1.0 * PI / 180.0 &&
+                std::abs(ch.angle_a - 0.25 * PI) < 1.0 * PI / 180.0 &&
+                std::abs(ch.setback_a - ch.setback_b) <= std::max(0.005, 0.015 * ch.setback_a);
+            std::string badge;
+            if (ch.conical) {
+                badge = "Ø" + measurement_length(2.0 * ch.outer_radius) + " → Ø" +
+                        measurement_length(2.0 * ch.inner_radius) + " (" + slope_angle_text(ch.angle_a) + ")";
+            } else if (symmetric_c) {
+                badge = "C" + measurement_length(0.5 * (ch.setback_a + ch.setback_b)) +
+                        " (" + slope_angle_text(ch.angle_a) + ")";
+            } else {
+                badge = measurement_length(ch.width) + " (" +
+                        measurement_length(ch.setback_a) + "×" + measurement_length(ch.setback_b) + ", " +
+                        slope_angle_text(ch.angle_a) + ")";
             }
-        };
-        const ImU32 edge_color = m_selected_chamfer ? MEASUREMENT_PICKED : MEASUREMENT_HOVER;
-        draw_seg(active->edge_a_start, active->edge_a_end, edge_color, 2.5f);
-        draw_seg(active->edge_b_start, active->edge_b_end, edge_color, 2.5f);
-        if ((active->virtual_end - active->virtual_start).squaredNorm() > 1e-8)
-            draw_seg(active->virtual_start, active->virtual_end, IM_COL32(255, 130, 40, 230), 2.0f);
-    }
+            draw_measure_pill(draw, *s_label, badge, locked, m_imgui->get_style_scaling(), vp);
+        }
+    };
+    if (has_selected)
+        draw_chamfer_overlay(*m_selected_chamfer, true);
+    if (has_hover)
+        draw_chamfer_overlay(*m_hover_chamfer, false);
 }
 
 void GLGizmoMeasure::render_chamfer_options()
@@ -1802,7 +1973,7 @@ void GLGizmoMeasure::render_chamfer_options()
     if (!m_selected_chamfer) {
         ImGuiPureWrap::text_wrapped(_u8L("Hover over a flat bevel or conical hole chamfer face and click to lock its dimensions."), 360.0f * m_imgui->get_style_scaling());
         if (m_invalid_chamfer_pick)
-            ImGuiPureWrap::text_wrapped(_u8L("No chamfer face was detected here. Use Circle measurement for rounded fillets."), 360.0f * m_imgui->get_style_scaling());
+            ImGuiPureWrap::text_wrapped(_u8L("No chamfer face was detected here. Use Circle / Fillet measurement for rounded fillets."), 360.0f * m_imgui->get_style_scaling());
     }
     if (active) {
         if (active->conical) {
@@ -1831,9 +2002,73 @@ void GLGizmoMeasure::render_chamfer_options()
             ImGuiPureWrap::text(_u8L("Edge length") + ": " + measurement_length(active->length));
         }
     }
-    if (m_selected_chamfer && ImGuiPureWrap::button(_u8L("Restart selection"))) {
-        clear_chamfer();
-        m_parent.request_extra_frame();
+    if (m_selected_chamfer) {
+        if (pinned_object_idx() >= 0 && ImGuiPureWrap::button(_u8L("Pin chamfer"))) {
+            const size_t v_idx = std::min(m_chamfer_volume_cache_idx, m_volumes_cache.size() - 1);
+            const auto& vc = m_volumes_cache[v_idx];
+            const Transform3d inv = vc.world_trafo.inverse();
+            const uint64_t sig = vc.mesh ? ViewTransparency::topology_signature(vc.mesh->its) : 0;
+            const auto& ch = *m_selected_chamfer;
+            if (ch.conical) {
+                const bool symmetric_c = std::abs(ch.angle_a - 0.25 * PI) < 1.0 * PI / 180.0 &&
+                    std::abs(ch.setback_a - ch.setback_b) <= std::max(0.005, 0.015 * ch.setback_a);
+                const Vec3d lc_out = inv * ch.center;
+                const Vec3d ln = (inv.linear().inverse().transpose() * ch.axis).normalized();
+                const Vec3d u = (std::abs(ln.z()) < 0.9 ? ln.cross(Vec3d::UnitZ()) : ln.cross(Vec3d::UnitX())).normalized();
+                const Vec3d v = ln.cross(u).normalized();
+                const Vec3d perp_w = (std::abs(ch.axis.z()) < 0.9 ? ch.axis.cross(Vec3d::UnitZ()) : ch.axis.cross(Vec3d::UnitX())).normalized();
+                const double lr_out = (inv.linear() * (ch.outer_radius * perp_w)).norm();
+                const double lr_in  = (inv.linear() * (ch.inner_radius * perp_w)).norm();
+                // Find the inner ring center along the chamfer cone axis matching the mesh facets.
+                Vec3d sum_in = Vec3d::Zero();
+                int count_in = 0;
+                const auto& its = m_measuring->get_its();
+                for (int f : ch.facets) {
+                    const auto& t = its.indices[f];
+                    for (int k = 0; k < 3; ++k) {
+                        const Vec3d p = its.vertices[t[k]].cast<double>();
+                        const double r = (p - ch.center - ch.axis * ch.axis.dot(p - ch.center)).norm();
+                        if (std::abs(r - ch.inner_radius) < std::max(0.05, 0.25 * ch.setback_a)) {
+                            sum_in += p;
+                            ++count_in;
+                        }
+                    }
+                }
+                const double dz_world = (count_in > 0) ? ch.axis.dot((sum_in / double(count_in)) - ch.center) : ch.setback_b;
+                const Vec3d lc_in = inv * (ch.center + dz_world * ch.axis);
+                std::array<Vec3d, 3> pts_out{lc_out + lr_out * u, lc_out + lr_out * v, lc_out - lr_out * u};
+                std::array<Vec3d, 3> pts_in{lc_in + lr_in * u, lc_in + lr_in * v, lc_in - lr_in * u};
+                auto a1 = PinnedMeasure::make_three_point_circle_anchor(vc.volume->id().id, sig, pts_out, false);
+                auto a2 = PinnedMeasure::make_three_point_circle_anchor(vc.volume->id().id, sig, pts_in, false);
+                if (a1 && a2) {
+                    const double val = symmetric_c ? 0.5 * (ch.setback_a + ch.setback_b) : ch.width;
+                    add_pinned_item(PinnedMeasure::Kind::Chamfer, PinnedMeasure::ValueUnit::Millimeters,
+                                    *a1, *a2, val, _u8L("Chamfer"), symmetric_c);
+                    clear_chamfer();
+                }
+            } else {
+                const bool symmetric_c = std::abs(ch.corner_angle - 0.5 * PI) < 1.0 * PI / 180.0 &&
+                    std::abs(ch.angle_a - 0.25 * PI) < 1.0 * PI / 180.0 &&
+                    std::abs(ch.setback_a - ch.setback_b) <= std::max(0.005, 0.015 * ch.setback_a);
+                const Vec3d ea_mid = 0.5 * (ch.edge_a_start + ch.edge_a_end);
+                const Vec3d eb_raw = 0.5 * (ch.edge_b_start + ch.edge_b_end);
+                const Vec3d eb_perp = eb_raw - ch.axis * ch.axis.dot(eb_raw - ea_mid);
+                const Vec3d wn = (ch.axis.cross(eb_perp - ea_mid)).normalized();
+                const Vec3d ln = (inv.linear().inverse().transpose() * wn).normalized();
+                const auto a1 = PinnedMeasure::make_plane_anchor(vc.volume->id().id, sig, inv * ch.center, ln);
+                const auto a2 = PinnedMeasure::make_edge_anchor(vc.volume->id().id, sig, inv * ea_mid, inv * eb_perp, false);
+                const double val = symmetric_c ? (0.5 * (ch.setback_a + ch.setback_b)) : ch.width;
+                add_pinned_item(PinnedMeasure::Kind::Chamfer, PinnedMeasure::ValueUnit::Millimeters,
+                                a1, a2, val, _u8L("Chamfer"), symmetric_c);
+                clear_chamfer();
+            }
+        }
+        if (pinned_object_idx() >= 0)
+            ImGui::SameLine();
+        if (ImGuiPureWrap::button(_u8L("Restart selection"))) {
+            clear_chamfer();
+            m_parent.request_extra_frame();
+        }
     }
 }
 
@@ -1936,7 +2171,11 @@ void GLGizmoMeasure::update_if_needed()
                 m_target.reset();
             m_hover_chamfer.reset();
             m_chamfer_model_plane = -1;
+            m_chamfer_model_conical = false;
             m_chamfer_model.reset();
+            m_hover_chamfer_model_plane = -1;
+            m_hover_chamfer_model_conical = false;
+            m_hover_chamfer_model.reset();
         }
 
         indexed_triangle_set composite_mesh;
@@ -2836,6 +3075,12 @@ void GLGizmoMeasure::render_circle_options()
         ImGuiPureWrap::text(_u8L("Circle center") + ": " + format_vec3(center * scale) + (use_inches ? " in" : " mm"));
         if (circle_hidden(m_current_circle))
             ImGuiPureWrap::text_colored(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), _u8L("Current circle hidden by section."));
+        if (pinned_object_idx() >= 0 && ImGuiPureWrap::button(_u8L("Pin diameter"))) {
+            const auto anchor = build_circle_anchor(m_current_circle, false);
+            add_pinned_item(PinnedMeasure::Kind::CircleDiameter, PinnedMeasure::ValueUnit::Millimeters,
+                            anchor, PinnedMeasure::FeatureAnchor{}, 2.0 * radius, _u8L("Diameter"));
+            clear_circle_points();
+        }
     }
 
     if ((!selection.points.empty() || (pair && !m_first_circle.points.empty())) &&
@@ -2886,6 +3131,64 @@ void GLGizmoMeasure::render_circle_options()
             std::swap(m_first_circle, m_current_circle);
             m_parent.request_extra_frame();
         }
+        if (pinned_object_idx() >= 0) {
+            ImGui::Separator();
+            ImGuiPureWrap::text(_u8L("Pin items:"));
+            auto toggle_bit = [&](const char* label, uint8_t bit) {
+                bool on = (m_pin_circle_dist_mask & bit) != 0;
+                if (ImGui::Checkbox(label, &on))
+                    m_pin_circle_dist_mask = on ? uint8_t(m_pin_circle_dist_mask | bit) : uint8_t(m_pin_circle_dist_mask & ~bit);
+            };
+            toggle_bit("3D", 1u << 0); ImGui::SameLine();
+            toggle_bit("ΔX", 1u << 1); ImGui::SameLine();
+            toggle_bit("ΔY", 1u << 2); ImGui::SameLine();
+            toggle_bit("ΔZ", 1u << 3); ImGui::SameLine();
+            toggle_bit("α",  1u << 4);
+            m_imgui->disabled_begin(m_pin_circle_dist_mask == 0);
+            const bool do_pin = ImGuiPureWrap::button(_u8L("Pin selected"));
+            m_imgui->disabled_end();
+            if (do_pin) {
+                const int obj_idx = pinned_object_idx();
+                Plater *plater = wxGetApp().plater();
+                Plater::TakeSnapshot snapshot(plater, _u8L("Pin measurement"));
+                ModelObject *obj = plater->model().objects[obj_idx];
+                const auto a1 = build_circle_anchor(m_first_circle, false);
+                const auto a2 = build_circle_anchor(m_current_circle, false);
+                auto push_item = [&](PinnedMeasure::ValueUnit unit,
+                                     PinnedMeasure::CircleDistanceComponent comp,
+                                     double val, const std::string& prefix) {
+                    PinnedMeasure::Item item;
+                    item.id = obj->next_pinned_measurement_id++;
+                    item.kind = PinnedMeasure::Kind::CircleDistance;
+                    item.unit = unit;
+                    item.visible = true;
+                    item.label = prefix + " #" + std::to_string(item.id);
+                    item.first = a1;
+                    item.second = a2;
+                    item.committed_value = val;
+                    item.circle_distance_component = comp;
+                    obj->pinned_measurements.push_back(std::move(item));
+                };
+                if (m_pin_circle_dist_mask & (1u << 0))
+                    push_item(PinnedMeasure::ValueUnit::Millimeters, PinnedMeasure::CircleDistanceComponent::Center3D,
+                              result.center_distance, _u8L("Center distance"));
+                if (m_pin_circle_dist_mask & (1u << 1))
+                    push_item(PinnedMeasure::ValueUnit::Millimeters, PinnedMeasure::CircleDistanceComponent::DeltaX,
+                              std::abs(result.delta.x()), "ΔX");
+                if (m_pin_circle_dist_mask & (1u << 2))
+                    push_item(PinnedMeasure::ValueUnit::Millimeters, PinnedMeasure::CircleDistanceComponent::DeltaY,
+                              std::abs(result.delta.y()), "ΔY");
+                if (m_pin_circle_dist_mask & (1u << 3))
+                    push_item(PinnedMeasure::ValueUnit::Millimeters, PinnedMeasure::CircleDistanceComponent::DeltaZ,
+                              std::abs(result.delta.z()), "ΔZ");
+                if (m_pin_circle_dist_mask & (1u << 4))
+                    push_item(PinnedMeasure::ValueUnit::Radians, PinnedMeasure::CircleDistanceComponent::Center3D,
+                              result.normal_angle, _u8L("Axis angle"));
+                obj->show_pinned_measurements = true;
+                clear_circle_points();
+                m_parent.request_extra_frame();
+            }
+        }
     }
 }
 
@@ -2910,6 +3213,36 @@ void GLGizmoMeasure::render_perpendicular_options()
             const auto normal = std::get<1>(m_reference_plane->plane.get_plane());
             const double angle = std::atan2(normal.cross(*m_target->normal).norm(), std::abs(normal.dot(*m_target->normal)));
             ImGuiPureWrap::text(_u8L("Angle between surfaces at the picks") + ": " + format_double(Geometry::rad2deg(angle)) + "°");
+        }
+        if (pinned_object_idx() >= 0 && ImGuiPureWrap::button(_u8L("Pin distance"))) {
+            const auto section = PinnedMeasurementsOverlay::make_section_snapshot(m_section_planes);
+            const size_t pv_idx = std::min(m_reference_plane->source.volume, m_volumes_cache.size() - 1);
+            const auto &pv = m_volumes_cache[pv_idx];
+            const Transform3d p_inv = pv.world_trafo.inverse();
+            const auto [pidx, pnorm, porig] = m_reference_plane->plane.get_plane();
+            (void)pidx;
+            const uint64_t p_sig = pv.mesh ? ViewTransparency::topology_signature(pv.mesh->its) : 0;
+            PinnedMeasure::FeatureAnchor plane_anchor;
+            if (m_reference_plane->source.is_cap()) {
+                const Vec3d ln = (pv.world_trafo.linear().transpose() * pnorm).normalized();
+                plane_anchor = PinnedMeasure::make_section_dependent_anchor(
+                    pv.volume->id().id, p_sig,
+                    Measure::SurfaceFeature(Measure::SurfaceFeatureType::Plane, ln, p_inv * porig, std::nullopt, 0.),
+                    section);
+            } else {
+                const Vec3d ln = (pv.world_trafo.linear().transpose() * pnorm).normalized();
+                plane_anchor = PinnedMeasure::make_plane_anchor(pv.volume->id().id, p_sig, p_inv * porig, ln);
+            }
+            const size_t tv_idx = std::min(m_target->volume_cache_idx, m_volumes_cache.size() - 1);
+            const auto &tv = m_volumes_cache[tv_idx];
+            const Transform3d t_inv = tv.world_trafo.inverse();
+            const uint64_t t_sig = tv.mesh ? ViewTransparency::topology_signature(tv.mesh->its) : 0;
+            PinnedMeasure::FeatureAnchor target_anchor = m_target->from_cap
+                ? PinnedMeasure::make_section_dependent_anchor(tv.volume->id().id, t_sig, Measure::SurfaceFeature(t_inv * m_target->position), section)
+                : PinnedMeasure::make_vertex_anchor(tv.volume->id().id, t_sig, t_inv * m_target->position);
+            add_pinned_item(PinnedMeasure::Kind::Perpendicular, PinnedMeasure::ValueUnit::Millimeters,
+                            plane_anchor, target_anchor, distance(*m_target), _u8L("Perpendicular"));
+            m_target.reset();
         }
     }
     if (m_hover_target)
@@ -2956,7 +3289,7 @@ void GLGizmoMeasure::on_render_input_window(float x, float y, float bottom_limit
     if (advanced_measurement_available()) {
         int mode = int(m_input_mode);
         if (ImGuiPureWrap::combo(_u8L("Measurement mode"), {
-                _u8L("Standard measurement"), _u8L("Circle measurement"), _u8L("Circle center distance"),
+                _u8L("Standard measurement"), _u8L("Circle / Fillet measurement"), _u8L("Circle center distance"),
                 _u8L("Perpendicular distance"), _u8L("Chamfer measurement")}, mode))
             set_input_mode(InputMode(mode));
         if (ImGui::Checkbox(_u8L("Pick through transparent surfaces").c_str(), &m_pick_through))
@@ -2976,16 +3309,19 @@ void GLGizmoMeasure::on_render_input_window(float x, float y, float bottom_limit
         ImGuiPureWrap::text_wrapped(_u8L("Left-click to pick. Drag with the left button to rotate, or with the right or middle button to pan. Scroll to zoom."), 360.0f * m_imgui->get_style_scaling());
     if (measures_circles()) {
         render_circle_options();
+        render_pinned_list();
         ImGuiPureWrap::end();
         return;
     }
     if (m_input_mode == InputMode::Perpendicular) {
         render_perpendicular_options();
+        render_pinned_list();
         ImGuiPureWrap::end();
         return;
     }
     if (m_input_mode == InputMode::Chamfer) {
         render_chamfer_options();
+        render_pinned_list();
         ImGuiPureWrap::end();
         return;
     }
@@ -3271,6 +3607,43 @@ void GLGizmoMeasure::on_render_input_window(float x, float y, float bottom_limit
         ImGui::EndTable();
     }
 
+    if (m_selected_features.first.feature.has_value() && m_selected_features.second.feature.has_value() && pinned_object_idx() >= 0) {
+        const auto &measure = m_measurement_result;
+        const bool has_inf = measure.distance_infinite.has_value();
+        const bool has_strict = measure.distance_strict.has_value();
+        const bool has_ang = measure.angle.has_value();
+        if (has_inf || has_strict) {
+            if (ImGuiPureWrap::button(_u8L("Pin distance"))) {
+                const bool prefer_strict = !has_inf && has_strict;
+                const double val = has_inf ? measure.distance_infinite->dist : measure.distance_strict->dist;
+                add_pinned_item(PinnedMeasure::Kind::FeaturePair, PinnedMeasure::ValueUnit::Millimeters,
+                                build_feature_anchor(m_selected_features.first),
+                                build_feature_anchor(m_selected_features.second),
+                                val, _u8L("Distance"), prefer_strict);
+                m_selected_features.reset();
+                m_selected_sphere_raycasters.clear();
+                update_measurement_result();
+                m_imgui->set_requires_extra_frame();
+            }
+        }
+        if (has_ang) {
+            if (has_inf || has_strict)
+                ImGui::SameLine();
+            if (ImGuiPureWrap::button(_u8L("Pin angle"))) {
+                add_pinned_item(PinnedMeasure::Kind::FeaturePair, PinnedMeasure::ValueUnit::Radians,
+                                build_feature_anchor(m_selected_features.first),
+                                build_feature_anchor(m_selected_features.second),
+                                measure.angle->angle, _u8L("Angle"));
+                m_selected_features.reset();
+                m_selected_sphere_raycasters.clear();
+                update_measurement_result();
+                m_imgui->set_requires_extra_frame();
+            }
+        }
+    }
+
+    render_pinned_list();
+
     if (last_feature != m_curr_feature || last_mode != m_mode || last_selected_features != m_selected_features) {
         // the dialog may have changed its size, ask for an extra frame to render it properly
         last_feature = m_curr_feature;
@@ -3303,6 +3676,234 @@ void GLGizmoMeasure::remove_selected_sphere_raycaster(int id)
     if (it != m_selected_sphere_raycasters.end())
         m_selected_sphere_raycasters.erase(it);
     m_parent.remove_raycasters_for_picking(SceneRaycaster::EType::Gizmo, id);
+}
+
+int GLGizmoMeasure::pinned_object_idx() const
+{
+    if (!advanced_measurement_available() || m_volumes_cache.empty())
+        return -1;
+    const ModelObject *first_obj = m_volumes_cache.front().object;
+    if (!first_obj)
+        return -1;
+    for (const auto &v : m_volumes_cache)
+        if (v.object != first_obj)
+            return -1;
+    const auto &objs = wxGetApp().plater()->model().objects;
+    for (size_t i = 0; i < objs.size(); ++i)
+        if (objs[i] == first_obj)
+            return int(i);
+    return -1;
+}
+
+PinnedMeasure::FeatureAnchor GLGizmoMeasure::build_circle_anchor(const CircleSelection& selection, bool measure_center) const
+{
+    const auto section = PinnedMeasurementsOverlay::make_section_snapshot(m_section_planes);
+    const size_t v_idx = !selection.points.empty()
+        ? std::min(selection.points.front().volume_cache_idx, m_volumes_cache.size() - 1)
+        : 0;
+    const auto &vc = m_volumes_cache[v_idx];
+    const Transform3d inv = vc.world_trafo.inverse();
+    const uint64_t sig = vc.mesh ? ViewTransparency::topology_signature(vc.mesh->its) : 0;
+    const auto [wc, wr, wn] = selection.circle->get_circle();
+    const bool any_cap = std::any_of(selection.points.begin(), selection.points.end(),
+        [](const PointPick &p) { return p.from_cap; });
+    const Eigen::Matrix3d inv_lin = inv.linear();
+    const Vec3d lc = inv * wc;
+    const Vec3d ln = (inv_lin.inverse().transpose() * wn).normalized();
+    const Vec3d perp_u = (std::abs(wn.z()) < 0.9 ? wn.cross(Vec3d::UnitZ()) : wn.cross(Vec3d::UnitX())).normalized();
+    const double lr = (inv_lin * (wr * perp_u)).norm();
+
+    if (any_cap) {
+        return PinnedMeasure::make_section_dependent_anchor(
+            vc.volume->id().id, sig,
+            measure_center ? Measure::SurfaceFeature(lc)
+                           : Measure::SurfaceFeature(Measure::SurfaceFeatureType::Circle, lc, ln, std::nullopt, lr),
+            section);
+    }
+    if (selection.points.size() == 3) {
+        std::array<Vec3d, 3> local_pts{
+            inv * selection.points[0].position,
+            inv * selection.points[1].position,
+            inv * selection.points[2].position
+        };
+        if (auto anc = PinnedMeasure::make_three_point_circle_anchor(vc.volume->id().id, sig, local_pts, measure_center))
+            return *anc;
+    }
+    if (vc.mesh) {
+        if (auto hole = PinnedMeasure::classify_recognized_hole_circle_on_mesh(
+                vc.volume->id().id, vc.mesh->its, lc, ln, lr, vc.volume->get_matrix().linear())) {
+            if (measure_center)
+                hole->feature_type = Measure::SurfaceFeatureType::Point;
+            return *hole;
+        }
+    }
+    const Vec3d u = (std::abs(ln.z()) < 0.9 ? ln.cross(Vec3d::UnitZ()) : ln.cross(Vec3d::UnitX())).normalized();
+    const Vec3d v = ln.cross(u).normalized();
+    std::array<Vec3d, 3> fallback{lc + lr * u, lc + lr * v, lc - lr * u};
+    if (auto anc = PinnedMeasure::make_three_point_circle_anchor(vc.volume->id().id, sig, fallback, measure_center))
+        return *anc;
+    return PinnedMeasure::make_vertex_anchor(vc.volume->id().id, sig, lc);
+}
+
+PinnedMeasure::FeatureAnchor GLGizmoMeasure::build_feature_anchor(const SelectedFeatures::Item& item) const
+{
+    const auto &feat = *item.feature;
+    Vec3d probe = Vec3d::Zero();
+    switch (feat.get_type()) {
+    case Measure::SurfaceFeatureType::Point:  probe = feat.get_point(); break;
+    case Measure::SurfaceFeatureType::Edge:   probe = 0.5 * (feat.get_edge().first + feat.get_edge().second); break;
+    case Measure::SurfaceFeatureType::Circle: probe = std::get<0>(feat.get_circle()); break;
+    case Measure::SurfaceFeatureType::Plane:  probe = std::get<2>(feat.get_plane()); break;
+    case Measure::SurfaceFeatureType::Undef:  break;
+    }
+    size_t best_idx = 0;
+    double best_d2 = std::numeric_limits<double>::infinity();
+    for (size_t i = 0; i < m_volumes_cache.size(); ++i) {
+        const auto &vc = m_volumes_cache[i];
+        if (!vc.mesh)
+            continue;
+        const Vec3d lp = vc.world_trafo.inverse() * probe;
+        const BoundingBoxf3 bb = vc.mesh->bounding_box();
+        const Vec3d clamped(std::clamp(lp.x(), bb.min.x(), bb.max.x()),
+                            std::clamp(lp.y(), bb.min.y(), bb.max.y()),
+                            std::clamp(lp.z(), bb.min.z(), bb.max.z()));
+        const double d2 = (vc.world_trafo * clamped - probe).squaredNorm();
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best_idx = i;
+        }
+    }
+    const auto &vc = m_volumes_cache[best_idx];
+    const Transform3d inv = vc.world_trafo.inverse();
+    const uint64_t sig = vc.mesh ? ViewTransparency::topology_signature(vc.mesh->its) : 0;
+    const auto &src = item.source ? *item.source : feat;
+    switch (src.get_type()) {
+    case Measure::SurfaceFeatureType::Point:
+        return PinnedMeasure::make_vertex_anchor(vc.volume->id().id, sig, inv * src.get_point());
+    case Measure::SurfaceFeatureType::Edge: {
+        const auto [a, b] = src.get_edge();
+        return PinnedMeasure::make_edge_anchor(vc.volume->id().id, sig, inv * a, inv * b, item.is_center);
+    }
+    case Measure::SurfaceFeatureType::Plane: {
+        const auto [pidx, n, o] = src.get_plane();
+        (void)pidx;
+        const Vec3d ln = (inv.linear().inverse().transpose() * n).normalized();
+        return PinnedMeasure::make_plane_anchor(vc.volume->id().id, sig, inv * o, ln);
+    }
+    case Measure::SurfaceFeatureType::Circle: {
+        const auto [wc, wr, wn] = src.get_circle();
+        const Vec3d lc = inv * wc;
+        const Vec3d ln = (inv.linear().inverse().transpose() * wn).normalized();
+        const Vec3d perp_u = (std::abs(wn.z()) < 0.9 ? wn.cross(Vec3d::UnitZ()) : wn.cross(Vec3d::UnitX())).normalized();
+        const double lr = (inv.linear() * (wr * perp_u)).norm();
+        if (vc.mesh) {
+            if (auto hole = PinnedMeasure::classify_recognized_hole_circle_on_mesh(
+                    vc.volume->id().id, vc.mesh->its, lc, ln, lr, vc.volume->get_matrix().linear())) {
+                if (item.is_center)
+                    hole->feature_type = Measure::SurfaceFeatureType::Point;
+                return *hole;
+            }
+        }
+        const Vec3d u = (std::abs(ln.z()) < 0.9 ? ln.cross(Vec3d::UnitZ()) : ln.cross(Vec3d::UnitX())).normalized();
+        const Vec3d v = ln.cross(u).normalized();
+        std::array<Vec3d, 3> pts{lc + lr * u, lc + lr * v, lc - lr * u};
+        if (auto anc = PinnedMeasure::make_three_point_circle_anchor(vc.volume->id().id, sig, pts, item.is_center))
+            return *anc;
+        return PinnedMeasure::make_vertex_anchor(vc.volume->id().id, sig, lc);
+    }
+    case Measure::SurfaceFeatureType::Undef:
+        return PinnedMeasure::make_vertex_anchor(vc.volume->id().id, sig, inv * probe);
+    }
+    return PinnedMeasure::make_vertex_anchor(vc.volume->id().id, sig, inv * probe);
+}
+
+void GLGizmoMeasure::add_pinned_item(PinnedMeasure::Kind kind, PinnedMeasure::ValueUnit unit,
+                                     const PinnedMeasure::FeatureAnchor& first,
+                                     const PinnedMeasure::FeatureAnchor& second,
+                                     double committed_value, const std::string& label_prefix,
+                                     bool prefer_strict,
+                                     PinnedMeasure::CircleDistanceComponent circle_dist_comp)
+{
+    const int obj_idx = pinned_object_idx();
+    if (obj_idx < 0)
+        return;
+    Plater *plater = wxGetApp().plater();
+    Plater::TakeSnapshot snapshot(plater, _u8L("Pin measurement"));
+    ModelObject *obj = plater->model().objects[obj_idx];
+    PinnedMeasure::Item item;
+    item.id = obj->next_pinned_measurement_id++;
+    item.kind = kind;
+    item.unit = unit;
+    item.visible = true;
+    item.label = label_prefix + " #" + std::to_string(item.id);
+    item.first = first;
+    item.second = second;
+    item.committed_value = committed_value;
+    item.prefer_strict_distance = prefer_strict;
+    item.circle_distance_component = circle_dist_comp;
+    obj->pinned_measurements.push_back(std::move(item));
+    obj->show_pinned_measurements = true;
+    m_parent.request_extra_frame();
+}
+
+void GLGizmoMeasure::render_pinned_list()
+{
+    const int obj_idx = pinned_object_idx();
+    if (obj_idx < 0)
+        return;
+    Plater *plater = wxGetApp().plater();
+    ModelObject *obj = plater->model().objects[obj_idx];
+    if (obj->pinned_measurements.empty())
+        return;
+
+    ImGui::Separator();
+    const bool use_inches = wxGetApp().app_config->get_bool("use_inches");
+    const std::string header = _u8L("Pinned measurements") + " (" + std::to_string(obj->pinned_measurements.size()) + ")";
+    if (ImGui::CollapsingHeader(header.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool show = obj->show_pinned_measurements;
+        if (ImGui::Checkbox(_u8L("Show in viewport after closing Measure").c_str(), &show)) {
+            Plater::TakeSnapshot snapshot(plater, _u8L("Toggle pinned measurements"));
+            plater->model().objects[obj_idx]->show_pinned_measurements = show;
+            m_parent.request_extra_frame();
+            return;
+        }
+        const size_t inst_idx = size_t(std::max(0, m_parent.get_selection().get_instance_idx()));
+        const auto section = PinnedMeasurementsOverlay::make_section_snapshot(m_section_planes);
+        const auto inputs = PinnedMeasurementsOverlay::build_object_eval_inputs(*obj, inst_idx, nullptr);
+        const auto evals = PinnedMeasure::evaluate_items(obj->pinned_measurements, inputs, section);
+
+        std::optional<size_t> toggle_idx;
+        std::optional<size_t> delete_idx;
+        for (size_t i = 0; i < obj->pinned_measurements.size() && i < evals.size(); ++i) {
+            auto &item = obj->pinned_measurements[i];
+            ImGui::PushID(int(item.id));
+            bool vis = item.visible;
+            if (ImGui::Checkbox("##vis", &vis))
+                toggle_idx = i;
+            ImGui::SameLine();
+            const std::string line = PinnedMeasurementsOverlay::format_item_summary(item, evals[i], use_inches);
+            ImGuiPureWrap::text(line);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("×"))
+                delete_idx = i;
+            ImGui::PopID();
+        }
+        if (toggle_idx) {
+            Plater::TakeSnapshot snapshot(plater, _u8L("Toggle pinned measurement"));
+            auto &it = plater->model().objects[obj_idx]->pinned_measurements[*toggle_idx];
+            it.visible = !it.visible;
+            m_parent.request_extra_frame();
+        } else if (delete_idx) {
+            Plater::TakeSnapshot snapshot(plater, _u8L("Delete pinned measurement"));
+            auto &vec = plater->model().objects[obj_idx]->pinned_measurements;
+            vec.erase(vec.begin() + ptrdiff_t(*delete_idx));
+            m_parent.request_extra_frame();
+        } else if (ImGuiPureWrap::button(_u8L("Clear all pinned"))) {
+            Plater::TakeSnapshot snapshot(plater, _u8L("Clear pinned measurements"));
+            plater->model().objects[obj_idx]->pinned_measurements.clear();
+            m_parent.request_extra_frame();
+        }
+    }
 }
 
 void GLGizmoMeasure::update_measurement_result()

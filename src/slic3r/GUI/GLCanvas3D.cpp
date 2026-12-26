@@ -57,6 +57,7 @@
 #include "slic3r/GUI/Gizmos/GLGizmoFaceEdit.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoTransparency.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoMeasure.hpp"
+#include "slic3r/GUI/PinnedMeasurementsOverlay.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
 
 #if ENABLE_RETINA_GL
@@ -6672,6 +6673,13 @@ void GLCanvas3D::_render_overlays()
     _check_and_update_toolbar_icon_scale();
 
     _render_gizmos_overlay();
+
+    if (m_model && wxGetApp().is_editor() && current_printer_technology() == ptFFF &&
+        wxGetApp().plater() && wxGetApp().plater()->is_view3D_shown()) {
+        const bool use_inches = wxGetApp().app_config && wxGetApp().app_config->get_bool("use_inches");
+        PinnedMeasurementsOverlay::render(*m_model, wxGetApp().plater()->get_camera(), section_planes(),
+                                          m_gizmos.get_current(), use_inches, wxGetApp().imgui()->get_style_scaling());
+    }
 
     _render_main_toolbar();
     _render_undoredo_toolbar();

@@ -93,6 +93,9 @@ const std::string THUMBNAIL_FILE = "Metadata/thumbnail.png";
 const std::string PRINT_CONFIG_FILE = "Metadata/Slic3r_PE.config";
 const std::string MODEL_CONFIG_FILE = "Metadata/Slic3r_PE_model.config";
 static constexpr const char *VIEW_TRANSPARENCY_ATTR = "slic3rpe:view_transparency";
+static constexpr const char *PINNED_MEASUREMENTS_KEY = "slic3rpe:pinned_measurements";
+static constexpr const char *PINNED_MEASUREMENTS_VOLUMES_KEY = "slic3rpe:pinned_measurements_volumes";
+static constexpr const char *SHOW_PINNED_MEASUREMENTS_KEY = "slic3rpe:show_pinned_measurements";
 
 namespace Slic3r {
 namespace {
@@ -629,6 +632,13 @@ namespace Slic3r {
         IdToAliasesMap m_objects_aliases;
         InstancesList m_instances;
         std::map<const ModelInstance*, std::string> m_view_transparency;
+        struct PendingPinnedMeasurements {
+            std::string encoded;
+            std::string volumes;
+            bool        has_show = false;
+            bool        show     = true;
+        };
+        std::map<ModelObject*, PendingPinnedMeasurements> m_pinned_measurements;
         IdToGeometryMap m_geometries;
         CurrentConfig m_curr_config;
         IdToMetadataMap m_objects_metadata;
@@ -805,6 +815,7 @@ namespace Slic3r {
         m_objects_aliases.clear();
         m_instances.clear();
         m_view_transparency.clear();
+        m_pinned_measurements.clear();
         m_geometries.clear();
         m_curr_config.object_id = -1;
         m_curr_config.volume_id = -1;
@@ -1088,7 +1099,15 @@ namespace Slic3r {
                 for (const Metadata& metadata : obj_metadata->second.metadata) {
                     if (metadata.key == "name")
                         model_object->name = metadata.value;
-                    else
+                    else if (metadata.key == PINNED_MEASUREMENTS_KEY)
+                        m_pinned_measurements[model_object].encoded = metadata.value;
+                    else if (metadata.key == PINNED_MEASUREMENTS_VOLUMES_KEY)
+                        m_pinned_measurements[model_object].volumes = metadata.value;
+                    else if (metadata.key == SHOW_PINNED_MEASUREMENTS_KEY) {
+                        auto &pending = m_pinned_measurements[model_object];
+                        pending.has_show = true;
+                        pending.show = (metadata.value != "0");
+                    } else
                         model_object->config.set_deserialize(metadata.key, metadata.value, config_substitutions);
                 }
 
@@ -1153,6 +1172,44 @@ namespace Slic3r {
             for (ModelInstance *instance : o->instances)
                 if (auto it = m_view_transparency.find(instance); it != m_view_transparency.end())
                     decode_view_transparency(*instance, it->second);
+            if (auto pit = m_pinned_measurements.find(o); pit != m_pinned_measurements.end()) {
+                const auto &pending = pit->second;
+                if (pending.has_show)
+                    o->show_pinned_measurements = pending.show;
+                if (!pending.encoded.empty() && pending.encoded.size() <= PinnedMeasure::kMaxEncoded3mfBytes) {
+                    std::vector<PinnedMeasure::Item> items;
+                    uint32_t next_id = 1;
+                    if (PinnedMeasure::decode_3mf(pending.encoded, items, next_id)) {
+                        std::map<uint64_t, uint64_t> uid_map;
+                        std::istringstream vin(pending.volumes);
+                        vin.imbue(std::locale::classic());
+                        size_t v_idx = 0;
+                        uint64_t old_uid = 0;
+                        while (vin >> v_idx >> old_uid) {
+                            if (v_idx < o->volumes.size())
+                                uid_map.emplace(old_uid, o->volumes[v_idx]->id().id);
+                        }
+                        auto remap_anchor = [&](PinnedMeasure::FeatureAnchor &a) -> bool {
+                            auto uit = uid_map.find(a.volume_uid);
+                            if (uit == uid_map.end())
+                                return false;
+                            a.volume_uid = uit->second;
+                            return true;
+                        };
+                        for (PinnedMeasure::Item &item : items) {
+                            const bool ok1 = remap_anchor(item.first);
+                            const bool ok2 = !item.uses_second_anchor() || remap_anchor(item.second);
+                            if (!ok1 || !ok2) {
+                                item.invalidated_permanently = true;
+                                if (item.invalid_reason.empty())
+                                    item.invalid_reason = "所属几何体已删除，基准已失效";
+                            }
+                        }
+                        o->pinned_measurements = std::move(items);
+                        o->next_pinned_measurement_id = std::max(1u, next_id);
+                    }
+                }
+            }
             for (int vol_id = 0; vol_id < int(o->volumes.size()); ++vol_id) {
                 ModelVolume* v = o->volumes[vol_id];
                 if (v->source.input_file.empty())
@@ -3896,6 +3953,25 @@ namespace Slic3r {
             const ModelConfigObject &config = obj->config;
             for (const std::string& key : config.keys())
                 add_metadata(stream, 2, MetadataType::object, key, config.opt_serialize(key));
+            if (!obj->pinned_measurements.empty()) {
+                std::string encoded = PinnedMeasure::encode_3mf(obj->pinned_measurements, obj->next_pinned_measurement_id);
+                if (!encoded.empty() && encoded.size() <= PinnedMeasure::kMaxEncoded3mfBytes) {
+                    std::replace(encoded.begin(), encoded.end(), '\n', ' ');
+                    std::ostringstream vmap;
+                    vmap.imbue(std::locale::classic());
+                    for (size_t vi = 0; vi < obj->volumes.size(); ++vi) {
+                        if (obj->volumes[vi] == nullptr)
+                            continue;
+                        if (vi > 0)
+                            vmap << ' ';
+                        vmap << vi << ' ' << obj->volumes[vi]->id().id;
+                    }
+                    add_metadata(stream, 2, MetadataType::object, PINNED_MEASUREMENTS_KEY, encoded);
+                    add_metadata(stream, 2, MetadataType::object, PINNED_MEASUREMENTS_VOLUMES_KEY, vmap.str());
+                    add_metadata(stream, 2, MetadataType::object, SHOW_PINNED_MEASUREMENTS_KEY,
+                                 obj->show_pinned_measurements ? "1" : "0");
+                }
+            }
 
             for (const ModelVolume* volume : obj_metadata.second.object->volumes) {
                 if (volume == nullptr) continue;

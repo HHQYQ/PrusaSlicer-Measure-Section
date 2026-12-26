@@ -777,11 +777,41 @@ ScalarEvalOutput compute_scalar_from_world_features(
         const auto [c2, r2, n2] = wf2->get_circle();
         (void)r1; (void)r2; (void)n1; (void)n2;
         out.circle_comp = comp;
-        out.from        = c1;
-        out.to          = c2;
-        out.label       = 0.5 * (c1 + c2);
-        out.value       = (item.unit == ValueUnit::Radians) ? comp.normal_angle : comp.center_distance;
-        out.ok          = std::isfinite(out.value);
+        if (item.unit == ValueUnit::Radians) {
+            out.from  = c1;
+            out.to    = c2;
+            out.label = 0.5 * (c1 + c2);
+            out.value = comp.normal_angle;
+        } else {
+            switch (item.circle_distance_component) {
+            case CircleDistanceComponent::DeltaX:
+                out.from  = c1;
+                out.to    = Vec3d(c2.x(), c1.y(), c1.z());
+                out.label = 0.5 * (out.from + out.to);
+                out.value = std::abs(comp.delta.x());
+                break;
+            case CircleDistanceComponent::DeltaY:
+                out.from  = Vec3d(c2.x(), c1.y(), c1.z());
+                out.to    = Vec3d(c2.x(), c2.y(), c1.z());
+                out.label = 0.5 * (out.from + out.to);
+                out.value = std::abs(comp.delta.y());
+                break;
+            case CircleDistanceComponent::DeltaZ:
+                out.from  = Vec3d(c2.x(), c2.y(), c1.z());
+                out.to    = c2;
+                out.label = 0.5 * (out.from + out.to);
+                out.value = std::abs(comp.delta.z());
+                break;
+            case CircleDistanceComponent::Center3D:
+            default:
+                out.from  = c1;
+                out.to    = c2;
+                out.label = 0.5 * (c1 + c2);
+                out.value = comp.center_distance;
+                break;
+            }
+        }
+        out.ok = std::isfinite(out.value);
         return out;
     }
 
@@ -839,6 +869,44 @@ ScalarEvalOutput compute_scalar_from_world_features(
         out.to    = proj;
         out.label = 0.5 * (target_pt + proj);
         out.ok    = std::isfinite(out.value);
+        return out;
+    }
+
+    case Kind::Chamfer: {
+        if (!wf2.has_value())
+            return out;
+        if (wf1.get_type() == Measure::SurfaceFeatureType::Plane &&
+            wf2->get_type() == Measure::SurfaceFeatureType::Edge) {
+            const auto [a, b] = wf2->get_edge();
+            const double width = (b - a).norm();
+            if (!a.allFinite() || !b.allFinite() || !std::isfinite(width) || width <= 1e-6)
+                return out;
+            out.ok    = true;
+            out.value = item.prefer_strict_distance ? (width / std::sqrt(2.0)) : width;
+            out.from  = a;
+            out.to    = b;
+            out.label = 0.5 * (a + b);
+            return out;
+        }
+        if (wf1.get_type() == Measure::SurfaceFeatureType::Circle &&
+            wf2->get_type() == Measure::SurfaceFeatureType::Circle) {
+            const auto [c_out, r_out, n_out] = wf1.get_circle();
+            const auto [c_in,  r_in,  n_in]  = wf2->get_circle();
+            (void)n_in;
+            const Vec3d axis = safe_normalized(n_out);
+            const auto [u, v] = make_perp_basis(axis);
+            (void)v;
+            const double dr = std::abs(r_out - r_in);
+            const double dz = std::abs((c_in - c_out).dot(axis));
+            if (!std::isfinite(dr) || !std::isfinite(dz) || (dr <= 1e-6 && dz <= 1e-6))
+                return out;
+            out.ok    = true;
+            out.value = item.prefer_strict_distance ? (0.5 * (dr + dz)) : std::hypot(dr, dz);
+            out.from  = c_out + r_out * u;
+            out.to    = c_in + r_in * u;
+            out.label = c_out;
+            return out;
+        }
         return out;
     }
 
@@ -3758,10 +3826,14 @@ std::string encode_3mf(const std::vector<Item> &items, uint32_t next_id)
         if (item.id >= effective_next_id && item.id < std::numeric_limits<uint32_t>::max())
             effective_next_id = item.id + 1u;
 
+    const bool needs_v2 = std::any_of(items.begin(), items.end(), [](const Item &item) {
+        return item.circle_distance_component != CircleDistanceComponent::Center3D;
+    });
+
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::setprecision(17);
-    out << "v1 " << effective_next_id << ' ' << items.size();
+    out << (needs_v2 ? "v2 " : "v1 ") << effective_next_id << ' ' << items.size();
 
     for (const Item &item : items) {
         out << '\n'
@@ -3770,8 +3842,10 @@ std::string encode_3mf(const std::vector<Item> &items, uint32_t next_id)
             << ' ' << unsigned(item.unit)
             << ' ' << int(item.visible ? 1 : 0)
             << ' ' << int(item.invalidated_permanently ? 1 : 0)
-            << ' ' << int(item.prefer_strict_distance ? 1 : 0)
-            << ' ' << sanitize_finite(item.committed_value)
+            << ' ' << int(item.prefer_strict_distance ? 1 : 0);
+        if (needs_v2)
+            out << ' ' << unsigned(item.circle_distance_component);
+        out << ' ' << sanitize_finite(item.committed_value)
             << ' ' << encode_hex_string(item.label)
             << ' ' << encode_hex_string(item.invalid_reason);
         write_anchor_3mf(out, item.first);
@@ -3792,8 +3866,9 @@ bool decode_3mf(std::string_view encoded, std::vector<Item> &out_items, uint32_t
         std::string version;
         uint32_t parsed_next_id = 0;
         size_t count = 0;
-        if (!(in >> version >> parsed_next_id >> count) || version != "v1")
+        if (!(in >> version >> parsed_next_id >> count) || (version != "v1" && version != "v2"))
             return false;
+        const bool is_v2 = (version == "v2");
 
         // Prevent malicious huge count allocations on tiny payloads (each item has >= 60 tokens > 120 bytes).
         if (count > (encoded.size() / 64u) + 1u)
@@ -3805,27 +3880,33 @@ bool decode_3mf(std::string_view encoded, std::vector<Item> &out_items, uint32_t
 
         for (size_t i = 0; i < count; ++i) {
             Item item;
-            unsigned kind_u = 0, unit_u = 0;
+            unsigned kind_u = 0, unit_u = 0, comp_u = 0;
             int vis_i = 0, inv_i = 0, strict_i = 0;
             double comm_val = 0.;
             std::string label_hex, reason_hex;
 
-            if (!(in >> item.id >> kind_u >> unit_u >> vis_i >> inv_i >> strict_i >> comm_val >> label_hex >> reason_hex))
+            if (!(in >> item.id >> kind_u >> unit_u >> vis_i >> inv_i >> strict_i))
                 return false;
-            if (kind_u > unsigned(Kind::Perpendicular) ||
+            if (is_v2 && !(in >> comp_u))
+                return false;
+            if (!(in >> comm_val >> label_hex >> reason_hex))
+                return false;
+            if (kind_u > unsigned(Kind::Chamfer) ||
                 unit_u > unsigned(ValueUnit::Radians) ||
+                (is_v2 && comp_u > unsigned(CircleDistanceComponent::DeltaZ)) ||
                 (vis_i != 0 && vis_i != 1) ||
                 (inv_i != 0 && inv_i != 1) ||
                 (strict_i != 0 && strict_i != 1) ||
                 !std::isfinite(comm_val))
                 return false;
 
-            item.kind                    = Kind(uint8_t(kind_u));
-            item.unit                    = ValueUnit(uint8_t(unit_u));
-            item.visible                 = (vis_i == 1);
-            item.invalidated_permanently = (inv_i == 1);
-            item.prefer_strict_distance  = (strict_i == 1);
-            item.committed_value         = comm_val;
+            item.kind                      = Kind(uint8_t(kind_u));
+            item.unit                      = ValueUnit(uint8_t(unit_u));
+            item.visible                   = (vis_i == 1);
+            item.invalidated_permanently   = (inv_i == 1);
+            item.prefer_strict_distance    = (strict_i == 1);
+            item.circle_distance_component = is_v2 ? CircleDistanceComponent(uint8_t(comp_u)) : CircleDistanceComponent::Center3D;
+            item.committed_value           = comm_val;
 
             if (!decode_hex_string(label_hex, item.label) ||
                 !decode_hex_string(reason_hex, item.invalid_reason))

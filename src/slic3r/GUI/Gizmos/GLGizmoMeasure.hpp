@@ -12,6 +12,7 @@
 #include "slic3r/GUI/I18N.hpp"
 #include "libslic3r/Measure.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/PinnedMeasurement.hpp"
 
 namespace Slic3r {
 
@@ -179,6 +180,8 @@ class GLGizmoMeasure : public GLGizmoBase
     bool m_snap_circle_vertices{ true };
     bool m_pick_detected_circle{ false };
     bool m_invalid_circle_pick{ false };
+    // Bits for CircleDistance pinning: 0=3D, 1=ΔX, 2=ΔY, 3=ΔZ, 4=α
+    uint8_t m_pin_circle_dist_mask{ 0x0Eu };
 
     struct PointPick {
         Vec3d position;
@@ -186,6 +189,7 @@ class GLGizmoMeasure : public GLGizmoBase
         bool from_cap;
         bool section_dependent;
         std::optional<Vec3d> normal;
+        size_t volume_cache_idx{ 0 };
     };
 
     struct CircleSelection {
@@ -213,7 +217,11 @@ class GLGizmoMeasure : public GLGizmoBase
     bool m_invalid_chamfer_pick{ false };
     int m_chamfer_model_plane{ -1 };
     bool m_chamfer_model_conical{ false };
+    size_t m_chamfer_volume_cache_idx{ 0 };
     GLModel m_chamfer_model;
+    int m_hover_chamfer_model_plane{ -1 };
+    bool m_hover_chamfer_model_conical{ false };
+    GLModel m_hover_chamfer_model;
 
     std::optional<PointPick> pick_point(const Vec2d& mouse_pos, bool snap_to_vertex) const;
     std::optional<Measure::SurfaceFeature> detected_circle(size_t face, const Vec3d& position) const;
@@ -229,6 +237,16 @@ class GLGizmoMeasure : public GLGizmoBase
     void render_circle_options();
     void render_perpendicular_options();
     void render_chamfer_options();
+    void render_pinned_list();
+    int pinned_object_idx() const;
+    PinnedMeasure::FeatureAnchor build_circle_anchor(const CircleSelection& selection, bool measure_center) const;
+    PinnedMeasure::FeatureAnchor build_feature_anchor(const SelectedFeatures::Item& item) const;
+    void add_pinned_item(PinnedMeasure::Kind kind, PinnedMeasure::ValueUnit unit,
+                         const PinnedMeasure::FeatureAnchor& first,
+                         const PinnedMeasure::FeatureAnchor& second,
+                         double committed_value, const std::string& label_prefix,
+                         bool prefer_strict = false,
+                         PinnedMeasure::CircleDistanceComponent circle_dist_comp = PinnedMeasure::CircleDistanceComponent::Center3D);
     void clear_reference_plane();
     void clear_circle_points();
     void clear_chamfer();

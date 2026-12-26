@@ -59,6 +59,13 @@ if (WIN32)
 endif ()
 add_test(NAME measure_reference_tests COMMAND measure_reference_tests)
 
+add_executable(pinned_measurement_tests libslic3r/test_pinned_measurement.cpp)
+target_link_libraries(pinned_measurement_tests PRIVATE libslic3r)
+if (WIN32)
+    prusaslicer_copy_dlls(pinned_measurement_tests)
+endif ()
+add_test(NAME pinned_measurement_tests COMMAND pinned_measurement_tests)
+
 # The review fixtures are local validation data, outside the source tree.
 set(STEP0_VALIDATION_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../PrusaSlicer-validation" CACHE PATH "Step 0 validation directory")
 if (WIN32 AND EXISTS "${STEP0_VALIDATION_ROOT}/step0-gate/evidence")

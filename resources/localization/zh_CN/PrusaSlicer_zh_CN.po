@@ -29682,8 +29682,8 @@ msgstr "测量模式"
 msgid "Standard measurement"
 msgstr "普通测量"
 
-msgid "Circle measurement"
-msgstr "圆测量"
+msgid "Circle / Fillet measurement"
+msgstr "圆/圆角测量"
 
 msgid "Pick detected circular edges"
 msgstr "选取已识别的圆边"
@@ -30122,8 +30122,8 @@ msgstr "倒角测量"
 msgid "Hover over a flat bevel or conical hole chamfer face and click to lock its dimensions."
 msgstr "将鼠标悬停在直边倒角斜面或圆孔倒角锥面上，单击即可锁定尺寸。"
 
-msgid "No chamfer face was detected here. Use Circle measurement for rounded fillets."
-msgstr "此处未检测到倒角面。圆角请切换至“圆测量”。"
+msgid "No chamfer face was detected here. Use Circle / Fillet measurement for rounded fillets."
+msgstr "此处未检测到倒角面。圆角请切换至“圆/圆角测量”。"
 
 msgid "Conical chamfer"
 msgstr "圆锥倒角（孔口/外圆）"
@@ -30166,3 +30166,66 @@ msgstr "倒角长度"
 
 msgid "based on PrusaSlicer"
 msgstr "基于 PrusaSlicer"
+
+msgid "Pin diameter"
+msgstr "钉住直径"
+
+msgid "Pin distance"
+msgstr "钉住距离"
+
+msgid "Pin angle"
+msgstr "钉住夹角"
+
+msgid "Pin measurement"
+msgstr "钉住测量"
+
+msgid "Pinned measurements"
+msgstr "已钉住标注"
+
+msgid "Pinned measurements affected:"
+msgstr "受本次预览影响的常驻标注："
+
+msgid "Show in viewport after closing Measure"
+msgstr "退出测量后在视口常驻显示"
+
+msgid "Clear all pinned"
+msgstr "清空全部标注"
+
+msgid "Hidden by section"
+msgstr "剖切隐藏"
+
+msgid "Invalidated by section change"
+msgstr "剖切已变，基准失效"
+
+msgid "Datum invalidated"
+msgstr "基准已失效"
+
+msgid "Center distance"
+msgstr "圆心距"
+
+msgid "Axis angle"
+msgstr "法线夹角"
+
+msgid "Perpendicular"
+msgstr "垂直距"
+
+msgid "Pin chamfer"
+msgstr "钉住倒角"
+
+msgid "Pin items:"
+msgstr "钉住项："
+
+msgid "Pin selected"
+msgstr "钉住已选"
+
+msgid "Toggle pinned measurements"
+msgstr "切换常驻标注显示"
+
+msgid "Toggle pinned measurement"
+msgstr "切换单条标注显示"
+
+msgid "Delete pinned measurement"
+msgstr "删除已钉住标注"
+
+msgid "Clear pinned measurements"
+msgstr "清空已钉住标注"

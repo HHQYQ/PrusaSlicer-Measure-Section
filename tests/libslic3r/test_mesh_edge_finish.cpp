@@ -704,10 +704,34 @@ void check_combined_outer_and_rims()
 #endif
 } // namespace
 
+void check_fine_small_hole_rim()
+{
+    // Reproduce a large plate (200x200x6, diag ~283 mm) with a fine 720-segment Ø2.5 mm hole:
+    // edge_len * sin(0.5°) ≈ 0.000095 mm < part tolerance (~0.00027 mm).
+    constexpr int n = 720;
+    auto fine = plate(n, true);
+    for (int i = 0; i < 2 * n; ++i) {
+        fine.vertices[i].x() *= 6.25f;
+        fine.vertices[i].y() *= 6.25f;
+    }
+    for (int i = 2 * n; i < 4 * n; ++i) {
+        fine.vertices[i].x() *= 0.25f;
+        fine.vertices[i].y() *= 0.25f;
+    }
+    const auto a = analyze(fine, Eigen::Matrix3d::Identity(), never_cancel);
+    check(bool(a), "analyze fine Ø2.5 mm hole on 200x200 plate");
+    int rim_count = 0;
+    for (const Edge &e : a->edges)
+        if (e.kind == Kind::Rim && !e.outer_rim)
+            ++rim_count;
+    check(rim_count == 2, "recognize both top and bottom rims of fine 720-segment Ø2.5 mm hole");
+}
+
 int main()
 {
     try {
         check_geometry();
+        check_fine_small_hole_rim();
         check_bed_contact_selection();
 #ifdef EDGE_FINISH_TEST_PRINT_CONFIG
         const std::string width_key = "external_perimeter_extrusion_width";

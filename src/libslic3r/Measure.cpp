@@ -723,41 +723,102 @@ std::optional<ChamferMeasurement> Measuring::get_chamfer(size_t face_idx, const 
     return priv->get_chamfer(face_idx, point);
 }
 
-// Fit the whole sampled profile in its own plane, with coordinates relative
-// to the profile to avoid losing precision on translated parts.
+// Fit the whole sampled profile in its best-fit PCA plane with coordinates
+// relative to the centroid, then refine the Kasa initial guess via Gauss-Newton
+// geometric least squares to remove partial-arc radius bias.
 static std::optional<SurfaceFeature> fit_arc(const std::vector<Vec3d>& points, double* residual = nullptr)
 {
-    if (points.size() < 5)
+    if (points.size() < 4)
         return {};
-    const Vec3d& origin = points.front();
-    const Vec3d chord = points.back() - origin;
-    Vec3d normal = chord.cross(points[points.size()/2] - origin);
-    if (normal.norm() < 1e-8)
-        return {};
-    normal.normalize();
-    const Vec3d u = chord.normalized(), v = normal.cross(u);
-    Vec2d mean = Vec2d::Zero();
+    Vec3d centroid = Vec3d::Zero();
     for (const auto& p : points)
-        mean += Vec2d((p-origin).dot(u), (p-origin).dot(v));
-    mean /= double(points.size());
+        centroid += p;
+    centroid /= double(points.size());
+    Eigen::Matrix3d cov3 = Eigen::Matrix3d::Zero();
+    for (const auto& p : points) {
+        const Vec3d d = p - centroid;
+        cov3 += d * d.transpose();
+    }
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(cov3);
+    if (eig.info() != Eigen::Success)
+        return {};
+    Vec3d normal = eig.eigenvectors().col(0).normalized();
+    const Vec3d ref_normal = (points.back() - points.front()).cross(points[points.size() / 2] - points.front());
+    if (ref_normal.norm() < 1e-8)
+        return {};
+    if (normal.dot(ref_normal) < 0.)
+        normal = -normal;
+    const Vec3d u = eig.eigenvectors().col(2).normalized();
+    const Vec3d v = normal.cross(u).normalized();
+    std::vector<Vec2d> pts2;
+    pts2.reserve(points.size());
     Eigen::Matrix2d cov = Eigen::Matrix2d::Zero();
     Vec2d rhs = Vec2d::Zero();
     for (const auto& p : points) {
-        const Vec2d q = Vec2d((p-origin).dot(u), (p-origin).dot(v)) - mean;
+        const Vec3d d = p - centroid;
+        const Vec2d q(d.dot(u), d.dot(v));
+        pts2.push_back(q);
         cov += q * q.transpose();
         rhs += q.squaredNorm() * q;
     }
     if (cov.determinant() <= 1e-10 * cov.trace() * cov.trace())
         return {};
-    const Vec2d c = mean + 0.5 * cov.inverse() * rhs;
-    const Vec3d center = origin + c.x() * u + c.y() * v;
+    Vec2d c = 0.5 * cov.inverse() * rhs;
     double radius = 0.;
-    for (const auto& p : points)
-        radius += (p-center).norm();
-    radius /= double(points.size());
-    if (!std::isfinite(radius) || radius < 1e-5)
+    for (const Vec2d& q : pts2)
+        radius += (q - c).norm();
+    radius /= double(pts2.size());
+    if (!c.allFinite() || !std::isfinite(radius) || radius < 1e-5)
         return {};
-    const double tol = std::max(0.0001, radius * 0.001);
+    // Gauss-Newton geometric refinement minimizing sum((|q_i - c| - r)^2).
+    auto sse = [&](const Vec2d& ctr, double rad) {
+        double s = 0.;
+        for (const Vec2d& q : pts2) {
+            const double e = (q - ctr).norm() - rad;
+            s += e * e;
+        }
+        return s;
+    };
+    double cur_sse = sse(c, radius);
+    for (int iter = 0; iter < 6; ++iter) {
+        Eigen::Matrix3d jtj = Eigen::Matrix3d::Zero();
+        Eigen::Vector3d jtr = Eigen::Vector3d::Zero();
+        bool valid = true;
+        for (const Vec2d& q : pts2) {
+            const Vec2d d = q - c;
+            const double dist = d.norm();
+            if (dist < 1e-9) {
+                valid = false;
+                break;
+            }
+            const Eigen::Vector3d j(-d.x() / dist, -d.y() / dist, -1.);
+            const double r = dist - radius;
+            jtj += j * j.transpose();
+            jtr += j * r;
+        }
+        if (!valid || jtj.determinant() <= 1e-16)
+            break;
+        const Eigen::Vector3d step = jtj.ldlt().solve(-jtr);
+        if (!step.allFinite() || step.norm() > 0.5 * radius)
+            break;
+        const Vec2d next_c = c + step.head<2>();
+        const double next_r = radius + step.z();
+        if (next_r < 1e-5)
+            break;
+        const double next_sse = sse(next_c, next_r);
+        if (next_sse < cur_sse) {
+            c = next_c;
+            radius = next_r;
+            cur_sse = next_sse;
+            if (step.norm() < 1e-11)
+                break;
+        } else {
+            break;
+        }
+    }
+    const Vec3d center = centroid + c.x() * u + c.y() * v;
+    // Allow small CAD/STL tessellation and float rounding error on small radii (e.g. R0.5).
+    const double tol = points.size() == 4 ? std::max(0.002, radius * 0.005) : std::max(0.005, radius * 0.005);
     double sweep = 0., error = 0.;
     for (size_t i = 0; i < points.size(); ++i) {
         const Vec3d r = points[i] - center;
@@ -767,7 +828,8 @@ static std::optional<SurfaceFeature> fit_arc(const std::vector<Vec3d>& points, d
         if (i > 0) {
             const Vec3d prev = points[i-1] - center;
             const double angle = std::atan2(normal.dot(prev.cross(r)), prev.dot(r));
-            if (std::abs(angle) > PI / 6. || sweep * angle < 0.)
+            // Accept 3-segment 90° fillets (~30°/step) while rejecting 2-segment 45° corners.
+            if (std::abs(angle) > PI / 5. + 1e-4 || sweep * angle < 0.)
                 return {};
             sweep += angle;
         }
@@ -784,7 +846,7 @@ static std::optional<SurfaceFeature> fit_arc(const std::vector<Vec3d>& points, d
 // separate. A closed strip is the circumference, not the fillet radius.
 std::optional<SurfaceFeature> MeasuringImpl::surface_fillet(size_t id, const Vec3d& point) const
 {
-    if (m_planes[id].facets.size() != 2)
+    if (m_planes[id].facets.empty() || m_planes[id].facets.size() > 8)
         return {};
     struct Link { int from, to, neighbor; };
     auto boundary = [&](size_t plane) {
@@ -801,6 +863,7 @@ std::optional<SurfaceFeature> MeasuringImpl::surface_fillet(size_t id, const Vec
     auto vertex = [&](int i) -> Vec3d { return m_its.vertices[i].cast<double>(); };
     std::optional<SurfaceFeature> result;
     double closest = std::numeric_limits<double>::max();
+    double best_error = std::numeric_limits<double>::max();
     std::vector<std::pair<Link, std::vector<Vec3d>>> profiles;
     for (const Link& edge : seed) {
         const Vec3d a = vertex(edge.from), b = vertex(edge.to);
@@ -818,8 +881,8 @@ std::optional<SurfaceFeature> MeasuringImpl::surface_fillet(size_t id, const Vec
                 if (crossing == links.end() || crossing->neighbor < 0)
                     break;
                 const size_t next = m_face_to_plane[crossing->neighbor];
-                if (next == id || m_planes[next].facets.size() != 2 ||
-                    m_planes[next].normal.dot(m_planes[plane].normal) < 0.86)
+                if (next == id || m_planes[next].facets.empty() || m_planes[next].facets.size() > 8 ||
+                    m_planes[next].normal.dot(m_planes[plane].normal) < 0.80)
                     break;
                 const int across = crossing->from == end ? crossing->to : crossing->from;
                 links = boundary(next);
@@ -859,16 +922,19 @@ std::optional<SurfaceFeature> MeasuringImpl::surface_fillet(size_t id, const Vec
             auto mid = fit_arc(middle, &mid_error);
             if (mid && mid_error < error * 0.5) {
                 fit = mid;
-                closest = std::numeric_limits<double>::max();
+                error = mid_error;
+                if (mid_error < best_error * 0.5)
+                    closest = std::numeric_limits<double>::max();
             }
         }
         profiles.emplace_back(edge, std::move(path));
         if (fit) {
             const auto [center, radius, normal] = fit->get_circle();
             const double distance = std::abs(normal.dot(point-center));
-            if (distance < closest) {
+            if ((error < best_error * 0.5) || (error <= best_error * 2.0 && distance < closest)) {
                 result = fit;
                 closest = distance;
+                best_error = error;
             }
         }
     }
@@ -883,8 +949,9 @@ std::optional<SurfaceFeature> MeasuringImpl::get_fillet_arc(size_t face_idx, con
     if (!m_planes[id].features_extracted)
         extract_features(id);
     const auto &plane = m_planes[id];
-    if (plane.facets.size() == 2)
-        return surface_fillet(id, point);
+    if (plane.facets.size() <= 8)
+        if (auto direct = surface_fillet(id, point))
+            return direct;
     const std::vector<Vec3d> *border = nullptr;
     int hit = 0;
     double best = feature_hover_limit * feature_hover_limit;
@@ -902,7 +969,7 @@ std::optional<SurfaceFeature> MeasuringImpl::get_fillet_arc(size_t face_idx, con
             }
         }
     }
-    if (!border || border->size() < 5)
+    if (!border || border->size() < 4)
         return {};
     const int n = int(border->size());
     auto at = [&](int i) -> const Vec3d& { return (*border)[(i + n) % n]; };
@@ -913,7 +980,7 @@ std::optional<SurfaceFeature> MeasuringImpl::get_fillet_arc(size_t face_idx, con
     const double sign = std::abs(turn(hit)) < std::abs(turn(hit+1)) ? turn(hit) : turn(hit+1);
     auto smooth = [&](int i) {
         const double angle = turn(i);
-        return angle * sign > 0. && std::abs(angle) < PI / 6.;
+        return angle * sign > 0. && std::abs(angle) < PI / 5. + 1e-4;
     };
     int lo = hit, hi = hit + 1;
     while (hi - lo < n - 1 && smooth(lo)) --lo;
@@ -922,7 +989,7 @@ std::optional<SurfaceFeature> MeasuringImpl::get_fillet_arc(size_t face_idx, con
     for (int trim = 0; trim <= 2; ++trim)
         for (int left = 0; left <= 1 && left <= trim; ++left) {
             const int first = lo + left, last = hi - (trim - left);
-            if (trim - left > 1 || first > hit || last <= hit || last - first < 4)
+            if (trim - left > 1 || first > hit || last <= hit || last - first < 3)
                 continue;
             std::vector<Vec3d> samples;
             for (int i = first; i <= last; ++i)

@@ -247,7 +247,9 @@ void recognize_rim(Analysis &a, const Borders &borders, int patch, const std::ve
         const Vec3 p = a.mesh.vertices[loop[i].from];
         const Vec3 u = p - a.mesh.vertices[loop[(i + loop.size() - 1) % loop.size()].from];
         const Vec3 v = a.mesh.vertices[loop[i].to] - p;
-        if (u.dot(v) <= 0. || u.cross(v).norm() > a.tolerance * std::max(u.norm(), v.norm()))
+        const double u_len = u.norm(), v_len = v.norm();
+        // Use turn angle instead of distance scaled by part tolerance so fine CAD holes stay intact.
+        if (u_len > 0. && v_len > 0. && (u.dot(v) <= 0. || u.cross(v).norm() > 1e-4 * u_len * v_len))
             corners.push_back(loop[i].from);
         area += (p - origin).cross(a.mesh.vertices[loop[i].to] - origin);
     }
@@ -304,7 +306,7 @@ void recognize_rim(Analysis &a, const Borders &borders, int patch, const std::ve
         const int wall = a.face_patch[s.other_face];
         const Vec3 &wall_normal = a.patch_normals[wall];
         const Vec3 p = a.mesh.vertices[s.from], q = a.mesh.vertices[s.to];
-        if (std::abs(wall_normal.dot(normal)) > a.tolerance / std::max(radius, 1.) ||
+        if (std::abs(wall_normal.dot(normal)) > std::max(a.tolerance / std::max(radius, 1.), 1e-3) ||
             (inner ? 1. : -1.) * wall_normal.dot(e.center - p) <= a.tolerance)
             return;
         e.patches.push_back(wall);

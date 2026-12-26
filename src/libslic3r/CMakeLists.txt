@@ -274,6 +274,8 @@ set(SLIC3R_SOURCES
     Model.hpp
     ViewTransparency.cpp
     ViewTransparency.hpp
+    PinnedMeasurement.cpp
+    PinnedMeasurement.hpp
     StepTopology.cpp
     StepTopology.hpp
     ModelProcessing.cpp

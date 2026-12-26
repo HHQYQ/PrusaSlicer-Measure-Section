@@ -1,5 +1,6 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
 #include "GLGizmoFaceEdit.hpp"
+#include "slic3r/GUI/PinnedMeasurementsOverlay.hpp"
 #include "slic3r/GUI/3DScene.hpp"
 #include "slic3r/GUI/Camera.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
@@ -111,13 +112,14 @@ std::optional<GLGizmoFaceEdit::Target> GLGizmoFaceEdit::selected_target() const
     const auto &volume = *object->volumes.front();
     if (!volume.is_model_part() || volume.is_text() || volume.is_svg())
         return std::nullopt;
-    return Target{scene.geometry_id, volume.mesh_ptr(), scene.world_matrix()};
+    return Target{scene.geometry_id, volume.mesh_ptr(), scene.world_matrix(), volume.id().id};
 }
 
 void GLGizmoFaceEdit::invalidate_preview()
 {
     if (m_stop && m_job != Job::Analyze)
         m_stop->store(true);
+    ++m_preview_generation;
     m_preview = {};
     m_preview_model.reset();
     m_error = FE::Error::None;
@@ -159,6 +161,7 @@ void GLGizmoFaceEdit::sync_target()
         m_stop->store(true);
     reset_selection();
     m_target = std::move(target);
+    m_target_topo_sig = m_target && m_target->mesh ? ViewTransparency::topology_signature(m_target->mesh->its) : 0;
     m_analysis.reset();
     m_analysis_failed = false;
 }
@@ -194,8 +197,10 @@ void GLGizmoFaceEdit::start(Job job, int face)
 {
     m_job = job;
     m_stop = std::make_shared<std::atomic_bool>(false);
+    const uint64_t generation = m_preview_generation;
+    const uint64_t topo_sig = m_target_topo_sig;
     m_worker = std::async(std::launch::async,
-        [job, face, scope = m_scope, target = *m_target, analysis = m_analysis, request = m_request, preview = m_preview.shape, stop = m_stop] {
+        [job, face, scope = m_scope, target = *m_target, generation, topo_sig, analysis = m_analysis, request = m_request, preview = m_preview.shape, stop = m_stop] {
             Work work;
             const auto cancelled = [&] { return stop->load(); };
             try {
@@ -222,8 +227,12 @@ void GLGizmoFaceEdit::start(Job job, int face)
                 } else {
                     auto result = FE::edit(*analysis, request, cancelled);
                     work.error = result.error;
-                    if (result.error == FE::Error::None && !cancelled())
+                    if (result.error == FE::Error::None && !cancelled()) {
+                        work.correspondence = std::make_shared<PinnedMeasure::EditCorrespondence>(
+                            PinnedMeasure::EditCorrespondence::from_face_edit(result, analysis.get()));
+                        work.sync_token = {target.volume_uid, topo_sig, generation, target.pose, 0.};
                         work.shape = std::make_shared<const indexed_triangle_set>(std::move(result.mesh));
+                    }
                 }
             } catch (const std::exception &) {
                 work.error = FE::Error::InvalidMesh;
@@ -266,7 +275,11 @@ void GLGizmoFaceEdit::poll()
                     apply();
                 }
             } else {
-                m_preview = std::move(work);
+                if (!work.shape || (m_target && work.sync_token.matches_active(
+                        m_target->volume_uid, m_target_topo_sig, m_preview_generation, m_target->pose, 0.)))
+                    m_preview = std::move(work);
+                else
+                    m_error = FE::Error::None;
             }
             m_parent.request_extra_frame();
         }
@@ -474,10 +487,25 @@ void GLGizmoFaceEdit::apply()
     Plater::TakeSnapshot snapshot(plater, on_get_name());
     auto *object = plater->model().objects[index];
     volume = object->volumes.front();
+    const uint64_t old_uid = volume->id().id;
+    const indexed_triangle_set old_mesh = !object->pinned_measurements.empty() ? volume->mesh().its : indexed_triangle_set{};
     plater->clear_before_change_mesh(index, _u8L("Surface painting was removed after face editing."));
     volume->set_mesh_and_convex_hull(std::move(result.mesh), std::move(result.hull));
     volume->discard_splittable();
     volume->set_new_unique_id();
+    if (!object->pinned_measurements.empty()) {
+        if (result.correspondence)
+            PinnedMeasure::commit_edit_rebind(object->pinned_measurements, old_uid, volume->mesh().its, *result.correspondence, &old_mesh);
+        else
+            PinnedMeasure::rebind_items_after_mesh_change(object->pinned_measurements, old_uid, volume->mesh().its, volume->get_matrix().linear());
+        const uint64_t new_uid = volume->id().id;
+        for (PinnedMeasure::Item &item : object->pinned_measurements) {
+            if (item.first.volume_uid == old_uid)
+                item.first.volume_uid = new_uid;
+            if (item.uses_second_anchor() && item.second.volume_uid == old_uid)
+                item.second.volume_uid = new_uid;
+        }
+    }
     volume->source = ModelVolume::Source();
     object->invalidate_bounding_box();
     plater->changed_mesh(index);
@@ -490,6 +518,22 @@ bool GLGizmoFaceEdit::replaces_volume(const GLVolume &volume) const
 {
     return m_preview.shape && m_preview_view != PreviewView::Before && m_target && m_target->id == volume.geometry_id &&
         m_target->pose.matrix() == volume.world_matrix().matrix();
+}
+
+std::optional<PinnedMeasure::VolumeEvalInput> GLGizmoFaceEdit::preview_eval_input(const ModelVolume &volume, const Transform3d &world_pose) const
+{
+    if (!m_preview.shape || m_preview_view == PreviewView::Before || !m_target)
+        return std::nullopt;
+    if (!m_preview.sync_token.matches_active(volume.id().id, m_target_topo_sig, m_preview_generation, world_pose, 0.))
+        return std::nullopt;
+    PinnedMeasure::VolumeEvalInput in;
+    in.volume_uid = volume.id().id;
+    in.committed_mesh = &volume.mesh().its;
+    in.world_trafo = world_pose;
+    in.preview_mesh = m_preview.shape.get();
+    in.preview_world_dz = 0.;
+    in.preview_correspondence = m_preview.correspondence.get();
+    return in;
 }
 
 void GLGizmoFaceEdit::update_lines()
@@ -1068,6 +1112,13 @@ void GLGizmoFaceEdit::on_render_input_window(float x, float y, float bottom_limi
             if (m_preview_view == PreviewView::Overlay)
                 help(_u8L("Orange dashes: original outline. Blue solid: edited shape."));
             ImGuiPureWrap::text(_u8L("Preview ready. Apply to update the model."));
+            if (const int obj_idx = m_parent.get_selection().get_object_idx(); obj_idx >= 0) {
+                const bool use_inches = wxGetApp().app_config->get_bool("use_inches");
+                const auto *model_obj = wxGetApp().plater()->model().objects[obj_idx];
+                PinnedMeasurementsOverlay::render_preview_summary(
+                    *model_obj, size_t(std::max(0, m_parent.get_selection().get_instance_idx())),
+                    m_parent.section_planes(), this, use_inches, 360.f * m_imgui->get_style_scaling());
+            }
         }
         if (!m_worker.valid() && m_error != FE::Error::None)
             help(error_text(m_error));

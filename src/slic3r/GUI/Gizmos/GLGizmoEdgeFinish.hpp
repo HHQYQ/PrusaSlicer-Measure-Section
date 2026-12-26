@@ -4,6 +4,7 @@
 
 #include "GLGizmoBase.hpp"
 #include "libslic3r/MeshEdgeFinish.hpp"
+#include "libslic3r/PinnedMeasurement.hpp"
 #include "slic3r/GUI/GLModel.hpp"
 
 #include <atomic>
@@ -12,6 +13,7 @@
 namespace Slic3r {
 class TriangleMesh;
 class GLVolume;
+class ModelVolume;
 namespace GUI {
 
 class GLGizmoEdgeFinish : public GLGizmoBase
@@ -23,6 +25,7 @@ public:
     void data_changed(bool serializing) override;
     bool escape();
     bool replaces_volume(const GLVolume &volume) const;
+    std::optional<PinnedMeasure::VolumeEvalInput> preview_eval_input(const ModelVolume &volume, const Transform3d &world_pose) const;
 
 private:
     enum class PickMode { Direct, AutoCircle, Straight, Rim };
@@ -30,9 +33,10 @@ private:
         std::pair<size_t, size_t> id;
         std::shared_ptr<const TriangleMesh> mesh;
         Transform3d pose = Transform3d::Identity();
+        uint64_t volume_uid = 0;
         bool operator==(const Target &other) const
         {
-            return id == other.id && mesh == other.mesh && pose.matrix() == other.pose.matrix();
+            return id == other.id && mesh == other.mesh && pose.matrix() == other.pose.matrix() && volume_uid == other.volume_uid;
         }
     };
     struct Pick {
@@ -44,6 +48,8 @@ private:
         std::shared_ptr<const MeshEdgeFinish::Analysis> analysis;
         std::shared_ptr<const indexed_triangle_set> shape;
         std::shared_ptr<const TriangleMesh> mesh, hull;
+        std::shared_ptr<const PinnedMeasure::EditCorrespondence> correspondence;
+        PinnedMeasure::PreviewSyncToken sync_token;
         std::array<GLModel::Geometry, 2> preview_surfaces;
         MeshEdgeFinish::Error error = MeshEdgeFinish::Error::None;
         size_t edge = 0;
@@ -83,6 +89,8 @@ private:
     bool m_show_preview = false;
     bool m_preparing_apply = false;
     bool m_lines_dirty = true;
+    uint64_t m_preview_generation = 0;
+    uint64_t m_target_topo_sig = 0;
     std::optional<Vec2d> m_down;
     std::vector<size_t> m_selected;
     bool m_include_bed_rims = false;

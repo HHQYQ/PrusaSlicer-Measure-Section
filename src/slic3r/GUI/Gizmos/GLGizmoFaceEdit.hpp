@@ -4,6 +4,7 @@
 
 #include "GLGizmoBase.hpp"
 #include "libslic3r/MeshFaceEdit.hpp"
+#include "libslic3r/PinnedMeasurement.hpp"
 #include "slic3r/GUI/GLModel.hpp"
 #include <atomic>
 #include <future>
@@ -11,6 +12,7 @@
 namespace Slic3r {
 class TriangleMesh;
 class GLVolume;
+class ModelVolume;
 
 namespace GUI {
 
@@ -22,6 +24,7 @@ public:
     bool on_mouse(const wxMouseEvent &event) override;
     void data_changed(bool serializing) override;
     bool replaces_volume(const GLVolume &volume) const;
+    std::optional<PinnedMeasure::VolumeEvalInput> preview_eval_input(const ModelVolume &volume, const Transform3d &world_pose) const;
 
 private:
     enum class PreviewView { Overlay, Before, After };
@@ -30,8 +33,9 @@ private:
         std::pair<size_t, size_t> id;
         std::shared_ptr<const TriangleMesh> mesh;
         Transform3d pose = Transform3d::Identity();
+        uint64_t volume_uid = 0;
         bool operator==(const Target &other) const
-        { return id == other.id && mesh == other.mesh && pose.matrix() == other.pose.matrix(); }
+        { return id == other.id && mesh == other.mesh && pose.matrix() == other.pose.matrix() && volume_uid == other.volume_uid; }
     };
     struct Work {
         std::shared_ptr<const MeshFaceEdit::Analysis> analysis;
@@ -40,6 +44,8 @@ private:
         MeshFaceEdit::SkippedHoleInfo skipped;
         std::shared_ptr<const indexed_triangle_set> shape;
         std::shared_ptr<const TriangleMesh> mesh, hull;
+        std::shared_ptr<const PinnedMeasure::EditCorrespondence> correspondence;
+        PinnedMeasure::PreviewSyncToken sync_token;
         MeshFaceEdit::Error error = MeshFaceEdit::Error::None;
     };
 
@@ -87,6 +93,8 @@ private:
     bool m_by_edge = false;
     bool m_lines_dirty = true, m_guide_dirty = true;
     int m_direction = 0;
+    uint64_t m_preview_generation = 0;
+    uint64_t m_target_topo_sig = 0;
     GLModel m_selection_lines, m_reference_lines, m_hover_lines, m_guide_lines;
     GLModel m_selection_fill, m_reference_fill, m_hover_fill, m_preview_model;
 };

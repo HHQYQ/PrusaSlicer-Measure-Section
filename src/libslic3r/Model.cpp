@@ -466,6 +466,9 @@ ModelObject& ModelObject::assign_copy(const ModelObject &rhs)
     this->printable                   = rhs.printable;
     this->origin_translation          = rhs.origin_translation;
     this->cut_id                      = rhs.cut_id;
+    this->pinned_measurements         = rhs.pinned_measurements;
+    this->next_pinned_measurement_id  = rhs.next_pinned_measurement_id;
+    this->show_pinned_measurements    = rhs.show_pinned_measurements;
     this->copy_transformation_caches(rhs);
 
     this->clear_volumes();
@@ -502,6 +505,9 @@ ModelObject& ModelObject::assign_copy(ModelObject &&rhs)
     this->layer_height_profile        = std::move(rhs.layer_height_profile);
     this->printable                   = std::move(rhs.printable);
     this->origin_translation          = std::move(rhs.origin_translation);
+    this->pinned_measurements         = std::move(rhs.pinned_measurements);
+    this->next_pinned_measurement_id  = rhs.next_pinned_measurement_id;
+    this->show_pinned_measurements    = rhs.show_pinned_measurements;
     this->copy_transformation_caches(rhs);
 
     this->clear_volumes();
@@ -521,8 +527,28 @@ ModelObject& ModelObject::assign_copy(ModelObject &&rhs)
 void ModelObject::assign_new_unique_ids_recursive()
 {
     this->set_new_unique_id();
-    for (ModelVolume *model_volume : this->volumes)
+    std::vector<std::pair<uint64_t, uint64_t>> vol_uid_map;
+    if (!this->pinned_measurements.empty())
+        vol_uid_map.reserve(this->volumes.size());
+    for (ModelVolume *model_volume : this->volumes) {
+        const uint64_t old_uid = model_volume->id().id;
         model_volume->assign_new_unique_ids_recursive();
+        if (!this->pinned_measurements.empty())
+            vol_uid_map.emplace_back(old_uid, model_volume->id().id);
+    }
+    if (!vol_uid_map.empty()) {
+        auto remap = [&](uint64_t uid) -> uint64_t {
+            for (const auto &[old_id, new_id] : vol_uid_map)
+                if (old_id == uid)
+                    return new_id;
+            return uid;
+        };
+        for (PinnedMeasure::Item &item : this->pinned_measurements) {
+            item.first.volume_uid = remap(item.first.volume_uid);
+            if (item.uses_second_anchor())
+                item.second.volume_uid = remap(item.second.volume_uid);
+        }
+    }
     for (ModelInstance *model_instance : this->instances)
         model_instance->assign_new_unique_ids_recursive();
     this->layer_height_profile.set_new_unique_id();
@@ -613,6 +639,9 @@ void ModelObject::replace_volume_with_last(size_t idx)
 void ModelObject::delete_volume(size_t idx)
 {
     ModelVolumePtrs::iterator i = this->volumes.begin() + idx;
+    const uint64_t deleted_uid = (*i)->id().id;
+    if (!this->pinned_measurements.empty())
+        PinnedMeasure::on_volume_deleted(this->pinned_measurements, deleted_uid, false);
     for (ModelInstance *instance : instances)
         instance->view_transparency.bodies.erase((*i)->id().id);
     delete *i;
@@ -624,6 +653,7 @@ void ModelObject::delete_volume(size_t idx)
         // we need to collapse the volume transform into the instances transforms because now when selecting this volume
         // it will be seen as a single full instance ans so its volume transform may be ignored
         ModelVolume* v = this->volumes.front();
+        const uint64_t old_uid = v->id().id;
         Transform3d v_t = v->get_transformation().get_matrix();
         for (ModelInstance* inst : this->instances)
         {
@@ -632,6 +662,16 @@ void ModelObject::delete_volume(size_t idx)
         Geometry::Transformation t;
         v->set_transformation(t);
         v->set_new_unique_id();
+        if (!this->pinned_measurements.empty()) {
+            PinnedMeasure::on_volume_transform_folded(this->pinned_measurements, old_uid, v_t, &v->mesh().its);
+            const uint64_t new_uid = v->id().id;
+            for (PinnedMeasure::Item &item : this->pinned_measurements) {
+                if (item.first.volume_uid == old_uid)
+                    item.first.volume_uid = new_uid;
+                if (item.uses_second_anchor() && item.second.volume_uid == old_uid)
+                    item.second.volume_uid = new_uid;
+            }
+        }
     }
 
     this->invalidate_bounding_box();
@@ -639,6 +679,9 @@ void ModelObject::delete_volume(size_t idx)
 
 void ModelObject::clear_volumes()
 {
+    if (!this->pinned_measurements.empty())
+        for (const ModelVolume *v : this->volumes)
+            PinnedMeasure::on_volume_deleted(this->pinned_measurements, v->id().id, false);
     for (ModelInstance *instance : instances)
         instance->view_transparency.bodies.clear();
     for (ModelVolume *v : this->volumes)
@@ -1184,8 +1227,11 @@ void ModelObject::bake_xy_rotation_into_meshes(size_t instance_idx)
         if (!volume_has_mirrorring)
             volume_trafo_mod.reset_mirror();
         Eigen::Matrix3d volume_trafo_3x3 = volume_trafo_mod.get_matrix().matrix().block<3, 3>(0, 0);
+        const Transform3d baked_trafo = Transform3d(mesh_trafo_3x3 * volume_trafo_3x3);
         // Following method creates a new shared_ptr<TriangleMesh>
         model_volume->transform_this_mesh(mesh_trafo_3x3 * volume_trafo_3x3, left_handed != volume_left_handed);
+        if (!this->pinned_measurements.empty())
+            PinnedMeasure::on_volume_transform_folded(this->pinned_measurements, model_volume->id().id, baked_trafo, &model_volume->mesh().its);
         // Reset the rotation, scaling and mirroring.
         model_volume->set_rotation(Vec3d(0., 0., 0.));
         model_volume->set_scaling_factor(Vec3d(volume_new_scaling_factor, volume_new_scaling_factor, volume_new_scaling_factor));
