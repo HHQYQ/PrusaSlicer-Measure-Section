@@ -451,8 +451,7 @@ private:
     // Returns true if the configuration is not compatible and the user decided to rather close the slicer instead of reconfiguring.
 	bool            check_updates(const bool invoked_automatically);
     void            on_version_read(wxCommandEvent& evt);
-    // if the data from version file are already downloaded, shows dialogs to start download of new version of app
-    // inititate read of version file online in separate thread
+    // initiate read of version file online in separate thread
     void            app_version_check(bool from_user);
 #if defined(__linux__) && !defined(SLIC3R_DESKTOP_INTEGRATION) 
     void            remove_desktop_files_dialog();

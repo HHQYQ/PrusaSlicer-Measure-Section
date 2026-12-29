@@ -1502,22 +1502,10 @@ bool GUI_App::on_init_inner()
 
         m_preset_updater_wrapper = std::make_unique<PresetUpdaterWrapper>();
         Bind(EVT_SLIC3R_VERSION_ONLINE, &GUI_App::on_version_read, this);
-        Bind(EVT_SLIC3R_APP_DOWNLOAD_PROGRESS, [this](const wxCommandEvent& evt) {
-            //lm:This does not force a render. The progress bar only updateswhen the mouse is moved.
-            if (this->plater_ != nullptr)
-                this->plater_->get_notification_manager()->set_download_progress_percentage((float)std::stoi(into_u8(evt.GetString())) / 100.f );
-        });
-
-        Bind(EVT_SLIC3R_APP_DOWNLOAD_FAILED, [this](const wxCommandEvent& evt) {
-            if (this->plater_ != nullptr)
-                this->plater_->get_notification_manager()->close_notification_of_type(NotificationType::AppDownload);
-            if(!evt.GetString().IsEmpty())
+        Bind(EVT_SLIC3R_APP_DOWNLOAD_FAILED, [](const wxCommandEvent& evt) {
+            if (!evt.GetString().IsEmpty())
                 show_error(nullptr, evt.GetString());
         });
-
-        Bind(EVT_SLIC3R_APP_OPEN_FAILED, [](const wxCommandEvent& evt) {
-            show_error(nullptr, evt.GetString());
-        }); 
 
         Bind(EVT_CONFIG_UPDATER_SYNC_DONE, [this](const wxCommandEvent& evt) {
             this->check_updates(false);
@@ -3731,7 +3719,6 @@ void GUI_App::on_version_read(wxCommandEvent& event)
     if (!m_app_updater->get_triggered_by_user())
         return;
 
-    app_config->set("version_online", online);
     auto *notifications = plater_->get_notification_manager();
     if (*available > *current) {
         notifications->push_notification(NotificationType::NewAppAvailable,

@@ -96,6 +96,10 @@ static constexpr const char *VIEW_TRANSPARENCY_ATTR = "slic3rpe:view_transparenc
 static constexpr const char *PINNED_MEASUREMENTS_KEY = "slic3rpe:pinned_measurements";
 static constexpr const char *PINNED_MEASUREMENTS_VOLUMES_KEY = "slic3rpe:pinned_measurements_volumes";
 static constexpr const char *SHOW_PINNED_MEASUREMENTS_KEY = "slic3rpe:show_pinned_measurements";
+static constexpr const char *STEP_TOPOLOGY_KEY = "slic3rpe:step_topology";
+static constexpr const char *EDIT_RECIPE_KEY = "slic3rpe:edit_recipe";
+static constexpr const char *RECIPE_BASE_SNAPSHOT_PREFIX = "Metadata/Slic3r_PE_recipe_base_";
+static constexpr const char *SOURCE_STEP_DEFLECTIONS_KEY = "slic3rpe:source_step_deflections";
 
 namespace Slic3r {
 namespace {
@@ -639,6 +643,7 @@ namespace Slic3r {
             bool        show     = true;
         };
         std::map<ModelObject*, PendingPinnedMeasurements> m_pinned_measurements;
+        std::map<std::string, std::string> m_recipe_base_snapshots;
         IdToGeometryMap m_geometries;
         CurrentConfig m_curr_config;
         IdToMetadataMap m_objects_metadata;
@@ -816,6 +821,7 @@ namespace Slic3r {
         m_instances.clear();
         m_view_transparency.clear();
         m_pinned_measurements.clear();
+        m_recipe_base_snapshots.clear();
         m_geometries.clear();
         m_curr_config.object_id = -1;
         m_curr_config.volume_id = -1;
@@ -981,6 +987,13 @@ namespace Slic3r {
                 }
                 else if (boost::algorithm::iequals(name, FULL_SPECTRUM_CONFIG_FILE)) {
                     _extract_full_spectrum_from_archive(archive, stat, model);
+                }
+                else if (boost::algorithm::istarts_with(name, RECIPE_BASE_SNAPSHOT_PREFIX)) {
+                    if (stat.m_uncomp_size > 0 && stat.m_uncomp_size <= MeshEditRecipe::kMaxBaseSnapshotBytes) {
+                        std::string blob(static_cast<size_t>(stat.m_uncomp_size), '\0');
+                        if (mz_zip_reader_extract_to_mem(&archive, stat.m_file_index, blob.data(), blob.size(), 0))
+                            m_recipe_base_snapshots[name] = std::move(blob);
+                    }
                 }
             }
         }
@@ -1212,7 +1225,26 @@ namespace Slic3r {
             }
             for (int vol_id = 0; vol_id < int(o->volumes.size()); ++vol_id) {
                 ModelVolume* v = o->volumes[vol_id];
-                if (v->source.input_file.empty())
+                if (!v->edit_recipe.empty() && !v->edit_recipe.base_snapshot_3mf_path.empty()) {
+                    auto sit = m_recipe_base_snapshots.find(v->edit_recipe.base_snapshot_3mf_path);
+                    if (sit == m_recipe_base_snapshots.end()) {
+                        for (auto it = m_recipe_base_snapshots.begin(); it != m_recipe_base_snapshots.end(); ++it) {
+                            if (boost::algorithm::iequals(it->first, v->edit_recipe.base_snapshot_3mf_path)) {
+                                sit = it;
+                                break;
+                            }
+                        }
+                    }
+                    if (sit != m_recipe_base_snapshots.end()) {
+                        indexed_triangle_set base_its;
+                        std::shared_ptr<StepTopology> base_topo;
+                        if (MeshEditRecipe::decode_base_snapshot_binary(sit->second, base_its, base_topo)) {
+                            v->edit_recipe.base_mesh = std::make_shared<const indexed_triangle_set>(std::move(base_its));
+                            v->edit_recipe.base_step_topology = std::move(base_topo);
+                        }
+                    }
+                }
+                if (v->source.input_file.empty() && v->edit_recipe.empty())
                     v->source.input_file = filename;
                 if (v->source.volume_idx == -1)
                     v->source.volume_idx = vol_id;
@@ -2886,6 +2918,42 @@ namespace Slic3r {
                     volume->source.is_converted_from_meters = metadata.value == "1";
                 else if (metadata.key == SOURCE_IS_BUILTIN_VOLUME_KEY)
                     volume->source.is_from_builtin_objects = metadata.value == "1";
+                else if (metadata.key == SOURCE_STEP_DEFLECTIONS_KEY) {
+                    std::istringstream din(metadata.value);
+                    din.imbue(std::locale::classic());
+                    std::string s_lin, s_ang;
+                    double lin = 0., ang = 0.;
+                    if ((din >> s_lin >> s_ang) &&
+                        fast_float::from_chars(s_lin.data(), s_lin.data() + s_lin.size(), lin).ec == std::errc{} &&
+                        fast_float::from_chars(s_ang.data(), s_ang.data() + s_ang.size(), ang).ec == std::errc{} &&
+                        std::isfinite(lin) && std::isfinite(ang) && lin > 0. && ang > 0.) {
+                        volume->source.has_step_deflections   = true;
+                        volume->source.step_linear_deflection = lin;
+                        volume->source.step_angle_deflection  = ang;
+                    }
+                }
+                else if (metadata.key == STEP_TOPOLOGY_KEY) {
+                    if (auto topo = StepTopology::decode_3mf(metadata.value, volume->mesh().its))
+                        volume->set_step_topology(std::move(topo));
+                }
+                else if (metadata.key == EDIT_RECIPE_KEY) {
+                    MeshEditRecipe::VolumeRecipe recipe;
+                    if (MeshEditRecipe::VolumeRecipe::decode_3mf(metadata.value, recipe) && !recipe.empty()) {
+                        volume->source.input_file              = recipe.source_input_file;
+                        volume->source.object_idx              = recipe.source_object_idx;
+                        volume->source.volume_idx              = recipe.source_volume_idx;
+                        volume->source.mesh_offset             = recipe.source_mesh_offset;
+                        volume->source.is_converted_from_inches = recipe.source_in_inches;
+                        volume->source.is_converted_from_meters = recipe.source_in_meters;
+                        volume->source.has_step_deflections    = recipe.has_step_deflections;
+                        volume->source.step_linear_deflection  = recipe.step_linear_deflection;
+                        volume->source.step_angle_deflection   = recipe.step_angle_deflection;
+                        volume->edit_recipe = std::move(recipe);
+                    }
+                }
+                else if (boost::algorithm::starts_with(metadata.key, "slic3rpe:")) {
+                    // Ignore unknown forward-compatible fork metadata keys instead of passing to PrintConfig.
+                }
                 else
                     volume->config.set_deserialize(metadata.key, metadata.value, config_substitutions);
             }
@@ -4006,7 +4074,9 @@ namespace Slic3r {
                     stream << "\"/>\n";
 
                     // stores volume's source data
-                    {
+                    // When an edit recipe is active, avoid leaking bare source_* keys so older slicers
+                    // (e.g. 2.9.7.x) cannot overwrite the edited mesh with the unedited disk file.
+                    if (volume->edit_recipe.empty()) {
                         std::string input_file = xml_escape(m_fullpath_sources ? volume->source.input_file : boost::filesystem::path(volume->source.input_file).filename().string());
                         std::string prefix = std::string("   <") + METADATA_TAG + " " + TYPE_ATTR + "=\"" + VOLUME_TYPE + "\" " + KEY_ATTR + "=\"";
                         if (! volume->source.input_file.empty()) {
@@ -4024,6 +4094,36 @@ namespace Slic3r {
                             stream << prefix << SOURCE_IN_METERS_KEY << "\" " << VALUE_ATTR << "=\"1\"/>\n";
                         if (volume->source.is_from_builtin_objects)
                             stream << prefix << SOURCE_IS_BUILTIN_VOLUME_KEY << "\" " << VALUE_ATTR << "=\"1\"/>\n";
+                        if (volume->source.has_step_deflections) {
+                            std::ostringstream dss;
+                            dss.imbue(std::locale::classic());
+                            dss << std::setprecision(17) << volume->source.step_linear_deflection << ' ' << volume->source.step_angle_deflection;
+                            add_metadata(stream, 3, MetadataType::volume, SOURCE_STEP_DEFLECTIONS_KEY, dss.str());
+                        }
+                    } else {
+                        MeshEditRecipe::VolumeRecipe recipe_to_save = volume->edit_recipe;
+                        if (!m_fullpath_sources && !recipe_to_save.source_input_file.empty())
+                            recipe_to_save.source_input_file = boost::filesystem::path(recipe_to_save.source_input_file).filename().string();
+                        recipe_to_save.base_snapshot_3mf_path.clear();
+                        if (volume->edit_recipe.has_base_snapshot()) {
+                            const std::string blob = MeshEditRecipe::encode_base_snapshot_binary(
+                                *volume->edit_recipe.base_mesh, volume->edit_recipe.base_step_topology.get());
+                            if (!blob.empty()) {
+                                const std::string snap_path = std::string(RECIPE_BASE_SNAPSHOT_PREFIX) +
+                                    std::to_string(obj_metadata.first) + "_" + std::to_string(volume->id().id) + ".bin";
+                                if (mz_zip_writer_add_mem(&archive, snap_path.c_str(), blob.data(), blob.size(), MZ_DEFAULT_COMPRESSION))
+                                    recipe_to_save.base_snapshot_3mf_path = snap_path;
+                            }
+                        }
+                        const std::string encoded_recipe = recipe_to_save.encode_3mf();
+                        if (!encoded_recipe.empty())
+                            add_metadata(stream, 3, MetadataType::volume, EDIT_RECIPE_KEY, encoded_recipe);
+                    }
+
+                    if (auto topo = volume->valid_step_topology()) {
+                        const std::string encoded_topo = topo->encode_3mf();
+                        if (!encoded_topo.empty())
+                            add_metadata(stream, 3, MetadataType::volume, STEP_TOPOLOGY_KEY, encoded_topo);
                     }
 
                     // stores volume's config data

@@ -1,5 +1,5 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
-#include "MeshEdgeFinish.hpp"
+#include "MeshEdgeFinishCutter.hpp"
 #include "MeshFaceEdit.hpp"
 #include "AABBTreeIndirect.hpp"
 
@@ -571,7 +571,7 @@ bool triangles_intersect_exact(const Vertices &vertices, const stl_triangle_vert
             if (sb2 == CGAL::NEGATIVE) std::swap(b[1], b[2]);
             const int ai1 = (sa2 == CGAL::NEGATIVE) ? 2 : 1, ai2 = (sa2 == CGAL::NEGATIVE) ? 1 : 2;
             const int bi1 = (sb2 == CGAL::NEGATIVE) ? 2 : 1, bi2 = (sb2 == CGAL::NEGATIVE) ? 1 : 2;
-            const decltype(&va0) av[3]{&va0, (&va0 == &va0) ? (ai1 == 1 ? &va1 : &va2) : &va1, ai2 == 2 ? &va2 : &va1};
+            const decltype(&va0) av[3]{&va0, ai1 == 1 ? &va1 : &va2, ai2 == 2 ? &va2 : &va1};
             const decltype(&vb0) bv[3]{&vb0, bi1 == 1 ? &vb1 : &vb2, bi2 == 2 ? &vb2 : &vb1};
             for (int e = 0; e < 3; ++e) {
                 const auto &p = *av[e], &q = *av[(e + 1) % 3];
@@ -1429,22 +1429,152 @@ Result store_result(const Analysis &a, const ExactMesh &mesh, bool thin, size_t 
         if (candidate.error == Error::None)
             return candidate;
     }
+
+    // When a fillet/chamfer rim lands tangentially on an existing flat-face edge,
+    // exact corefinement can produce a sub-micron-tall triangle (A, B, C) whose
+    // vertex A lies virtually on the long edge BC and rounds collinear in float32.
+    // Flipping BC -> AD splits the adjacent coplanar face cleanly at A without
+    // moving any vertex.
+    {
+        ExactMesh repaired = mesh;
+        auto cut_map = repaired.property_map<Face, bool>(cut_property).first;
+        auto [src_map, has_src] = repaired.property_map<Face, uint32_t>(source_property);
+        const Eigen::Matrix3d to_work = a.from_work.inverse();
+        auto stored_pt = [&](Vertex v) -> Vec3 {
+            const Point &p = repaired.point(v);
+            const Vec3 work(CGAL::to_double(p.x()), CGAL::to_double(p.y()), CGAL::to_double(p.z()));
+            const stl_vertex local = (a.local_origin + a.from_work * work).cast<float>();
+            return to_work * (local.cast<double>() - a.local_origin);
+        };
+        auto exact_pt = [&](Vertex v) -> Vec3 {
+            const Point &p = repaired.point(v);
+            return {CGAL::to_double(p.x()), CGAL::to_double(p.y()), CGAL::to_double(p.z())};
+        };
+        bool flipped_any = false;
+        for (int pass = 0; pass < 3; ++pass) {
+            bool pass_flipped = false;
+            std::vector<Face> deg_faces;
+            for (Face f : repaired.faces()) {
+                const auto he = repaired.halfedge(f);
+                const Vec3 p0 = stored_pt(repaired.source(he));
+                const Vec3 p1 = stored_pt(repaired.target(he));
+                const Vec3 p2 = stored_pt(repaired.target(repaired.next(he)));
+                if ((p1 - p0).cross(p2 - p0).squaredNorm() <= 0.)
+                    deg_faces.push_back(f);
+            }
+            if (deg_faces.empty())
+                break;
+            for (Face f : deg_faces) {
+                if (cancelled())
+                    return {{}, Error::Cancelled};
+                if (repaired.is_removed(f))
+                    continue;
+                const auto h0 = repaired.halfedge(f);
+                const auto h1 = repaired.next(h0);
+                const auto h2 = repaired.next(h1);
+                // Re-check degeneracy in case an earlier flip already resolved this face.
+                const Vec3 sp0 = stored_pt(repaired.source(h0));
+                const Vec3 sp1 = stored_pt(repaired.target(h0));
+                const Vec3 sp2 = stored_pt(repaired.target(h1));
+                if ((sp1 - sp0).cross(sp2 - sp0).squaredNorm() > 0.)
+                    continue;
+                // Choose the longest edge (B -> C) opposite vertex A.
+                std::array<ExactMesh::Halfedge_index, 3> hs{h0, h1, h2};
+                ExactMesh::Halfedge_index he_long = hs[0];
+                double max_len2 = -1.;
+                for (auto h : hs) {
+                    const double d2 = (exact_pt(repaired.target(h)) - exact_pt(repaired.source(h))).squaredNorm();
+                    if (d2 > max_len2) {
+                        max_len2 = d2;
+                        he_long = h;
+                    }
+                }
+                const auto opp = repaired.opposite(he_long);
+                if (repaired.is_border(opp) || repaired.is_border(he_long))
+                    continue;
+                const Face opp_f = repaired.face(opp);
+                if (opp_f == f)
+                    continue;
+                const Vertex vb = repaired.source(he_long);
+                const Vertex vc = repaired.target(he_long);
+                const Vertex va = repaired.target(repaired.next(he_long));
+                const Vertex vd = repaired.target(repaired.next(opp));
+                if (va == vd || CGAL::edge(va, vd, repaired).second)
+                    continue;
+                // Confirm A lies near the open segment (B, C) and nearly coplanar with opp_f.
+                const Vec3 pb = exact_pt(vb), pc = exact_pt(vc), pa = exact_pt(va), pd = exact_pt(vd);
+                const Vec3 bc = pc - pb;
+                const double bc2 = bc.squaredNorm();
+                if (bc2 <= 0.)
+                    continue;
+                const double t = (pa - pb).dot(bc) / bc2;
+                if (t <= 1e-4 || t >= 1. - 1e-4)
+                    continue;
+                const Vec3 opp_n_raw = (pb - pc).cross(pd - pc);
+                const double opp_n_len = opp_n_raw.norm();
+                if (opp_n_len <= 0.)
+                    continue;
+                const Vec3 opp_n = opp_n_raw / opp_n_len;
+                const double plane_dist = std::abs(opp_n.dot(pa - pc));
+                if (plane_dist > a.tolerance * 0.25)
+                    continue;
+                // Ensure both resulting triangles (B, D, A) and (D, C, A) are non-degenerate in float32
+                // and oriented consistently with opp_f (same outward normal direction).
+                const Vec3 sb = stored_pt(vb), sc = stored_pt(vc), sa = stored_pt(va), sd = stored_pt(vd);
+                const Vec3 n1 = (sd - sb).cross(sa - sb);
+                const Vec3 n2 = (sc - sd).cross(sa - sd);
+                if (n1.squaredNorm() <= 0. || n2.squaredNorm() <= 0.)
+                    continue;
+                if (n1.normalized().dot(opp_n) < 0.99 || n2.normalized().dot(opp_n) < 0.99)
+                    continue;
+                const bool opp_cut = cut_map[opp_f];
+                const uint32_t opp_src = has_src ? src_map[opp_f] : UINT32_MAX;
+                CGAL::Euler::flip_edge(he_long, repaired);
+                const Face nf0 = repaired.face(he_long);
+                const Face nf1 = repaired.face(repaired.opposite(he_long));
+                if (nf0 != ExactMesh::null_face()) {
+                    cut_map[nf0] = opp_cut;
+                    if (has_src) src_map[nf0] = opp_src;
+                }
+                if (nf1 != ExactMesh::null_face()) {
+                    cut_map[nf1] = opp_cut;
+                    if (has_src) src_map[nf1] = opp_src;
+                }
+                flipped_any = true;
+                pass_flipped = true;
+            }
+            if (!pass_flipped)
+                break;
+        }
+        if (flipped_any && valid_surface_exact(repaired, a.euler) && PMP::volume(repaired) > 0) {
+            Result candidate = store_checked(a, repaired, thin, edge);
+            if (candidate.error == Error::None)
+                return candidate;
+        }
+    }
     return stored;
 }
 } // namespace
 
 struct MeshValidationCache {
     std::mutex mutex;
-    bool initialized = false;
-    bool source_valid = false;
-    double source_vol6 = 0.;
-    indexed_triangle_set reference;
-    BoundsTree bounds;
+    // Incremental validation state (bound to Analysis::original_vertices / source.mesh.indices)
+    bool inc_initialized = false;
+    bool inc_source_valid = false;
+    double inc_source_vol6 = 0.;
+    BoundsTree inc_bounds;
 
     // Hierarchical per-patch lazy BVHs for O(changed_boundary) cold-start validation
     std::vector<std::vector<int>> patch_faces;
     std::vector<BoundsTree::BoundingBox> patch_boxes;
     std::vector<BoundsTree> patch_trees;
+
+    // Full edited-mesh validation state (bound to valid_edited_mesh() reference mesh)
+    bool full_initialized = false;
+    bool full_valid = false;
+    double full_vol6 = 0.;
+    indexed_triangle_set full_reference;
+    BoundsTree full_bounds;
 
     // Cached work-space BVH and validity for edge-finishing operations
     bool work_initialized = false;
@@ -1670,14 +1800,14 @@ bool valid_edited_mesh_incremental(const indexed_triangle_set &mesh, const Analy
 
     auto &cache = *storage;
     std::unique_lock lock(cache.mutex);
-    if (!cache.initialized) {
-        cache.source_valid = validate_source_with_analysis(
-            source, cache.patch_faces, cache.patch_boxes, cache.bounds, cache.source_vol6);
-        if (cache.source_valid && !cache.patch_faces.empty())
+    if (!cache.inc_initialized) {
+        cache.inc_source_valid = validate_source_with_analysis(
+            source, cache.patch_faces, cache.patch_boxes, cache.inc_bounds, cache.inc_source_vol6);
+        if (cache.inc_source_valid && !cache.patch_faces.empty())
             cache.patch_trees.resize(cache.patch_faces.size());
-        cache.initialized = true;
+        cache.inc_initialized = true;
     }
-    if (!cache.source_valid)
+    if (!cache.inc_source_valid)
         return false;
 
     if (!topology_unchanged) {
@@ -1687,7 +1817,7 @@ bool valid_edited_mesh_incremental(const indexed_triangle_set &mesh, const Analy
         if (changed_output_faces.empty())
             return true;
         const Vec3 origin = source.original_vertices[source.mesh.indices[0][0]].cast<double>();
-        double vol6 = cache.source_vol6;
+        double vol6 = cache.inc_source_vol6;
         for (size_t f : changed_output_faces) {
             vol6 -= triangle_volume6(source.original_vertices, source.mesh.indices[f], origin);
             vol6 += triangle_volume6(mesh.vertices, mesh.indices[f], origin);
@@ -1705,7 +1835,7 @@ bool valid_edited_mesh_incremental(const indexed_triangle_set &mesh, const Analy
         for (size_t fa : changed_output_faces) {
             const auto &ta = mesh.indices[fa];
             const auto box = triangle_bounds(mesh.vertices, ta);
-            AABBTreeIndirect::traverse(cache.bounds, AABBTreeIndirect::intersecting(box),
+            AABBTreeIndirect::traverse(cache.inc_bounds, AABBTreeIndirect::intersecting(box),
                 [&](const BoundsTree::Node &node) {
                     const size_t src_f = node.idx;
                     if (excluded_source_faces[src_f])
@@ -1823,20 +1953,20 @@ bool valid_edited_mesh(const indexed_triangle_set &mesh, int64_t euler, MeshVali
 
     auto &cache = *storage;
     std::unique_lock lock(cache.mutex);
-    if (cache.reference.indices.empty()) {
+    if (!cache.full_initialized) {
         BoundsTree tree;
         double vol6 = 0.;
         if (!fast_valid_mesh_full(mesh.vertices, mesh.indices, euler, &tree, &vol6))
             return false;
-        cache.reference = mesh;
-        cache.bounds = std::move(tree);
-        cache.source_vol6 = vol6;
-        cache.source_valid = true;
-        cache.initialized = true;
+        cache.full_reference = mesh;
+        cache.full_bounds = std::move(tree);
+        cache.full_vol6 = vol6;
+        cache.full_valid = true;
+        cache.full_initialized = true;
         return true;
     }
-    if (!cache.source_valid || cache.reference.vertices.size() != mesh.vertices.size() ||
-        cache.reference.indices != mesh.indices) {
+    if (!cache.full_valid || cache.full_reference.vertices.size() != mesh.vertices.size() ||
+        cache.full_reference.indices != mesh.indices) {
         lock.unlock();
         return fast_valid_mesh_full(mesh.vertices, mesh.indices, euler);
     }
@@ -1844,7 +1974,7 @@ bool valid_edited_mesh(const indexed_triangle_set &mesh, int64_t euler, MeshVali
     std::vector<char> modified(mesh.vertices.size(), false);
     bool any_modified = false;
     for (size_t i = 0; i < modified.size(); ++i)
-        if (cache.reference.vertices[i] != mesh.vertices[i]) {
+        if (cache.full_reference.vertices[i] != mesh.vertices[i]) {
             modified[i] = true;
             any_modified = true;
         }
@@ -1866,20 +1996,20 @@ bool valid_edited_mesh(const indexed_triangle_set &mesh, int64_t euler, MeshVali
         }
     }
 
-    const Vec3 origin = cache.reference.vertices[cache.reference.indices[0][0]].cast<double>();
-    double vol6 = cache.source_vol6;
+    const Vec3 origin = cache.full_reference.vertices[cache.full_reference.indices[0][0]].cast<double>();
+    double vol6 = cache.full_vol6;
     for (size_t f : changed_faces) {
-        vol6 -= triangle_volume6(cache.reference.vertices, cache.reference.indices[f], origin);
+        vol6 -= triangle_volume6(cache.full_reference.vertices, cache.full_reference.indices[f], origin);
         vol6 += triangle_volume6(mesh.vertices, mesh.indices[f], origin);
     }
     if (vol6 <= 1e-6 && !positive_signed_volume_exact(mesh.vertices, mesh.indices))
         return false;
 
-    return check_changed_faces_against_bvh(mesh, cache.bounds, cache.reference.indices, changed_faces, &excluded, nullptr);
+    return check_changed_faces_against_bvh(mesh, cache.full_bounds, cache.full_reference.indices, changed_faces, &excluded, nullptr);
 }
 
-Result finish(const Analysis &a, const std::vector<size_t> &edges, Operation operation,
-    double size, double reference_wall, const Cancelled &cancelled)
+static Result finish_once(const Analysis &a, const std::vector<size_t> &edges, Operation operation,
+    double size, double reference_wall, const Cancelled &cancelled, bool extend_bore)
 {
     const Limits limit = limits(a, edges, operation);
     if (limit.error != Error::None)
@@ -1963,7 +2093,7 @@ Result finish(const Analysis &a, const std::vector<size_t> &edges, Operation ope
             if (cancelled())
                 return {{}, Error::Cancelled};
             std::pair<size_t, size_t> profile_faces;
-            const Surface surface = make_cutter(a, id, operation, size, profile_faces);
+            const Surface surface = make_cutter(a, id, operation, size, profile_faces, extend_bore);
             ExactMesh cutter = tagged_cutter(surface, profile_faces);
             if (!valid_cutter_body(cutter, a.edges[id].outer_rim ? 0 : 2))
                 return {{}, Error::TooLarge, id};
@@ -2242,5 +2372,19 @@ Result finish(const Analysis &a, const std::vector<size_t> &edges, Operation ope
     } catch (const std::exception &) {
         return {{}, cancelled() ? Error::Cancelled : Error::BooleanFailed, active};
     }
+}
+
+Result finish(const Analysis &a, const std::vector<size_t> &edges, Operation operation,
+    double size, double reference_wall, const Cancelled &cancelled)
+{
+    Result result = finish_once(a, edges, operation, size, reference_wall, cancelled, false);
+    // Preserve the simpler, measurable two-ring band whenever possible.
+    // Retry only a failed Boolean, with the same size and all safety checks.
+    if (result.error == Error::BooleanFailed && !cancelled() &&
+        std::any_of(edges.begin(), edges.end(), [&](size_t id) {
+            return a.edges[id].kind == Kind::Rim && !a.edges[id].outer_rim;
+        }))
+        return finish_once(a, edges, operation, size, reference_wall, cancelled, true);
+    return result;
 }
 } // namespace Slic3r::MeshEdgeFinish

@@ -24,7 +24,6 @@
 namespace Slic3r {
 
 inline constexpr uint32_t kInvalidStepFaceId = UINT32_MAX;
-inline constexpr uint32_t kNoStepFace        = kInvalidStepFaceId;
 
 struct StepTopology {
     uint64_t                      mesh_topology_sig = 0;
@@ -56,6 +55,14 @@ struct StepTopology {
         const std::vector<stl_facet> &raw_facets,
         const OCCTVolumeTopology     &raw_topo,
         const indexed_triangle_set   &repaired_its);
+
+    std::vector<OCCTFaceTopology> transformed_faces(
+        const Eigen::Transform<double, 3, Eigen::Affine> &t,
+        bool                                              fix_left_handed) const;
+
+    std::shared_ptr<StepTopology> clone_with_transformed_faces(
+        const Eigen::Transform<double, 3, Eigen::Affine> &t,
+        bool                                              fix_left_handed) const;
 
     std::shared_ptr<StepTopology> transformed(
         const Eigen::Transform<double, 3, Eigen::Affine> &t,

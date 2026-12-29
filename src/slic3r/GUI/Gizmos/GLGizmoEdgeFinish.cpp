@@ -11,6 +11,7 @@
 #include "slic3r/GUI/ImGuiWrapper.hpp"
 #include "slic3r/GUI/MsgDialog.hpp"
 #include "slic3r/GUI/Plater.hpp"
+#include "slic3r/GUI/Sidebar.hpp"
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/PresetBundle.hpp"
@@ -93,12 +94,63 @@ std::optional<GLGizmoEdgeFinish::Target> GLGizmoEdgeFinish::selected_target() co
     const ModelVolume &volume = *object->volumes.front();
     if (!volume.is_model_part() || volume.is_text() || volume.is_svg())
         return std::nullopt;
-    return Target{scene.geometry_id, volume.mesh_ptr(), scene.world_matrix(), volume.id().id};
+    return Target{scene.geometry_id, volume.mesh_ptr(), volume.valid_step_topology(), scene.world_matrix(), volume.id().id};
+}
+
+GLGizmoEdgeFinish::AnalysisCacheKey GLGizmoEdgeFinish::make_cache_key(const Target &target, uint64_t topo_sig) const
+{
+    AnalysisCacheKey key;
+    key.topo_sig = topo_sig;
+    if (target.mesh) {
+        key.vertex_count = target.mesh->its.vertices.size();
+        key.facet_count  = target.mesh->its.indices.size();
+    }
+    const Eigen::Matrix3d lin = target.pose.linear();
+    const Eigen::Matrix3d gram = lin.transpose() * lin;
+    auto q = [](double v) { return std::round(v * 1e9) * 1e-9; };
+    key.linear = {
+        q(gram(0, 0)), q(gram(0, 1)), q(gram(0, 2)),
+        q(gram(1, 1)), q(gram(1, 2)), q(gram(2, 2)),
+        lin.determinant() < 0. ? -1. : 1., 0., 0.
+    };
+    key.step_topo = target.step_topology;
+    return key;
+}
+
+std::shared_ptr<const EF::Analysis> GLGizmoEdgeFinish::lookup_cached_analysis(const AnalysisCacheKey &key)
+{
+    for (auto it = m_analysis_cache.begin(); it != m_analysis_cache.end(); ++it) {
+        if (it->key == key) {
+            auto found = it->analysis;
+            if (it != m_analysis_cache.begin())
+                std::rotate(m_analysis_cache.begin(), it, it + 1);
+            return found;
+        }
+    }
+    return {};
+}
+
+void GLGizmoEdgeFinish::store_cached_analysis(const AnalysisCacheKey &key, std::shared_ptr<const EF::Analysis> analysis)
+{
+    if (!analysis)
+        return;
+    for (auto it = m_analysis_cache.begin(); it != m_analysis_cache.end(); ++it) {
+        if (it->key == key) {
+            it->analysis = std::move(analysis);
+            if (it != m_analysis_cache.begin())
+                std::rotate(m_analysis_cache.begin(), it, it + 1);
+            return;
+        }
+    }
+    if (m_analysis_cache.size() >= 8)
+        m_analysis_cache.pop_back();
+    m_analysis_cache.insert(m_analysis_cache.begin(), AnalysisCacheEntry{key, std::move(analysis)});
 }
 
 void GLGizmoEdgeFinish::invalidate_preview()
 {
-    if (m_cancel)
+    // Edge recognition belongs to the mesh, not to a particular preview or tool session.
+    if (m_cancel && !m_pending_analysis)
         m_cancel->store(true);
     ++m_preview_generation;
     m_preview = {};
@@ -120,14 +172,31 @@ void GLGizmoEdgeFinish::sync_target()
         return;
     invalidate_preview();
     m_target = std::move(next);
-    m_target_topo_sig = m_target && m_target->mesh ? ViewTransparency::topology_signature(m_target->mesh->its) : 0;
+    // A diameter edit can move vertices without changing any triangle indices.
+    m_target_topo_sig = m_target && m_target->mesh ? ViewTransparency::mesh_signature(m_target->mesh->its) : 0;
     m_bed.reset();
     m_analysis.reset();
     m_analysis_failed = false;
+    m_recognizing_rims = false;
+    m_pending_bed_reselect = false;
     m_down.reset();
     m_anchors.clear();
     m_selected.clear();
     m_hover_edge.reset();
+    if (m_target) {
+        const auto key = make_cache_key(*m_target, m_target_topo_sig);
+        if (m_pending_analysis) {
+            if (*m_pending_analysis == key)
+                m_recognizing_rims = true;
+            else
+                m_cancel->store(true);
+        }
+        if (auto cached = lookup_cached_analysis(key)) {
+            m_analysis = std::move(cached);
+            m_limits_dirty = true;
+            m_lines_dirty = true;
+        }
+    }
 }
 
 void GLGizmoEdgeFinish::on_set_state()
@@ -136,10 +205,14 @@ void GLGizmoEdgeFinish::on_set_state()
         sync_target();
     } else {
         invalidate_preview();
+        // Keep m_analysis_cache persistent across tool close/reopen so large meshes are not re-analyzed.
         m_target.reset();
         m_bed.reset();
         m_analysis.reset();
         m_analysis_failed = false;
+        m_recognizing_rims = false;
+        m_pending_bed_reselect = false;
+        m_mode = PickMode::Direct;
         m_down.reset();
         m_anchors.clear();
         m_selected.clear();
@@ -166,18 +239,68 @@ bool GLGizmoEdgeFinish::escape()
     return false;
 }
 
+void GLGizmoEdgeFinish::start_analysis(const Target &target, uint64_t signature, bool want_rims)
+{
+    m_pending_analysis = make_cache_key(target, signature);
+    m_recognizing_rims = want_rims;
+    m_cancel = std::make_shared<std::atomic_bool>(false);
+    m_worker = std::async(std::launch::async, [target, want_rims, stop = m_cancel] {
+        Work work;
+        try {
+            work.analysis = EF::analyze(target.mesh->its, target.pose.linear(), [&] { return stop->load(); },
+                true, target.step_topology.get(), want_rims);
+        } catch (const std::exception &) {
+            work.error = EF::Error::InvalidMesh;
+        }
+        return work;
+    });
+}
+
 void GLGizmoEdgeFinish::poll()
 {
     using namespace std::chrono_literals;
     sync_target();
     if (m_worker.valid() && m_worker.wait_for(0ms) == std::future_status::ready) {
         Work work = m_worker.get();
-        const bool cancelled = m_cancel->load();
+        const bool cancelled = m_cancel->load() || (m_pending_analysis &&
+            (!m_target || !(*m_pending_analysis == make_cache_key(*m_target, m_target_topo_sig))));
+        m_pending_analysis.reset();
         m_cancel.reset();
         m_preparing_apply = false;
         if (!cancelled) {
             if (work.analysis) {
-                m_analysis = std::move(work.analysis);
+                const auto old_analysis = m_analysis;
+                const auto new_analysis = std::move(work.analysis);
+                if (old_analysis && !m_selected.empty()) {
+                    std::vector<size_t> remapped;
+                    for (size_t old_id : m_selected) {
+                        if (old_id >= old_analysis->edges.size())
+                            continue;
+                        const EF::Edge &oe = old_analysis->edges[old_id];
+                        for (size_t ni = 0; ni < new_analysis->edges.size(); ++ni) {
+                            const EF::Edge &ne = new_analysis->edges[ni];
+                            if (ne.kind == oe.kind && ne.corners == oe.corners) {
+                                remapped.push_back(ni);
+                                break;
+                            }
+                        }
+                    }
+                    m_selected = std::move(remapped);
+                }
+                m_analysis = new_analysis;
+                m_recognizing_rims = false;
+                if (m_target)
+                    store_cached_analysis(make_cache_key(*m_target, m_target_topo_sig), m_analysis);
+                if (m_pending_bed_reselect && m_target) {
+                    m_pending_bed_reselect = false;
+                    m_bed = EF::analyze_bed_contact_edges(*m_analysis, m_target->pose);
+                    m_selected.clear();
+                    if (m_bed->status == EF::BedContactStatus::Ok) {
+                        m_selected = m_bed->outer_contour_edges;
+                        if (m_include_bed_rims)
+                            m_selected.insert(m_selected.end(), m_bed->inner_hole_rims.begin(), m_bed->inner_hole_rims.end());
+                    }
+                }
                 m_limits_dirty = true;
             }
             else if (work.hull) {
@@ -193,6 +316,8 @@ void GLGizmoEdgeFinish::poll()
             } else if (!m_analysis) {
                 m_analysis_failed = true;
             } else {
+                m_recognizing_rims = false;
+                m_pending_bed_reselect = false;
                 m_status = error_text(work.error);
                 if (work.error == EF::Error::TooLarge || work.error == EF::Error::Adjacent ||
                     work.error == EF::Error::Overlap || work.error == EF::Error::ProtectedFace) {
@@ -202,14 +327,30 @@ void GLGizmoEdgeFinish::poll()
             }
             m_lines_dirty = true;
             m_parent.request_extra_frame();
+        } else {
+            m_recognizing_rims = false;
+            m_pending_bed_reselect = false;
         }
     }
     if (m_target && !m_analysis && !m_analysis_failed && !m_worker.valid()) {
+        if (auto cached = lookup_cached_analysis(make_cache_key(*m_target, m_target_topo_sig))) {
+            m_analysis = std::move(cached);
+            m_limits_dirty = true;
+            m_lines_dirty = true;
+        } else {
+            const bool want_rims = (m_mode != PickMode::Straight || m_pending_bed_reselect);
+            start_analysis(*m_target, m_target_topo_sig, want_rims);
+        }
+    }
+    if (m_target && m_analysis && !m_analysis->rims_extracted && !m_worker.valid() &&
+        (m_mode != PickMode::Straight || m_pending_bed_reselect)) {
+        m_recognizing_rims = true;
+        m_pending_analysis = make_cache_key(*m_target, m_target_topo_sig);
         m_cancel = std::make_shared<std::atomic_bool>(false);
-        m_worker = std::async(std::launch::async, [target = *m_target, stop = m_cancel] {
+        m_worker = std::async(std::launch::async, [base = m_analysis, stop = m_cancel] {
             Work work;
             try {
-                work.analysis = EF::analyze(target.mesh->its, target.pose.linear(), [&] { return stop->load(); });
+                work.analysis = EF::with_rims(*base, [&] { return stop->load(); });
             } catch (const std::exception &) {
                 work.error = EF::Error::InvalidMesh;
             }
@@ -236,7 +377,8 @@ void GLGizmoEdgeFinish::start_preview()
     const uint64_t generation = m_preview_generation;
     const uint64_t topo_sig = m_target_topo_sig;
     m_worker = std::async(std::launch::async,
-        [analysis = m_analysis, edges = m_selected, operation = m_operation, size = m_size, width, target = *m_target, generation, topo_sig, stop = m_cancel] {
+        [analysis = m_analysis, edges = m_selected, operation = m_operation, size = m_size, width, target = *m_target,
+         bed_copy = m_bed, include_rims = m_include_bed_rims, generation, topo_sig, stop = m_cancel] {
         Work work;
         try {
             EF::Result result = EF::finish(*analysis, edges, operation, size, width, [&] { return stop->load(); });
@@ -247,6 +389,10 @@ void GLGizmoEdgeFinish::start_preview()
             if (result.error == EF::Error::None && !stop->load()) {
                 work.correspondence = std::make_shared<PinnedMeasure::EditCorrespondence>(
                     PinnedMeasure::EditCorrespondence::from_edge_finish(*analysis, edges, result, size));
+                work.source_facets = result.source_facets;
+                work.pending_step = MeshEditRecipe::make_edge_finish_step(
+                    0, *analysis, edges, operation, size, width,
+                    bed_copy ? &*bed_copy : nullptr, include_rims);
                 for (auto &surface : work.preview_surfaces)
                     surface.format = {GLModel::Geometry::EPrimitiveType::Triangles, GLModel::Geometry::EVertexLayout::P3N3};
                 for (size_t i = 0; i < result.mesh.indices.size(); ++i) {
@@ -321,6 +467,23 @@ void GLGizmoEdgeFinish::apply()
         if (dialog.ShowModal() != wxID_YES || !(selected_target() == target) || !m_preview.shape)
             return;
     }
+    bool delete_suppressed = false;
+    if (m_preview.pending_step && volume->edit_recipe.has_suppressed_steps()) {
+        int suppressed_cnt = 0;
+        for (const auto &s : volume->edit_recipe.steps)
+            if (s.suppressed)
+                ++suppressed_cnt;
+        const wxString qmsg = wxString::Format(
+            _L("This part has %d suppressed step(s) in the Feature Tree. Permanently delete them before applying this new edit?"),
+            suppressed_cnt) + "\n\n" +
+            _L("Yes: delete suppressed steps and apply") + "\n" +
+            _L("No: keep suppressed steps and append at end");
+        MessageDialog ask(plater, qmsg, _L("Feature Tree"), wxYES_NO | wxCANCEL | wxICON_QUESTION);
+        const int ans = ask.ShowModal();
+        if (ans == wxID_CANCEL || !(selected_target() == target) || !m_preview.shape)
+            return;
+        delete_suppressed = (ans == wxID_YES);
+    }
     Work result = std::move(m_preview);
     const std::string action = m_operation == EF::Operation::Chamfer ? _u8L("Chamfer") : _u8L("Fillet");
     close();
@@ -328,9 +491,42 @@ void GLGizmoEdgeFinish::apply()
     object = plater->model().objects[idx];
     volume = object->volumes.front();
     const uint64_t old_uid = volume->id().id;
+    const auto old_topo = volume->valid_step_topology();
     const indexed_triangle_set old_mesh = !object->pinned_measurements.empty() ? volume->mesh().its : indexed_triangle_set{};
     plater->clear_before_change_mesh(idx, _u8L("Surface painting was removed after edge finishing."));
+    if (result.pending_step) {
+        if (volume->edit_recipe.empty() || !volume->edit_recipe.has_base_snapshot()) {
+            volume->edit_recipe.source_input_file      = volume->source.input_file;
+            volume->edit_recipe.source_object_idx      = volume->source.object_idx;
+            volume->edit_recipe.source_volume_idx      = volume->source.volume_idx;
+            volume->edit_recipe.source_volume_name     = volume->name;
+            volume->edit_recipe.source_mesh_offset     = volume->source.mesh_offset;
+            volume->edit_recipe.source_in_inches       = volume->source.is_converted_from_inches;
+            volume->edit_recipe.source_in_meters       = volume->source.is_converted_from_meters;
+            volume->edit_recipe.has_step_deflections   = volume->source.has_step_deflections;
+            volume->edit_recipe.step_linear_deflection = volume->source.step_linear_deflection;
+            volume->edit_recipe.step_angle_deflection  = volume->source.step_angle_deflection;
+            if (volume->edit_recipe.empty()) {
+                volume->edit_recipe.base_mesh          = std::make_shared<const indexed_triangle_set>(volume->mesh().its);
+                volume->edit_recipe.base_step_topology = old_topo;
+                volume->edit_recipe.source_mtime_sec   = MeshEditRecipe::query_file_mtime_sec(volume->source.input_file);
+                volume->edit_recipe.source_fingerprint = MeshEditRecipe::compute_mesh_fingerprint(volume->mesh().its);
+                volume->edit_recipe.source_format      = MeshEditRecipe::detect_source_format(volume->source.input_file, old_topo != nullptr);
+            }
+        }
+        if (delete_suppressed) {
+            auto &steps = volume->edit_recipe.steps;
+            steps.erase(std::remove_if(steps.begin(), steps.end(), [](const MeshEditRecipe::Step &s) { return s.suppressed; }), steps.end());
+        }
+        result.pending_step->step_id     = volume->edit_recipe.next_step_id++;
+        result.pending_step->suppressed  = false;
+        result.pending_step->last_status = MeshEditRecipe::TargetStatus::Applied;
+        result.pending_step->last_reason.clear();
+        volume->edit_recipe.steps.push_back(std::move(*result.pending_step));
+    }
     volume->set_mesh_and_convex_hull(std::move(result.mesh), std::move(result.hull));
+    if (old_topo && result.source_facets.size() == volume->mesh().its.indices.size())
+        volume->set_step_topology(old_topo->remapped_after_edit(volume->mesh().its, result.source_facets));
     volume->discard_splittable();
     volume->set_new_unique_id();
     if (!object->pinned_measurements.empty()) {
@@ -346,13 +542,22 @@ void GLGizmoEdgeFinish::apply()
                 item.second.volume_uid = new_uid;
         }
     }
-    volume->source = ModelVolume::Source();
     if (result.dz != 0.)
         object->translate_instance(0, Vec3d(0., 0., result.dz));
     object->invalidate_bounding_box();
+    // Start on the committed mesh while the tool is closed. Bed translation
+    // does not affect the metric used to recognize edges.
+    Target next = *target;
+    next.mesh = volume->mesh_ptr();
+    next.step_topology = volume->valid_step_topology();
+    next.volume_uid = volume->id().id;
+    const uint64_t signature = ViewTransparency::mesh_signature(next.mesh->its);
+    if (!m_worker.valid() && !lookup_cached_analysis(make_cache_key(next, signature)))
+        start_analysis(next, signature, true);
     plater->changed_mesh(idx);
     wxGetApp().obj_list()->update_info_items(idx);
     wxGetApp().obj_list()->update_item_error_icon(idx, -1);
+    plater->sidebar().update_feature_tree();
 }
 
 std::vector<GLGizmoEdgeFinish::Pick> GLGizmoEdgeFinish::pick(const Vec2d &mouse) const
@@ -380,6 +585,14 @@ std::vector<GLGizmoEdgeFinish::Pick> GLGizmoEdgeFinish::pick(const Vec2d &mouse)
                 facet < m_analysis->facet_segments.size()) {
                 const auto &found = m_analysis->facet_segments[facet];
                 candidates.insert(found.begin(), found.end());
+                // A split strip may put the rim one triangle beyond every probe.
+                // Keep the same screen-distance and occlusion tests below.
+                if (facet < m_analysis->face_neighbors.size())
+                    for (int neighbor : m_analysis->face_neighbors[facet])
+                        if (neighbor >= 0 && size_t(neighbor) < m_analysis->facet_segments.size()) {
+                            const auto &nearby = m_analysis->facet_segments[neighbor];
+                            candidates.insert(nearby.begin(), nearby.end());
+                        }
             }
         }
     auto screen = [&](const Vec4d &p) -> Vec2d {
@@ -667,7 +880,7 @@ void GLGizmoEdgeFinish::on_render_input_window(float x, float y, float bottom_li
         ImGuiPureWrap::text(error_text(EF::Error::InvalidMesh));
     } else if (!m_analysis) {
         ImGuiPureWrap::text(_u8L("Finding eligible edges..."));
-    } else if (m_analysis->edges.empty()) {
+    } else if (m_analysis->edges.empty() && m_analysis->rims_extracted) {
         ImGuiPureWrap::text(_u8L("No supported straight or circular edges were found."));
     } else {
         auto mode = [&](const std::string &label, PickMode value) {
@@ -683,7 +896,11 @@ void GLGizmoEdgeFinish::on_render_input_window(float x, float y, float bottom_li
         mode(_u8L("Auto circle"), PickMode::AutoCircle); ImGui::SameLine();
         mode(_u8L("Two points"), PickMode::Straight); ImGui::SameLine();
         mode(_u8L("Three points"), PickMode::Rim);
-        if (m_mode == PickMode::AutoCircle) {
+        if (m_recognizing_rims && m_worker.valid()) {
+            ImGuiPureWrap::text(_u8L("Recognizing circular rims..."));
+        } else if (m_analysis->edges.empty() && !m_analysis->rims_extracted) {
+            ImGuiPureWrap::text(_u8L("No straight edges found. Switch to Auto circle or Three points to recognize circular rims."));
+        } else if (m_mode == PickMode::AutoCircle) {
             if (m_hover_edge) {
                 const auto &rim = m_analysis->edges[*m_hover_edge];
                 const double diameter = 2. * (m_analysis->mesh.vertices[rim.corners.front()] - rim.center).norm();
@@ -701,14 +918,17 @@ void GLGizmoEdgeFinish::on_render_input_window(float x, float y, float bottom_li
             m_selected.clear();
             m_mode = PickMode::Direct;
             m_operation = EF::Operation::Chamfer;
-            if (!m_bed) {
-                m_bed = EF::analyze_bed_contact_edges(*m_analysis, m_target->pose);
+            if (!m_bed)
                 m_size = 0.4;
-            }
-            if (m_bed->status == EF::BedContactStatus::Ok) {
-                m_selected = m_bed->outer_contour_edges;
-                if (m_include_bed_rims)
-                    m_selected.insert(m_selected.end(), m_bed->inner_hole_rims.begin(), m_bed->inner_hole_rims.end());
+            if (m_include_bed_rims && !m_analysis->rims_extracted) {
+                m_pending_bed_reselect = true;
+            } else {
+                m_bed = EF::analyze_bed_contact_edges(*m_analysis, m_target->pose);
+                if (m_bed->status == EF::BedContactStatus::Ok) {
+                    m_selected = m_bed->outer_contour_edges;
+                    if (m_include_bed_rims)
+                        m_selected.insert(m_selected.end(), m_bed->inner_hole_rims.begin(), m_bed->inner_hole_rims.end());
+                }
             }
         }
         if (m_bed) {
@@ -766,6 +986,32 @@ void GLGizmoEdgeFinish::on_render_input_window(float x, float y, float bottom_li
         if (limit.error == EF::Error::None && std::isfinite(limit.maximum)) {
             const auto text = _u8L("Preliminary limit: %.4f mm");
             ImGui::Text(text.c_str(), std::floor(std::max(0., limit.maximum) * 10000.) / 10000.);
+            const auto &edge = m_analysis->edges[limit.limiting_edge];
+            const auto ordinal = [&](size_t id) {
+                return int(std::find(m_selected.begin(), m_selected.end(), id) - m_selected.begin()) + 1;
+            };
+            if (edge.kind == EF::Kind::Rim) {
+                ImGui::Text(_u8L("Planar clearance: %.4f mm").c_str(), edge.retreat);
+                ImGui::Text(_u8L("Axial wall depth: %.4f mm").c_str(), edge.depth);
+                if (limit.other_edge)
+                    ImGui::Text(_u8L("Shared wall: edges %d and %d").c_str(),
+                                ordinal(limit.limiting_edge), ordinal(*limit.other_edge));
+                else
+                    ImGuiPureWrap::text(edge.depth - 5. * m_analysis->tolerance < edge.retreat - m_analysis->tolerance ?
+                        _u8L("Limited by wall depth") : _u8L("Limited by planar clearance"));
+            } else
+                ImGui::Text(_u8L("Limiting face setback: %.4f mm").c_str(), edge.retreat);
+            if (m_selected.size() > 1) {
+                ImGui::Text(_u8L("Limiting edge: %d").c_str(), ordinal(limit.limiting_edge));
+                ImGui::SameLine();
+                if (ImGuiPureWrap::button(_u8L("Highlight limit"))) {
+                    m_show_preview = false;
+                    m_error_edge = limit.limiting_edge;
+                    m_related_edge = limit.other_edge;
+                    m_lines_dirty = true;
+                    set_dirty();
+                }
+            }
         }
         if (check == EF::Error::TooLarge || check == EF::Error::Adjacent) {
             if (m_error_edge != limit.limiting_edge || m_related_edge != limit.other_edge) {
@@ -778,7 +1024,7 @@ void GLGizmoEdgeFinish::on_render_input_window(float x, float y, float bottom_li
             ImGuiPureWrap::text(error_text(check == EF::Error::TooLarge && limit.other_edge ? EF::Error::Overlap : check));
         if (!m_status.empty())
             ImGuiPureWrap::text(m_status);
-        if (m_worker.valid())
+        if (m_worker.valid() && !m_recognizing_rims)
             ImGuiPureWrap::text(m_cancel->load() ? _u8L("Discarding previous preview...") :
                 m_preparing_apply ? _u8L("Preparing to apply...") : _u8L("Calculating preview..."));
         if (m_preview.shape) {
@@ -793,6 +1039,16 @@ void GLGizmoEdgeFinish::on_render_input_window(float x, float y, float bottom_li
                 PinnedMeasurementsOverlay::render_preview_summary(
                     *model_obj, size_t(std::max(0, m_parent.get_selection().get_instance_idx())),
                     m_parent.section_planes(), this, use_inches, 360.f * m_imgui->get_style_scaling());
+            }
+        }
+        if (const int obj_idx = m_parent.get_selection().get_object_idx(); obj_idx >= 0) {
+            const auto *model_obj = wxGetApp().plater()->model().objects[obj_idx];
+            if (model_obj && !model_obj->volumes.empty()) {
+                const ModelVolume *vol = model_obj->volumes.front();
+                if (vol->has_valid_step_topology())
+                    ImGuiPureWrap::text(_u8L("STEP exact topology active"));
+                if (!vol->edit_recipe.empty())
+                    ImGui::Text(_u8L("Edit recipe: %d step(s) (see Feature Tree)").c_str(), int(vol->edit_recipe.steps.size()));
             }
         }
         m_imgui->disabled_begin(m_worker.valid() || check != EF::Error::None || !m_anchors.empty());

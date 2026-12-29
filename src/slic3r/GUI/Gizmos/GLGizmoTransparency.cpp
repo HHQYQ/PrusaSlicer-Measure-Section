@@ -181,9 +181,6 @@ void GLGizmoTransparency::pick_face(const Vec2d &mouse)
     auto t = target();
     if (!t)
         return;
-    const auto planes = m_parent.section_planes();
-    const auto *first_plane = planes[0].is_active() ? &planes[0] : nullptr;
-    const auto *second_plane = planes[1].is_active() ? &planes[1] : nullptr;
     const Camera &camera = wxGetApp().plater()->get_camera();
     const GLVolume *best = nullptr;
     size_t seed = 0;
@@ -209,14 +206,14 @@ void GLGizmoTransparency::pick_face(const Vec2d &mouse)
         bool translucent = false;
         if (m_through) {
             const auto picked = pick_through_transparency(*scene->mesh_raycaster, mouse, world, camera,
-                percent, first_plane, second_plane);
+                percent, nullptr, nullptr);
             if (!picked)
                 continue;
             p = picked->position;
             facet = picked->facet;
             translucent = picked->translucent;
-        } else if (!scene->mesh_raycaster->closest_hit(mouse, world, camera, p, n, first_plane, &facet,
-                    second_plane, [&](size_t i) { return percent(i) < 100; }, true)) {
+        } else if (!scene->mesh_raycaster->closest_hit(mouse, world, camera, p, n, nullptr, &facet,
+                    nullptr, [&](size_t i) { return percent(i) < 100; }, true)) {
             continue;
         }
         const double depth = (camera.get_view_matrix() * (world * p.cast<double>())).z();

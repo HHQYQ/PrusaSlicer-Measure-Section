@@ -29586,17 +29586,11 @@ msgstr "请选择一个独立零件。同源副本请先使用「设置为独立
 msgid "Finding eligible edges..."
 msgstr "正在识别可加工边…"
 
-msgid "No supported straight edges or cylindrical hole rims were found."
-msgstr "未找到支持的直棱或圆柱孔口。"
-
 msgid "No eligible edge here. Move closer to a visible edge."
 msgstr "未找到可选边，请靠近一条可见的边。"
 
 msgid "More than one edge is nearby. Rotate the view or use point selection."
 msgstr "附近有多条边。请转动视角或使用辅助选点。"
-
-msgid "Pick points on the same straight edge or hole rim."
-msgstr "请在同一条直棱或同一圈孔口上取点。"
 
 msgid "Spread the points further apart along the edge."
 msgstr "请沿同一条边分散取点。"
@@ -29684,9 +29678,6 @@ msgstr "普通测量"
 
 msgid "Circle / Fillet measurement"
 msgstr "圆/圆角测量"
-
-msgid "Pick detected circular edges"
-msgstr "选取已识别的圆边"
 
 msgid "Click a highlighted circular edge."
 msgstr "单击已高亮的圆边。"
@@ -29835,12 +29826,6 @@ msgstr "改孔径"
 msgid "Move Hole"
 msgstr "移孔"
 
-msgid "Edit Faces"
-msgstr "编辑面"
-
-msgid "Edit Holes"
-msgstr "编辑孔"
-
 msgid "Click the inner wall of a hole."
 msgstr "点击孔的内壁。"
 
@@ -29881,9 +29866,6 @@ msgstr "定位到另一侧"
 msgid "Direction in part coordinates"
 msgstr "零件坐标方向"
 
-msgid "Reference diameter"
-msgstr "基准直径"
-
 msgid "Target diameter"
 msgstr "目标直径"
 
@@ -29910,9 +29892,6 @@ msgstr "拖动可偏移面。点击「预览」检查结果网格。"
 
 msgid "Orange: editing selection"
 msgstr "橙色为正在编辑的对象"
-
-msgid "Supported perimeter chamfers follow the selected face."
-msgstr "可识别的外缘倒角会随选中面一起移动。"
 
 msgid "Reference face: pick a parallel face to set the perpendicular gap. Flush makes the faces coplanar."
 msgstr "基准面用于确定两面的法向距离。选择平行面，输入目标间距，或点「设为齐平」把目标面移到同一平面。"
@@ -30025,12 +30004,6 @@ msgstr "自动捕捉圆心"
 
 msgid "No circular edge detected. Choose Three-point circle to pick manually."
 msgstr "未检测到圆边。可切换到「三点取圆」手动选点。"
-
-msgid "Notify about project releases"
-msgstr "本项目升级提醒"
-
-msgid "Check for stable releases of this project at startup."
-msgstr "启动时检查本项目的正式版本。"
 
 msgid "Fit circle from three points"
 msgstr "三点取圆"
@@ -30229,3 +30202,220 @@ msgstr "删除已钉住标注"
 
 msgid "Clear pinned measurements"
 msgstr "清空已钉住标注"
+
+
+msgid "STEP exact topology active"
+msgstr "STEP 精确拓扑已启用"
+
+msgid "Clear recipe"
+msgstr "清空配方"
+
+msgid "Clear edit recipe"
+msgstr "清空修改配方"
+
+msgid "This part has %d recorded edit recipe step(s). Replay them on the replacement model?"
+msgstr "此零件含有 %d 步已记录的修改配方。是否在替换模型上重放？"
+
+msgid "Edit recipe replay"
+msgstr "修改配方重放"
+
+msgid "Applying this reload will clear surface painting on the following part(s):"
+msgstr "重载以下零件将清除其表面涂绘："
+
+msgid "Continue?"
+msgstr "是否继续？"
+
+msgid "Reloaded and replayed %d recipe step(s) (%d already satisfied)."
+msgstr "已重载并自动重放 %d 步修改配方（%d 步已满足，跳过重复补偿）。"
+
+msgid "Reloaded and replayed %d recipe step(s)."
+msgstr "已重载并自动重放 %d 步修改配方。"
+
+msgid "Recipe replay summary (review required):"
+msgstr "修改配方重放报告（需人工复核）："
+
+msgid "Applied"
+msgstr "已应用"
+
+msgid "Already satisfied"
+msgstr "已满足"
+
+msgid "Skipped (missing)"
+msgstr "已跳过（未找到特征）"
+
+msgid "Skipped (spec changed)"
+msgstr "已跳过（规格已变）"
+
+msgid "Skipped (ambiguous)"
+msgstr "已跳过（匹配歧义）"
+
+msgid "Blocked by dependency"
+msgstr "已阻断（前置步骤失败）"
+
+msgid "Failed (geometry)"
+msgstr "失败（几何校验未通过）"
+
+msgid "Follow perimeter chamfers"
+msgstr "外缘倒角跟随移动"
+
+msgid "Recognizing circular rims..."
+msgstr "正在识别圆边..."
+
+msgid "No straight edges found. Switch to Auto circle or Three points to recognize circular rims."
+msgstr "未找到直边。请切换到「自动识圆」或「三点取圆」以识别圆边。"
+
+msgid "Edit recipe: %d step(s) (see Feature Tree)"
+msgstr "修改配方：%d 步（可在右侧特征状态树管理）"
+
+msgid "Feature Tree"
+msgstr "特征状态树"
+
+msgid "This part has %d suppressed step(s) in the Feature Tree. Permanently delete them before applying this new edit?"
+msgstr "此零件的特征状态树中存在 %d 个已压缩步骤。是否先永久删除这些已压缩步骤，再追加本次新编辑？"
+
+msgid "Yes: delete suppressed steps and apply"
+msgstr "选择「是」：删除已压缩步骤并应用"
+
+msgid "No: keep suppressed steps and append at end"
+msgstr "选择「否」：保留已压缩步骤并追加到末尾"
+
+msgid "Rebuilding Feature Tree..."
+msgstr "正在重建特征状态树..."
+
+msgid "No edit steps yet"
+msgstr "暂无修改步骤"
+
+msgid "Suppressed"
+msgstr "已压缩"
+
+msgid "Unsuppress step"
+msgstr "解除压缩步骤"
+
+msgid "Suppress step"
+msgstr "压缩步骤"
+
+msgid "Unsuppress feature step"
+msgstr "解除压缩特征步骤"
+
+msgid "Suppress feature step"
+msgstr "压缩特征步骤"
+
+msgid "Delete step"
+msgstr "删除步骤"
+
+msgid "Delete feature step"
+msgstr "删除特征步骤"
+
+msgid "Re-apply to bed"
+msgstr "按当前贴床面重新应用"
+
+msgid "Re-apply bed finish to current face"
+msgstr "按当前贴床面重新应用倒角"
+
+msgid "Base mesh snapshot is missing; reload the source file to enable toggle."
+msgstr "缺少基线网格快照；请先重载源文件后再启用开关。"
+
+msgid "Base mesh snapshot is missing; reload the source file to delete individual steps."
+msgstr "缺少基线网格快照；请先重载源文件后再删除单步。"
+
+msgid "Fingerprint"
+msgstr "内容指纹"
+
+msgid "Base mesh"
+msgstr "基线网格"
+
+msgid "facets"
+msgstr "面"
+
+msgid "STL Alignment Confirmation"
+msgstr "STL 坐标对齐确认"
+
+msgid "Coordinate orientation difference detected while replacing %s:"
+msgstr "替换 %s 时检测到坐标系朝向差异："
+
+msgid "Original size: %.2f x %.2f x %.2f mm"
+msgstr "原模型尺寸：%.2f x %.2f x %.2f mm"
+
+msgid "Replacement size: %.2f x %.2f x %.2f mm"
+msgstr "替换模型尺寸：%.2f x %.2f x %.2f mm"
+
+msgid "Suggested alignment: %s (match confidence %d%%)"
+msgstr "建议对齐方式：%s（匹配置信度 %d%%）"
+
+msgid "Translation offset: (%+.2f, %+.2f, %+.2f) mm"
+msgstr "平移补偿：(%+.2f, %+.2f, %+.2f) mm"
+
+msgid "Note: symmetric geometry has multiple close alignment candidates; please check the result after replay."
+msgstr "提示：该对称模型存在多个相近对齐候选，重放后请检查结果。"
+
+msgid "Align the replacement STL to match the original coordinate frame before replaying the recipe (keeping current bed placement)?"
+msgstr "是否在重放配方前将替换 STL 对齐到原坐标系（同时保持当前热床摆放姿态）？"
+
+msgid "Chamfer offset: min %.4f, max %.4f %s"
+msgstr "倒角偏移范围：最小 %.4f，最大 %.4f %s"
+
+msgid "Bed %s (%.3f mm)"
+msgstr "贴床%s（%.3f mm）"
+
+msgid "%s, %d edge(s), %.3f mm"
+msgstr "%s，%d 条边，%.3f mm"
+
+msgid "Edit feature parameters"
+msgstr "编辑特征参数"
+
+msgid "Local displacement"
+msgstr "零件局部位移"
+
+msgid "Invalid feature parameter."
+msgstr "特征参数无效，请检查输入。"
+
+msgid "Rebuild failed. Original model retained."
+msgstr "重建失败，已保留原模型。"
+
+msgid "Double-click to edit parameters"
+msgstr "双击修改参数"
+
+msgid "Move the last step here to replace this failed step, including its targets and parameters?"
+msgstr "将最后一步移至此处，替换失败步骤的目标与参数？"
+
+msgid "Matches STEP cylinder"
+msgstr "与 STEP 解析圆柱一致"
+
+msgid "Picked triangle: max radial deviation %.5f mm"
+msgstr "拾取三角面顶点最大径向偏差 %.5f mm"
+
+msgid "Edit hole diameter"
+msgstr "编辑孔径"
+
+msgid "Rotation limits: %.3f to %.3f degrees"
+msgstr "旋转范围：%.3f 至 %.3f 度"
+
+msgid "Opening limits: %.4f to %.4f %s"
+msgstr "孔口轮廓限制：%.4f 至 %.4f %s"
+
+msgid "Planar clearance: %.4f mm"
+msgstr "平面余量：%.4f mm"
+
+msgid "Axial wall depth: %.4f mm"
+msgstr "轴向壁深：%.4f mm"
+
+msgid "Shared wall: edges %d and %d"
+msgstr "双端共用壁深：第 %d、%d 条边"
+
+msgid "Limited by wall depth"
+msgstr "限制来源：轴向壁深"
+
+msgid "Limited by planar clearance"
+msgstr "限制来源：平面余量"
+
+msgid "Limiting face setback: %.4f mm"
+msgstr "限制来源：支撑面退距 %.4f mm"
+
+msgid "Limiting edge: %d"
+msgstr "限制边：第 %d 条"
+
+msgid "Highlight limit"
+msgstr "高亮定位"
+
+msgid "Replaying model edits..."
+msgstr "正在重放模型编辑步骤…"

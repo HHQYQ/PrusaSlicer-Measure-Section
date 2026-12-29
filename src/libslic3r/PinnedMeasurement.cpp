@@ -35,6 +35,8 @@ constexpr const char *kReasonInvalidDatum       = "基准已失效";
 constexpr const char *kReasonOpeningChamfered   = "原孔口棱边已倒角变更";
 constexpr const char *kReasonEdgeChamfered      = "原棱边或顶点已倒角变更";
 constexpr const char *kReasonThreePointModified = "三点拟圆取样面已变更，基准已失效";
+constexpr const char *kReasonFilletModified     = "圆角表面已变更，基准已失效";
+constexpr const char *kReasonChamferModified    = "倒角表面已变更，基准已失效";
 constexpr const char *kReasonSectionChanged     = "剖切面已变更，依赖切面的基准已失效";
 constexpr const char *kReasonVolumeDeleted      = "所属几何体已删除，基准已失效";
 constexpr const char *kReasonNonUniformCircle   = "非等比缩放已使圆形基准变形，基准已失效";
@@ -512,7 +514,6 @@ bool is_world_anchor_completely_clipped(
                 return true;
             const double tol = compute_local_mesh_tolerance(*active_local_mesh);
             const Vec3d l_norm = safe_normalized(local_anchor.p2);
-            bool found_any_coplanar = false;
             for (size_t f = 0; f < active_local_mesh->indices.size(); ++f) {
                 Vec3d fn;
                 if (!triangle_normal_unit(*active_local_mesh, f, fn))
@@ -523,14 +524,13 @@ bool is_world_anchor_completely_clipped(
                 const Vec3d v0 = active_local_mesh->vertices[tri[0]].cast<double>();
                 if (std::abs((v0 - local_anchor.p1).dot(l_norm)) > 4. * tol)
                     continue;
-                found_any_coplanar = true;
                 for (int k = 0; k < 3; ++k) {
                     const Vec3d wv = world_trafo * active_local_mesh->vertices[tri[k]].cast<double>();
                     if (d_at(wv) >= -EPSILON)
                         return false;
                 }
             }
-            return !found_any_coplanar || true;
+            return true;
         }
 
         case AnchorSourceKind::SectionDependent:
@@ -1387,8 +1387,16 @@ RebindAnchorResult rebind_anchor_tier1(
             }
 
             if (had_explicit_span) {
-                res.anchor.axial_span_min = surviving_lo;
-                res.anchor.axial_span_max = surviving_hi;
+                if (surviving_lo > 0. || surviving_hi < 0.) {
+                    const double mid_shift = 0.5 * (surviving_lo + surviving_hi);
+                    const double half_span = 0.5 * (surviving_hi - surviving_lo);
+                    res.anchor.p1             = anchor.p1 + mid_shift * anchor_axis;
+                    res.anchor.axial_span_min = -half_span;
+                    res.anchor.axial_span_max = +half_span;
+                } else {
+                    res.anchor.axial_span_min = surviving_lo;
+                    res.anchor.axial_span_max = surviving_hi;
+                }
             }
             res.anchor.source_mesh_topo_sig = new_sig;
             res.ok = true;
@@ -1684,9 +1692,34 @@ RebindAnchorResult rebind_anchor_tier1(
     }
 
     case AnchorSourceKind::ThreePointCircle: {
-        // Valid ONLY if all 3 sample_pts remain on unmodified surface triangles within 2 * tol.
-        const double max_dist_sq = (2. * tol) * (2. * tol);
+        // Valid ONLY if all 3 sample_pts remain on unmodified surface triangles.
+        // For mesh-fitted arcs/circles (e.g. discrete fillets), allow baseline chord/fit residual observed on old_mesh
+        // up to a tight geometric cap while still rejecting any cut or displaced triangle.
+        const double base_tol = 2. * tol;
+        const double max_fit_res = std::max(4. * tol, std::min(0.05, 0.05 * std::max(anchor.radius, 0.)));
         for (const Vec3d &sp : anchor.sample_pts) {
+            double allow_dist = base_tol;
+            if (old_mesh && !old_mesh->indices.empty()) {
+                double d_old_sq = std::numeric_limits<double>::infinity();
+                for (const auto &otri : old_mesh->indices) {
+                    const double d2 = point_triangle_distance_sq(
+                        sp,
+                        old_mesh->vertices[otri[0]].cast<double>(),
+                        old_mesh->vertices[otri[1]].cast<double>(),
+                        old_mesh->vertices[otri[2]].cast<double>());
+                    if (d2 < d_old_sq) {
+                        d_old_sq = d2;
+                        if (d_old_sq <= base_tol * base_tol)
+                            break;
+                    }
+                }
+                const double d_old = std::sqrt(d_old_sq);
+                if (std::isfinite(d_old) && d_old <= max_fit_res)
+                    allow_dist = std::max(base_tol, d_old + base_tol);
+            }
+            const double max_dist_sq = allow_dist * allow_dist;
+            const double cut_dist_sq = max_dist_sq;
+
             if (corr.origin == EditOrigin::EdgeFinish && corr.cut_faces.size() == new_mesh.indices.size()) {
                 for (size_t f = 0; f < new_mesh.indices.size(); ++f) {
                     if (!corr.cut_faces[f])
@@ -1696,7 +1729,7 @@ RebindAnchorResult rebind_anchor_tier1(
                             sp,
                             new_mesh.vertices[tri[0]].cast<double>(),
                             new_mesh.vertices[tri[1]].cast<double>(),
-                            new_mesh.vertices[tri[2]].cast<double>()) <= max_dist_sq) {
+                            new_mesh.vertices[tri[2]].cast<double>()) <= cut_dist_sq) {
                         res.ok     = false;
                         res.reason = kReasonThreePointModified;
                         return res;
@@ -1874,7 +1907,7 @@ std::optional<LocalCircleFit> fit_local_circle_from_loop(
         const double vn = v.norm();
         if (un <= 2. * local_tol || vn <= 2. * local_tol)
             continue;
-        if (u.dot(v) > 0. && u.cross(v).norm() <= 2. * local_tol * std::max(un, vn))
+        if (u.dot(v) > 0. && u.cross(v).norm() <= 1e-4 * un * vn)
             continue;
         corners.push_back(curr);
     }
@@ -2121,15 +2154,9 @@ Tier2MeshCandidates extract_tier2_candidates(
 
             // Build vertex -> constant stage index map (-1 if conical bevel interior vertex)
             std::unordered_map<int, size_t> const_stage_of_vert;
-            if (!hole->vertex_weights.empty()) {
-                for (const auto &vw : hole->vertex_weights)
-                    if (vw.stage_a == vw.stage_b && vw.stage_a < hole->diameters.size())
-                        const_stage_of_vert[vw.vertex] = vw.stage_a;
-            } else {
-                for (size_t s = 0; s < hole->diameter_vertices.size(); ++s)
-                    for (int vid : hole->diameter_vertices[s])
-                        const_stage_of_vert[vid] = s;
-            }
+            for (const auto &vw : hole->vertex_weights)
+                if (vw.stage_a == vw.stage_b && vw.stage_a < hole->diameters.size())
+                    const_stage_of_vert[vw.vertex] = vw.stage_a;
 
             // Connected cylindrical bore bands
             std::unordered_map<int, size_t> cyl_face_stage;
@@ -2283,6 +2310,179 @@ Tier2MeshCandidates extract_tier2_candidates(
     return out;
 }
 
+struct DirectHoleMatch {
+    HoleAnchorRole role           = HoleAnchorRole::BoreStage;
+    Vec3d          center         = Vec3d::Zero();
+    Vec3d          axis           = Vec3d::UnitZ();
+    double         radius         = 0.;
+    double         axial_span_min = 0.;
+    double         axial_span_max = 0.;
+    bool           bore_exists    = false;
+};
+
+int popcount_u64(uint64_t x) noexcept
+{
+    int c = 0;
+    while (x) {
+        x &= (x - 1u);
+        ++c;
+    }
+    return c;
+}
+
+// Direct scale-invariant cylindrical bore / opening-rim detector for holes missed by MeshFaceEdit::find_all_holes
+// (e.g. cylindrical bores with a fillet at one end such as V4.STL Ø35, or chamfered/stepped bores).
+std::optional<DirectHoleMatch> detect_direct_cylindrical_hole(
+    const indexed_triangle_set &mesh,
+    const Vec3d                &query_center,
+    const Vec3d                &query_axis_raw,
+    double                      query_radius,
+    double                      local_tol,
+    bool                        check_opening_rim,
+    bool                        use_axial_window = false,
+    double                      win_lo_rel       = 0.,
+    double                      win_hi_rel       = 0.)
+{
+    if (mesh.indices.empty() || !std::isfinite(query_radius) || query_radius <= 4. * local_tol)
+        return std::nullopt;
+
+    const Vec3d axis = safe_normalized(query_axis_raw);
+    const auto [u_perp, v_perp] = make_perp_basis(axis);
+    const double pos_tol = std::max(0.05, 4. * local_tol);
+    const double r_tol   = std::max(0.02, std::max(4. * local_tol, 0.005 * query_radius));
+
+    struct BoreTriSpan {
+        double   lo   = 0.;
+        double   hi   = 0.;
+        uint64_t mask = 0;
+    };
+    std::vector<BoreTriSpan> spans;
+    for (size_t f = 0; f < mesh.indices.size(); ++f) {
+        Vec3d fn;
+        if (!triangle_normal_unit(mesh, f, fn))
+            continue;
+        if (std::abs(fn.dot(axis)) > 0.15)
+            continue;
+        const auto &tri = mesh.indices[f];
+        bool ok = true;
+        double t_lo = std::numeric_limits<double>::infinity();
+        double t_hi = -std::numeric_limits<double>::infinity();
+        Vec3d rad_sum = Vec3d::Zero();
+        for (int k = 0; k < 3; ++k) {
+            const Vec3d rel = mesh.vertices[tri[k]].cast<double>() - query_center;
+            const double h  = rel.dot(axis);
+            const Vec3d rad = rel - h * axis;
+            const double rn = rad.norm();
+            if (std::abs(rn - query_radius) > r_tol || fn.dot(rad) > -0.5 * rn) {
+                ok = false;
+                break;
+            }
+            t_lo = std::min(t_lo, h);
+            t_hi = std::max(t_hi, h);
+            rad_sum += rad;
+        }
+        if (!ok || t_hi <= t_lo)
+            continue;
+        const double ang = std::atan2(rad_sum.dot(v_perp), rad_sum.dot(u_perp));
+        int bin = int(std::floor((ang + PI) * (36.0 / (2.0 * PI))));
+        bin = std::clamp(bin, 0, 35);
+        spans.push_back({t_lo, t_hi, uint64_t(1) << bin});
+    }
+    if (spans.empty())
+        return std::nullopt;
+
+    std::sort(spans.begin(), spans.end(), [](const BoreTriSpan &a, const BoreTriSpan &b) {
+        return a.lo < b.lo;
+    });
+    std::vector<BoreTriSpan> bands;
+    for (const auto &s : spans) {
+        if (bands.empty() || s.lo > bands.back().hi + pos_tol)
+            bands.push_back(s);
+        else {
+            bands.back().hi = std::max(bands.back().hi, s.hi);
+            bands.back().mask |= s.mask;
+        }
+    }
+
+    std::vector<BoreTriSpan> matched_bands;
+    bool any_coaxial_bore = false;
+    for (const auto &b : bands) {
+        if ((b.hi - b.lo) <= 4. * local_tol || popcount_u64(b.mask) < 18)
+            continue;
+        any_coaxial_bore = true;
+        bool overlaps = false;
+        if (use_axial_window && (win_hi_rel - win_lo_rel) > 8. * local_tol)
+            overlaps = (std::min(b.hi, win_hi_rel) - std::max(b.lo, win_lo_rel)) > 4. * local_tol;
+        else
+            overlaps = (b.lo - pos_tol <= 0. && 0. <= b.hi + pos_tol);
+        if (overlaps)
+            matched_bands.push_back(b);
+    }
+
+    if (matched_bands.size() != 1) {
+        if (any_coaxial_bore) {
+            DirectHoleMatch partial;
+            partial.bore_exists = true;
+            return partial;
+        }
+        return std::nullopt;
+    }
+
+    const BoreTriSpan &band = matched_bands.front();
+    if (check_opening_rim) {
+        const bool at_lo = std::abs(band.lo) <= pos_tol && band.hi > pos_tol;
+        const bool at_hi = std::abs(band.hi) <= pos_tol && band.lo < -pos_tol;
+        if (at_lo || at_hi) {
+            const Vec3d outward = at_lo ? Vec3d(-axis) : axis;
+            uint64_t rim_mask = 0;
+            for (size_t f = 0; f < mesh.indices.size(); ++f) {
+                Vec3d fn;
+                if (!triangle_normal_unit(mesh, f, fn))
+                    continue;
+                if (fn.dot(outward) < kCos2Deg)
+                    continue;
+                const auto &tri = mesh.indices[f];
+                const Vec3d p0 = mesh.vertices[tri[0]].cast<double>();
+                if (std::abs((p0 - query_center).dot(outward)) > 4. * local_tol)
+                    continue;
+                for (int k = 0; k < 3; ++k) {
+                    const Vec3d rel = mesh.vertices[tri[k]].cast<double>() - query_center;
+                    const double h = rel.dot(outward);
+                    if (std::abs(h) > 4. * local_tol)
+                        continue;
+                    const Vec3d rad = rel - h * outward;
+                    if (std::abs(rad.norm() - query_radius) <= r_tol) {
+                        const double ang = std::atan2(rad.dot(v_perp), rad.dot(u_perp));
+                        int bin = int(std::floor((ang + PI) * (36.0 / (2.0 * PI))));
+                        rim_mask |= (uint64_t(1) << std::clamp(bin, 0, 35));
+                    }
+                }
+            }
+            if (popcount_u64(rim_mask) >= 18) {
+                DirectHoleMatch m;
+                m.role           = HoleAnchorRole::OpeningRim;
+                m.center         = query_center;
+                m.axis           = outward;
+                m.radius         = query_radius;
+                m.axial_span_min = 0.;
+                m.axial_span_max = 0.;
+                m.bore_exists    = true;
+                return m;
+            }
+        }
+    }
+
+    DirectHoleMatch m;
+    m.role           = HoleAnchorRole::BoreStage;
+    m.center         = query_center + 0.5 * (band.lo + band.hi) * axis;
+    m.axis           = axis;
+    m.radius         = query_radius;
+    m.axial_span_min = -0.5 * (band.hi - band.lo);
+    m.axial_span_max = +0.5 * (band.hi - band.lo);
+    m.bore_exists    = true;
+    return m;
+}
+
 RebindAnchorResult rebind_anchor_tier2(
     const FeatureAnchor       &anchor,
     const Tier2MeshCandidates &cands)
@@ -2319,14 +2519,12 @@ RebindAnchorResult rebind_anchor_tier2(
             if (rad_off > match_tol)
                 continue;
 
-            const Vec3d hc_signed_axis = (dot >= 0.) ? hc.axis : Vec3d(-hc.axis);
             const double c_base = hc.center.dot(anchor_axis);
             const double s0 = (dot >= 0.) ? hc.axial_span_min : -hc.axial_span_max;
             const double s1 = (dot >= 0.) ? hc.axial_span_max : -hc.axial_span_min;
             const double c_lo = c_base + std::min(s0, s1);
             const double c_hi = c_base + std::max(s0, s1);
             const double c_span = c_hi - c_lo;
-            (void)hc_signed_axis;
 
             bool axial_overlap = false;
             if (anchor.hole_role == HoleAnchorRole::BoreStage && a_span > 8. * tol && c_span > 8. * tol) {
@@ -2341,6 +2539,46 @@ RebindAnchorResult rebind_anchor_tier2(
         }
 
         if (matched.size() != 1) {
+            if (matched.empty() && cands.mesh &&
+                (anchor.hole_role == HoleAnchorRole::BoreStage || anchor.hole_role == HoleAnchorRole::OpeningRim)) {
+                const bool is_bore = (anchor.hole_role == HoleAnchorRole::BoreStage);
+                const auto direct = detect_direct_cylindrical_hole(
+                    *cands.mesh, anchor.p1, anchor_axis, anchor.radius, tol,
+                    !is_bore, is_bore,
+                    std::min(anchor.axial_span_min, anchor.axial_span_max),
+                    std::max(anchor.axial_span_min, anchor.axial_span_max));
+                if (direct && direct->radius > 0.) {
+                    if (is_bore && direct->role == HoleAnchorRole::BoreStage) {
+                        const double d_lo = (direct->center - anchor.p1).dot(anchor_axis) + direct->axial_span_min;
+                        const double d_hi = (direct->center - anchor.p1).dot(anchor_axis) + direct->axial_span_max;
+                        if (d_lo > 0. || d_hi < 0.) {
+                            res.anchor.p1             = direct->center;
+                            res.anchor.axial_span_min = direct->axial_span_min;
+                            res.anchor.axial_span_max = direct->axial_span_max;
+                        } else {
+                            res.anchor.axial_span_min = d_lo;
+                            res.anchor.axial_span_max = d_hi;
+                        }
+                        res.anchor.source_mesh_topo_sig = cands.topo_sig;
+                        res.ok                          = true;
+                        return res;
+                    }
+                    if (!is_bore && direct->role == HoleAnchorRole::OpeningRim &&
+                        direct->axis.dot(anchor_axis) >= kCos2Deg) {
+                        res.anchor.p1                   = direct->center;
+                        res.anchor.p2                   = direct->axis;
+                        res.anchor.radius               = direct->radius;
+                        res.anchor.source_mesh_topo_sig = cands.topo_sig;
+                        res.ok                          = true;
+                        return res;
+                    }
+                }
+                if (!is_bore && direct && direct->bore_exists) {
+                    res.ok     = false;
+                    res.reason = kReasonOpeningChamfered;
+                    return res;
+                }
+            }
             res.ok     = false;
             res.reason = kReasonInvalidDatum;
             return res;
@@ -2504,7 +2742,8 @@ RebindAnchorResult rebind_anchor_tier2(
             res.reason = kReasonInvalidDatum;
             return res;
         }
-        const double hit_sq = (2. * tol) * (2. * tol);
+        const double hit_tol = std::max(4. * tol, std::min(0.025, 0.05 * std::max(anchor.radius, 0.)));
+        const double hit_sq = hit_tol * hit_tol;
         for (const Vec3d &sp : anchor.sample_pts) {
             bool on_surface = false;
             for (const auto &tri : cands.mesh->indices) {
@@ -2655,16 +2894,6 @@ SectionSnapshot SectionSnapshot::from_plane_data(
     snap.planes[0] = Eigen::Vector4d(first_plane[0], first_plane[1], first_plane[2], first_plane[3]);
     snap.planes[1] = Eigen::Vector4d(second_plane[0], second_plane[1], second_plane[2], second_plane[3]);
     return snap;
-}
-
-bool SectionSnapshot::is_point_clipped(const Vec3d &world_pt, double eps) const noexcept
-{
-    if (!active || !is_plane_active(planes[0]))
-        return false;
-    const double d0 = plane_distance(planes[0], world_pt);
-    if (is_plane_active(planes[1]))
-        return d0 < -eps && plane_distance(planes[1], world_pt) < -eps;
-    return d0 < -eps;
 }
 
 bool SectionSnapshot::operator==(const SectionSnapshot &other) const noexcept
@@ -2832,78 +3061,15 @@ EditCorrespondence::EditCorrespondence(
 }
 
 EditCorrespondence::EditCorrespondence(
-    const MeshEdgeFinish::Result            &edge_result,
-    const std::vector<MeshEdgeFinish::Edge> &local_finished_edges,
-    const indexed_triangle_set              *source_local_mesh,
-    double                                   cut_size)
-{
-    origin        = EditOrigin::EdgeFinish;
-    cut_faces     = edge_result.cut_faces;
-    source_facets = edge_result.source_facets;
-    finish_size   = cut_size;
-    if (!edge_result.mesh.vertices.empty())
-        local_tolerance = compute_local_mesh_tolerance(edge_result.mesh);
-    else if (source_local_mesh && !source_local_mesh->vertices.empty())
-        local_tolerance = compute_local_mesh_tolerance(*source_local_mesh);
-
-    finished_edges.reserve(local_finished_edges.size());
-    for (const MeshEdgeFinish::Edge &e : local_finished_edges) {
-        FinishedEdgeRecord rec;
-        rec.kind           = e.kind;
-        rec.cut_size       = cut_size;
-        rec.corner_indices = e.corners;
-        for (const auto &seg : e.segments) {
-            if (seg.face >= 0)
-                rec.source_edge_facets.push_back(uint32_t(seg.face));
-            if (seg.other_face >= 0)
-                rec.source_edge_facets.push_back(uint32_t(seg.other_face));
-        }
-
-        if (e.kind == MeshEdgeFinish::Kind::Rim) {
-            rec.local_p1      = e.center;
-            rec.local_p2      = safe_normalized(e.normal);
-            rec.has_endpoints = true;
-            if (source_local_mesh && !e.corners.empty()) {
-                double r_acc = 0.;
-                size_t r_cnt = 0;
-                for (int cid : e.corners) {
-                    if (cid >= 0 && size_t(cid) < source_local_mesh->vertices.size()) {
-                        const Vec3d d = source_local_mesh->vertices[cid].cast<double>() - rec.local_p1;
-                        r_acc += (d - d.dot(rec.local_p2) * rec.local_p2).norm();
-                        ++r_cnt;
-                    }
-                }
-                if (r_cnt > 0)
-                    rec.local_radius = r_acc / double(r_cnt);
-            }
-        } else {
-            if (source_local_mesh && e.corners.size() >= 2 &&
-                e.corners[0] >= 0 && e.corners[1] >= 0 &&
-                size_t(e.corners[0]) < source_local_mesh->vertices.size() &&
-                size_t(e.corners[1]) < source_local_mesh->vertices.size()) {
-                rec.local_p1      = source_local_mesh->vertices[e.corners[0]].cast<double>();
-                rec.local_p2      = source_local_mesh->vertices[e.corners[1]].cast<double>();
-                rec.has_endpoints = true;
-            } else if ((e.side_b - e.side_a).squaredNorm() > 1e-18 && e.corners.empty()) {
-                rec.local_p1      = e.side_a;
-                rec.local_p2      = e.side_b;
-                rec.has_endpoints = true;
-            }
-        }
-        finished_edges.push_back(std::move(rec));
-    }
-}
-
-EditCorrespondence::EditCorrespondence(
     const MeshEdgeFinish::Analysis &edge_analysis,
     const std::vector<size_t>      &selected_edge_indices,
     const MeshEdgeFinish::Result   &edge_result,
     double                          cut_size)
 {
+    (void)cut_size;
     origin        = EditOrigin::EdgeFinish;
     cut_faces     = edge_result.cut_faces;
     source_facets = edge_result.source_facets;
-    finish_size   = cut_size;
     from_work     = edge_analysis.from_work;
     has_from_work = true;
     if (!edge_result.mesh.vertices.empty())
@@ -2916,30 +3082,12 @@ EditCorrespondence::EditCorrespondence(
         const MeshEdgeFinish::Edge &we = edge_analysis.edges[eid];
         FinishedEdgeRecord rec;
         rec.kind           = we.kind;
-        rec.cut_size       = cut_size;
         rec.corner_indices = we.corners;
-        for (const auto &seg : we.segments) {
-            if (seg.face >= 0)
-                rec.source_edge_facets.push_back(uint32_t(seg.face));
-            if (seg.other_face >= 0)
-                rec.source_edge_facets.push_back(uint32_t(seg.other_face));
-        }
 
         if (we.kind == MeshEdgeFinish::Kind::Rim) {
             rec.local_p1      = work_pt_to_local(edge_analysis, we.center);
             rec.local_p2      = work_normal_to_local(edge_analysis, we.normal);
             rec.has_endpoints = true;
-            double r_acc = 0.;
-            size_t r_cnt = 0;
-            for (int cid : we.corners) {
-                if (cid >= 0 && size_t(cid) < edge_analysis.original_vertices.size()) {
-                    const Vec3d d = edge_analysis.original_vertices[cid].cast<double>() - rec.local_p1;
-                    r_acc += (d - d.dot(rec.local_p2) * rec.local_p2).norm();
-                    ++r_cnt;
-                }
-            }
-            if (r_cnt > 0)
-                rec.local_radius = r_acc / double(r_cnt);
         } else if (we.corners.size() >= 2 &&
                    we.corners[0] >= 0 && we.corners[1] >= 0 &&
                    size_t(we.corners[0]) < edge_analysis.original_vertices.size() &&
@@ -2959,15 +3107,6 @@ EditCorrespondence EditCorrespondence::from_face_edit(
     return EditCorrespondence(face_result, face_analysis);
 }
 
-EditCorrespondence EditCorrespondence::from_edge_finish_local(
-    const MeshEdgeFinish::Result            &edge_result,
-    const std::vector<MeshEdgeFinish::Edge> &local_finished_edges,
-    const indexed_triangle_set              *source_local_mesh,
-    double                                   cut_size)
-{
-    return EditCorrespondence(edge_result, local_finished_edges, source_local_mesh, cut_size);
-}
-
 EditCorrespondence EditCorrespondence::from_edge_finish(
     const MeshEdgeFinish::Analysis &edge_analysis,
     const std::vector<size_t>      &selected_edge_indices,
@@ -2975,24 +3114,6 @@ EditCorrespondence EditCorrespondence::from_edge_finish(
     double                          cut_size)
 {
     return EditCorrespondence(edge_analysis, selected_edge_indices, edge_result, cut_size);
-}
-
-MeshEdgeFinish::Edge EditCorrespondence::edge_to_local(
-    const MeshEdgeFinish::Analysis &edge_analysis,
-    const MeshEdgeFinish::Edge     &work_edge)
-{
-    MeshEdgeFinish::Edge local_e = work_edge;
-    if (work_edge.kind == MeshEdgeFinish::Kind::Rim) {
-        local_e.center = work_pt_to_local(edge_analysis, work_edge.center);
-        local_e.normal = work_normal_to_local(edge_analysis, work_edge.normal);
-    } else if (work_edge.corners.size() >= 2 &&
-               work_edge.corners[0] >= 0 && work_edge.corners[1] >= 0 &&
-               size_t(work_edge.corners[0]) < edge_analysis.original_vertices.size() &&
-               size_t(work_edge.corners[1]) < edge_analysis.original_vertices.size()) {
-        local_e.side_a = edge_analysis.original_vertices[work_edge.corners[0]].cast<double>();
-        local_e.side_b = edge_analysis.original_vertices[work_edge.corners[1]].cast<double>();
-    }
-    return local_e;
 }
 
 bool PreviewSyncToken::matches_active(
@@ -3062,11 +3183,11 @@ FeatureAnchor make_plane_anchor(
     return a;
 }
 
-FeatureAnchor make_hole_anchor(
+static FeatureAnchor make_hole_anchor(
     uint64_t volume_uid, uint64_t topo_sig, HoleAnchorRole role,
     const Vec3d &local_center, const Vec3d &local_outward_axis, double local_radius,
-    double axial_span_min, double axial_span_max,
-    bool measure_center_point)
+    double axial_span_min = 0., double axial_span_max = 0.,
+    bool measure_center_point = false)
 {
     FeatureAnchor a;
     a.source_kind          = AnchorSourceKind::RecognizedHole;
@@ -3166,7 +3287,7 @@ std::optional<FeatureAnchor> classify_recognized_hole_circle_on_mesh(
     for (const HoleCandidate &hc : cands.holes) {
         if (hc.role != HoleAnchorRole::OpeningRim && hc.role != HoleAnchorRole::StepRim)
             continue;
-        if (hc.axis.dot(n) < kCos2Deg)
+        if (std::abs(hc.axis.dot(n)) < kCos2Deg)
             continue;
         const Vec3d dc = hc.center - local_circle_center;
         if ((dc - dc.dot(n) * n).norm() <= pos_tol &&
@@ -3201,6 +3322,16 @@ std::optional<FeatureAnchor> classify_recognized_hole_circle_on_mesh(
         return make_hole_anchor(volume_uid, cands.topo_sig, HoleAnchorRole::BoreStage,
                                 hc.center, hc.axis, hc.radius, hc.axial_span_min, hc.axial_span_max);
     }
+
+    // Direct cylindrical bore / rim fallback for holes not recognized by MeshFaceEdit::find_all_holes
+    // (e.g. bores with a fillet at one end, or chamfered/partial cylindrical holes).
+    if (auto direct = detect_direct_cylindrical_hole(
+            local_mesh, local_circle_center, n, local_circle_radius, cands.local_tol, true);
+        direct && direct->radius > 0.) {
+        return make_hole_anchor(volume_uid, cands.topo_sig, direct->role,
+                                direct->center, direct->axis, direct->radius,
+                                direct->axial_span_min, direct->axial_span_max);
+    }
     return std::nullopt;
 }
 
@@ -3209,6 +3340,19 @@ std::optional<FeatureAnchor> classify_recognized_hole_circle_on_mesh(
 // ============================================================================
 
 namespace {
+
+std::string format_invalid_reason_for_item(const Item &item, const std::string &raw_reason)
+{
+    if (raw_reason.empty())
+        return kReasonInvalidDatum;
+    if (raw_reason == kReasonThreePointModified) {
+        if (item.kind == Kind::CircleDiameter && item.prefer_strict_distance)
+            return kReasonFilletModified;
+        if (item.kind == Kind::Chamfer)
+            return kReasonChamferModified;
+    }
+    return raw_reason;
+}
 
 EvalStatus merge_eval_status(EvalStatus a, EvalStatus b) noexcept
 {
@@ -3317,9 +3461,6 @@ EvaluatedItem evaluate_item_impl(
     out.world_to          = committed_scalar.to;
     out.world_label       = committed_scalar.label;
     out.world_first       = c_wf1.feature;
-    out.world_second      = two_anchors ? c_wf2.feature : std::nullopt;
-    out.world_angle       = committed_scalar.angle;
-    out.circle_comparison = committed_scalar.circle_comp;
 
     const bool any_preview = (vol1->preview_mesh != nullptr) ||
                              (two_anchors && vol2->preview_mesh != nullptr);
@@ -3362,7 +3503,7 @@ EvaluatedItem evaluate_item_impl(
     if (!resolve_preview_anchor(base_a1, *vol1, prev_a1, prev_reason) ||
         (two_anchors && !resolve_preview_anchor(base_a2, *vol2, prev_a2, prev_reason))) {
         out.status        = EvalStatus::InvalidatedGeometry;
-        out.status_reason = prev_reason.empty() ? kReasonInvalidDatum : prev_reason;
+        out.status_reason = format_invalid_reason_for_item(item, prev_reason);
         out.has_preview   = false;
         out.preview_value.reset();
         out.preview_delta.reset();
@@ -3426,9 +3567,6 @@ EvaluatedItem evaluate_item_impl(
     out.world_to          = prev_scalar.to;
     out.world_label       = prev_scalar.label;
     out.world_first       = p_wf1.feature;
-    out.world_second      = two_anchors ? p_wf2.feature : std::nullopt;
-    out.world_angle       = prev_scalar.angle;
-    out.circle_comparison = prev_scalar.circle_comp;
     return out;
 }
 
@@ -3481,7 +3619,7 @@ void commit_edit_rebind(
             const RebindAnchorResult r1 = rebind_anchor_tier1(item.first, new_mesh, corr, old_mesh);
             if (!r1.ok) {
                 item.invalidated_permanently = true;
-                item.invalid_reason          = r1.reason.empty() ? kReasonInvalidDatum : r1.reason;
+                item.invalid_reason          = format_invalid_reason_for_item(item, r1.reason);
                 continue;
             }
             item.first = r1.anchor;
@@ -3492,7 +3630,7 @@ void commit_edit_rebind(
             const RebindAnchorResult r2 = rebind_anchor_tier1(item.second, new_mesh, corr, old_mesh);
             if (!r2.ok) {
                 item.invalidated_permanently = true;
-                item.invalid_reason          = r2.reason.empty() ? kReasonInvalidDatum : r2.reason;
+                item.invalid_reason          = format_invalid_reason_for_item(item, r2.reason);
                 continue;
             }
             item.second = r2.anchor;
@@ -3547,67 +3685,6 @@ void rebind_items_after_mesh_change(
 
         if (touched)
             refresh_local_committed_value(item);
-    }
-}
-
-void rebind_items_after_mesh_change(
-    std::vector<Item>                  &items,
-    const std::vector<VolumeMeshInput> &volumes)
-{
-    if (items.empty())
-        return;
-
-    std::unordered_map<uint64_t, const VolumeMeshInput *> vol_map;
-    vol_map.reserve(volumes.size());
-    for (const VolumeMeshInput &v : volumes)
-        if (v.mesh != nullptr)
-            vol_map[v.volume_uid] = &v;
-
-    std::unordered_map<uint64_t, Tier2MeshCandidates> cache;
-    const auto get_cands = [&](const VolumeMeshInput &v) -> const Tier2MeshCandidates & {
-        auto it = cache.find(v.volume_uid);
-        if (it == cache.end())
-            it = cache.emplace(v.volume_uid, extract_tier2_candidates(*v.mesh, v.linear)).first;
-        return it->second;
-    };
-
-    for (Item &item : items) {
-        if (item.invalidated_permanently)
-            continue;
-
-        const auto it1 = vol_map.find(item.first.volume_uid);
-        if (it1 == vol_map.end()) {
-            item.invalidated_permanently = true;
-            item.invalid_reason          = kReasonInvalidDatum;
-            continue;
-        }
-        const RebindAnchorResult r1 = rebind_anchor_tier2(item.first, get_cands(*it1->second));
-        if (!r1.ok) {
-            item.invalidated_permanently = true;
-            item.invalid_reason          = r1.reason.empty() ? kReasonInvalidDatum : r1.reason;
-            continue;
-        }
-
-        FeatureAnchor new_second = item.second;
-        if (item.uses_second_anchor()) {
-            const auto it2 = vol_map.find(item.second.volume_uid);
-            if (it2 == vol_map.end()) {
-                item.invalidated_permanently = true;
-                item.invalid_reason          = kReasonInvalidDatum;
-                continue;
-            }
-            const RebindAnchorResult r2 = rebind_anchor_tier2(item.second, get_cands(*it2->second));
-            if (!r2.ok) {
-                item.invalidated_permanently = true;
-                item.invalid_reason          = r2.reason.empty() ? kReasonInvalidDatum : r2.reason;
-                continue;
-            }
-            new_second = r2.anchor;
-        }
-
-        item.first  = r1.anchor;
-        item.second = new_second;
-        refresh_local_committed_value(item);
     }
 }
 

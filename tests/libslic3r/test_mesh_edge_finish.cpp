@@ -701,6 +701,43 @@ void check_combined_outer_and_rims()
         check(re_ba && re_ba->euler == a->euler, "rims+outer output is 100% re-analyzable with preserved Euler characteristic");
     }
 }
+void check_validation_cache_isolation()
+{
+    // Verify valid_edited_mesh() and valid_edited_mesh_incremental() do not collide
+    // when sharing the same MeshValidationCache instance.
+    const auto box = prism({{0.f, 0.f}, {20.f, 0.f}, {20.f, 20.f}, {0.f, 20.f}});
+    const auto other = prism({{0.f, 0.f}, {10.f, 0.f}, {10.f, 10.f}, {0.f, 10.f}});
+    const auto a = analyze(box, Eigen::Matrix3d::Identity(), never_cancel);
+    check(bool(a), "analyze box for validation cache isolation");
+
+    auto cache = make_mesh_validation_cache();
+    check(valid_edited_mesh(other, 2, cache.get()), "seed full cache with unrelated valid mesh");
+
+    indexed_triangle_set tweaked = box;
+    std::vector<size_t> changed;
+    std::vector<char> excluded(box.indices.size(), 0);
+    for (size_t vi = 0; vi < tweaked.vertices.size(); ++vi)
+        if (tweaked.vertices[vi].z() > 19.f)
+            tweaked.vertices[vi].z() += 0.5f;
+    for (size_t fi = 0; fi < tweaked.indices.size(); ++fi) {
+        const auto &t = tweaked.indices[fi];
+        if (box.vertices[t[0]].z() > 19.f || box.vertices[t[1]].z() > 19.f || box.vertices[t[2]].z() > 19.f) {
+            changed.push_back(fi);
+            excluded[fi] = 1;
+        }
+    }
+    check(valid_edited_mesh_incremental(tweaked, *a, changed, excluded, nullptr, true, cache.get()),
+          "incremental validation succeeds after full cache was seeded by another mesh");
+
+    indexed_triangle_set self_hit = box;
+    for (size_t vi = 0; vi < self_hit.vertices.size(); ++vi)
+        if (self_hit.vertices[vi].z() > 19.f)
+            self_hit.vertices[vi].z() = -5.f;
+    check(!valid_edited_mesh_incremental(self_hit, *a, changed, excluded, nullptr, true, cache.get()),
+          "incremental validation rejects inverted self-intersecting top face");
+    check(valid_edited_mesh(other, 2, cache.get()),
+          "full cache remains intact after incremental validation");
+}
 #endif
 } // namespace
 
@@ -725,12 +762,70 @@ void check_fine_small_hole_rim()
         if (e.kind == Kind::Rim && !e.outer_rim)
             ++rim_count;
     check(rim_count == 2, "recognize both top and bottom rims of fine 720-segment Ø2.5 mm hole");
+    const BedContactSelection bed = analyze_bed_contact_edges(*a, Eigen::Transform<double, 3, Eigen::Affine>::Identity());
+    check(bed.status == BedContactStatus::Ok && bed.inner_hole_rims.size() == 1,
+          "bed contact recognizes fine 720-segment Ø2.5 mm hole rim on 200x200 plate");
+}
+
+#ifndef EDGE_FINISH_GEOMETRY_ONLY
+void check_large_bore_chamfer()
+{
+    constexpr int n = 720;
+    auto mesh = plate(n, true);
+    for (int i = 0; i < 4*n; ++i) {
+        auto &p = mesh.vertices[i];
+        p.head<2>() *= i < 2*n ? 3.f : 3.5f;
+        if (p.z() > 0.f)
+            p.z() = 6.5f;
+    }
+    const auto a = analyze(mesh, Eigen::Matrix3d::Identity(), never_cancel);
+    check(a && rims(*a).size() == 2, "35 mm through bore");
+    const size_t id = rims(*a).front();
+    const auto cut = require_finish(*a, {id}, Operation::Chamfer, 2., .45);
+    check(valid_edited_mesh(cut.mesh, a->euler), "C2 on fine 35 mm rim is closed");
+    const double z = a->edges[id].normal.z() > 0. ? 5.5 : 1.;
+    check(std::abs(bore(cut.mesh, z) - bore(mesh, z) - 1.) < .001, "C2 mid-slope setback");
+    check(std::abs(bore(cut.mesh, 3.) - bore(mesh, 3.)) < .001, "C2 preserves bore below setback");
+    check_source_facets_provenance(*a, cut);
+}
+#endif
+
+void check_staggered_walls()
+{
+    for (int n : {180, 360, 720}) {
+        auto mesh = plate(n, true);
+        // Stagger the bottom tessellation so the two triangles of a wall strip
+        // can land in different planar patches despite the constant radius.
+        for (int i = 0; i < n; ++i) {
+            const double t = 2. * pi * (i + 0.33) / n;
+            mesh.vertices[3*n+i] = stl_vertex(float(5.*cos(t)), float(5.*sin(t)), 0.f);
+        }
+        const auto a = analyze(mesh, Eigen::Matrix3d::Identity(), never_cancel);
+        check(a && rims(*a).size() == 2, "staggered cylinder rims");
+        const auto ids = rims(*a);
+        for (auto op : {Operation::Chamfer, Operation::Fillet}) {
+            for (size_t id : ids)
+                check(std::abs(limits(*a, {id}, op).maximum - 6.) < 0.001, "ignore diagonal across cylinder wall");
+            check(std::abs(limits(*a, ids, op).maximum - 3.) < 0.001, "staggered paired wall depth");
+        }
+        std::vector<Eigen::Vector2f> circle;
+        for (int i = 0; i < n; ++i)
+            circle.emplace_back(mesh.vertices[2*n+i].head<2>());
+        auto boss = prism(circle);
+        for (int i = 0; i < n; ++i)
+            boss.vertices[n+i].head<2>() = mesh.vertices[3*n+i].head<2>();
+        const auto outer = analyze(boss, Eigen::Matrix3d::Identity(), never_cancel);
+        check(outer && rims(*outer).size() == 2, "staggered external cylinder");
+        for (size_t id : rims(*outer))
+            check(std::abs(outer->edges[id].depth - 20.) < 0.001, "external wall crosses staggered middle ring");
+    }
 }
 
 int main()
 {
     try {
         check_geometry();
+        check_staggered_walls();
         check_fine_small_hole_rim();
         check_bed_contact_selection();
 #ifdef EDGE_FINISH_TEST_PRINT_CONFIG
@@ -748,8 +843,10 @@ int main()
             "a complete print config provides the selected advisory width");
 #endif
 #ifndef EDGE_FINISH_GEOMETRY_ONLY
+        check_large_bore_chamfer();
         check_booleans();
         check_combined_outer_and_rims();
+        check_validation_cache_isolation();
 #endif
         std::cout << "Mesh edge finishing checks passed\n";
         return 0;

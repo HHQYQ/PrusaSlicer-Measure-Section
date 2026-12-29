@@ -278,6 +278,8 @@ set(SLIC3R_SOURCES
     PinnedMeasurement.hpp
     StepTopology.cpp
     StepTopology.hpp
+    MeshEditRecipe.cpp
+    MeshEditRecipe.hpp
     ModelProcessing.cpp
     ModelProcessing.hpp
     FileReader.cpp

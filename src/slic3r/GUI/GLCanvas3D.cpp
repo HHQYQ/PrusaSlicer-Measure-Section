@@ -58,6 +58,7 @@
 #include "slic3r/GUI/Gizmos/GLGizmoTransparency.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoMeasure.hpp"
 #include "slic3r/GUI/PinnedMeasurementsOverlay.hpp"
+#include "slic3r/GUI/Sidebar.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
 
 #if ENABLE_RETINA_GL
@@ -6677,8 +6678,118 @@ void GLCanvas3D::_render_overlays()
     if (m_model && wxGetApp().is_editor() && current_printer_technology() == ptFFF &&
         wxGetApp().plater() && wxGetApp().plater()->is_view3D_shown()) {
         const bool use_inches = wxGetApp().app_config && wxGetApp().app_config->get_bool("use_inches");
-        PinnedMeasurementsOverlay::render(*m_model, wxGetApp().plater()->get_camera(), section_planes(),
-                                          m_gizmos.get_current(), use_inches, wxGetApp().imgui()->get_style_scaling());
+        const Camera &cam = wxGetApp().plater()->get_camera();
+        const float ui_scale = wxGetApp().imgui()->get_style_scaling();
+        PinnedMeasurementsOverlay::render(*m_model, cam, section_planes(),
+                                          m_gizmos.get_current(), use_inches, ui_scale);
+
+        const RecipeHighlightState hl = get_recipe_tree_highlight();
+        if (hl.object_idx >= 0 && hl.step_id != 0 && size_t(hl.object_idx) < m_model->objects.size()) {
+            const ModelObject *hl_obj = m_model->objects[size_t(hl.object_idx)];
+            const ModelVolume *hl_vol = nullptr;
+            for (const ModelVolume *v : hl_obj->volumes) {
+                if (v->id().id == hl.volume_uid) {
+                    hl_vol = v;
+                    break;
+                }
+            }
+            const MeshEditRecipe::Step *hl_step = nullptr;
+            if (hl_vol) {
+                for (const auto &s : hl_vol->edit_recipe.steps) {
+                    if (s.step_id == hl.step_id) {
+                        hl_step = &s;
+                        break;
+                    }
+                }
+            }
+            if (hl_vol && hl_step && !hl_obj->instances.empty()) {
+                const size_t hl_inst = (hl.inst_idx >= 0 && size_t(hl.inst_idx) < hl_obj->instances.size())
+                    ? size_t(hl.inst_idx) : 0;
+                const Transform3d world_pose = hl_obj->instances[hl_inst]->get_matrix() * hl_vol->get_matrix();
+                const Matrix4d pv = cam.get_projection_matrix().matrix() * cam.get_view_matrix().matrix();
+                const auto &vp = cam.get_viewport();
+                auto project = [&](const Vec3d &wp) -> std::optional<ImVec2> {
+                    const Eigen::Vector4d clip = pv * Eigen::Vector4d(wp.x(), wp.y(), wp.z(), 1.0);
+                    if (std::abs(clip.w()) <= 1e-12 || clip.w() <= 0.0)
+                        return std::nullopt;
+                    const Vec3d ndc = clip.head<3>() / clip.w();
+                    if (ndc.z() < -1.0 || ndc.z() > 1.0)
+                        return std::nullopt;
+                    return ImVec2(float(vp[0] + (ndc.x() * 0.5 + 0.5) * vp[2]),
+                                  float(vp[1] + (1.0 - (ndc.y() * 0.5 + 0.5)) * vp[3]));
+                };
+                ImDrawList *draw = ImGui::GetBackgroundDrawList();
+                const ImU32 col_main = hl_step->suppressed ? IM_COL32(165, 172, 184, 220) : IM_COL32(255, 184, 38, 245);
+                const ImU32 col_dest = IM_COL32(38, 224, 245, 240);
+                const float lw = 2.6f * ui_scale;
+                auto draw_circle3d = [&](const Vec3d &loc_c, const Vec3d &loc_ax, double radius, ImU32 col) {
+                    const Vec3d wc = world_pose * loc_c;
+                    const Vec3d wa = (world_pose.linear() * loc_ax).normalized();
+                    const Vec3d u  = wa.unitOrthogonal();
+                    const Vec3d v  = wa.cross(u);
+                    constexpr int kSegs = 36;
+                    std::optional<ImVec2> prev;
+                    for (int k = 0; k <= kSegs; ++k) {
+                        const double ang = 2.0 * PI * double(k) / double(kSegs);
+                        const Vec3d wp = wc + radius * (std::cos(ang) * u + std::sin(ang) * v);
+                        const auto sp = project(wp);
+                        if (sp && prev)
+                            draw->AddLine(*prev, *sp, col, lw);
+                        prev = sp;
+                    }
+                };
+                if (hl_step->kind == MeshEditRecipe::StepKind::ResizeHoles ||
+                    hl_step->kind == MeshEditRecipe::StepKind::MoveHoles) {
+                    for (const auto &ht : hl_step->hole_targets) {
+                        const double r = !ht.before_diameters.empty() ? std::max(0.5, 0.5 * ht.before_diameters.front()) : 1.5;
+                        draw_circle3d(ht.local_center, ht.local_axis, r, col_main);
+                        if (hl_step->kind == MeshEditRecipe::StepKind::MoveHoles &&
+                            (ht.expected_after_center - ht.local_center).norm() > 1e-4) {
+                            draw_circle3d(ht.expected_after_center, ht.local_axis, r, col_dest);
+                            const auto p0 = project(world_pose * ht.local_center);
+                            const auto p1 = project(world_pose * ht.expected_after_center);
+                            if (p0 && p1)
+                                draw->AddLine(*p0, *p1, col_dest, lw);
+                        }
+                    }
+                } else if (hl_step->kind == MeshEditRecipe::StepKind::FaceEdit) {
+                    for (const auto &pt : hl_step->patch_targets) {
+                        const double r = std::clamp(0.25 * std::sqrt(std::max(1.0, pt.area)), 1.5, 12.0);
+                        draw_circle3d(pt.local_centroid, pt.local_normal, r, col_main);
+                        const auto p0 = project(world_pose * pt.local_centroid);
+                        const Vec3d wn = (world_pose.linear().inverse().transpose() * pt.local_normal).normalized();
+                        const auto p1 = project(world_pose * pt.local_centroid + wn * std::max(4.0, r));
+                        if (p0 && p1)
+                            draw->AddLine(*p0, *p1, col_dest, lw);
+                    }
+                } else {
+                    for (const auto &et : hl_step->edge_targets) {
+                        if (et.kind == MeshEdgeFinish::Kind::Straight) {
+                            const auto p0 = project(world_pose * et.local_p1);
+                            const auto p1 = project(world_pose * et.local_p2);
+                            if (p0 && p1)
+                                draw->AddLine(*p0, *p1, col_main, lw);
+                        } else {
+                            draw_circle3d(et.local_p1, et.local_p2, std::max(0.5, et.length_or_radius), col_main);
+                        }
+                    }
+                    if (hl_step->kind == MeshEditRecipe::StepKind::BedBottomFinish && hl_step->include_bed_outer) {
+                        const BoundingBoxf3 bb = hl_vol->mesh().transformed_bounding_box(world_pose);
+                        const double z = bb.min.z();
+                        const std::array<Vec3d, 4> c = {{
+                            Vec3d(bb.min.x(), bb.min.y(), z), Vec3d(bb.max.x(), bb.min.y(), z),
+                            Vec3d(bb.max.x(), bb.max.y(), z), Vec3d(bb.min.x(), bb.max.y(), z)
+                        }};
+                        for (int k = 0; k < 4; ++k) {
+                            const auto p0 = project(c[k]);
+                            const auto p1 = project(c[(k + 1) % 4]);
+                            if (p0 && p1)
+                                draw->AddLine(*p0, *p1, col_main, lw);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     _render_main_toolbar();

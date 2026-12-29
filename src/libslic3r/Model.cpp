@@ -1240,6 +1240,7 @@ void ModelObject::bake_xy_rotation_into_meshes(size_t instance_idx)
         model_volume->set_offset(volume_offset_correction * volume_trafo.get_offset());
         // reset the source to disable reload from disk
         model_volume->source = ModelVolume::Source();
+        model_volume->edit_recipe.clear();
     }
 
     this->invalidate_bounding_box();
@@ -1447,6 +1448,13 @@ bool ModelVolume::is_splittable() const
     return m_is_splittable == 1;
 }
 
+std::shared_ptr<const StepTopology> ModelVolume::valid_step_topology() const
+{
+    if (!m_step_topology || !m_mesh || !m_step_topology->matches_mesh(m_mesh->its))
+        return nullptr;
+    return m_step_topology;
+}
+
 void ModelVolume::center_geometry_after_creation(bool update_source_offset)
 {
     Vec3d shift = this->mesh().bounding_box().center();
@@ -1456,6 +1464,8 @@ void ModelVolume::center_geometry_after_creation(bool update_source_offset)
         	const_cast<TriangleMesh*>(m_mesh.get())->translate(-(float)shift(0), -(float)shift(1), -(float)shift(2));
         if (m_convex_hull)
 			const_cast<TriangleMesh*>(m_convex_hull.get())->translate(-(float)shift(0), -(float)shift(1), -(float)shift(2));
+        if (m_step_topology && m_mesh)
+            m_step_topology = m_step_topology->transformed(Geometry::translation_transform(-shift), false, m_mesh->its);
         translate(shift);
     }
 
@@ -1584,13 +1594,18 @@ void ModelVolume::scale_geometry_after_creation(const Vec3f& versor)
 {
 	const_cast<TriangleMesh*>(m_mesh.get())->scale(versor);
 	const_cast<TriangleMesh*>(m_convex_hull.get())->scale(versor);
+    if (m_step_topology && m_mesh)
+        m_step_topology = m_step_topology->transformed(Geometry::scale_transform(versor.cast<double>()), true, m_mesh->its);
 }
 
 void ModelVolume::transform_this_mesh(const Transform3d &mesh_trafo, bool fix_left_handed)
 {
+    std::shared_ptr<StepTopology> old_topo = m_step_topology;
 	TriangleMesh mesh = this->mesh();
 	mesh.transform(mesh_trafo, fix_left_handed);
 	this->set_mesh(std::move(mesh));
+    if (old_topo && m_mesh)
+        m_step_topology = old_topo->transformed(mesh_trafo, fix_left_handed, m_mesh->its);
     TriangleMesh convex_hull = this->get_convex_hull();
     convex_hull.transform(mesh_trafo, fix_left_handed);
     m_convex_hull = std::make_shared<TriangleMesh>(std::move(convex_hull));
@@ -1600,9 +1615,15 @@ void ModelVolume::transform_this_mesh(const Transform3d &mesh_trafo, bool fix_le
 
 void ModelVolume::transform_this_mesh(const Matrix3d &matrix, bool fix_left_handed)
 {
+    std::shared_ptr<StepTopology> old_topo = m_step_topology;
 	TriangleMesh mesh = this->mesh();
 	mesh.transform(matrix, fix_left_handed);
 	this->set_mesh(std::move(mesh));
+    if (old_topo && m_mesh) {
+        Transform3d t = Transform3d::Identity();
+        t.linear() = matrix;
+        m_step_topology = old_topo->transformed(t, fix_left_handed, m_mesh->its);
+    }
     TriangleMesh convex_hull = this->get_convex_hull();
     convex_hull.transform(matrix, fix_left_handed);
     m_convex_hull = std::make_shared<TriangleMesh>(std::move(convex_hull));

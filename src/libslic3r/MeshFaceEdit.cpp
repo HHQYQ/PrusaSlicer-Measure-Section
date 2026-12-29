@@ -1,5 +1,7 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
 #include "MeshFaceEdit.hpp"
+#include "ChamferOffsetLimits.hpp"
+#include "StepTopology.hpp"
 #include "AABBTreeIndirect.hpp"
 #include "Point.hpp"
 #include "libslic3r.h"
@@ -968,7 +970,6 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
     }
 
     std::map<int, VertexRadialWeight> weight_map;
-    std::vector<std::set<int>> stage_vert_sets(num_raw_stages);
     for (const auto &wb : bands) {
         const size_t st_lo = raw_to_sorted[wb.stage_lo];
         const size_t st_hi = raw_to_sorted[wb.stage_hi];
@@ -978,13 +979,10 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
                 const double hv = (a.mesh.vertices[vid] - ring.center).dot(axis);
                 if (st_lo == st_hi) {
                     weight_map[vid] = {vid, st_lo, st_lo, 0., sorted_radius[st_lo]};
-                    stage_vert_sets[st_lo].insert(vid);
                 } else if (std::abs(hv - wb.h_lo) <= 4. * a.tolerance) {
                     weight_map[vid] = {vid, st_lo, st_lo, 0., sorted_radius[st_lo]};
-                    stage_vert_sets[st_lo].insert(vid);
                 } else if (std::abs(hv - wb.h_hi) <= 4. * a.tolerance) {
                     weight_map[vid] = {vid, st_hi, st_hi, 0., sorted_radius[st_hi]};
-                    stage_vert_sets[st_hi].insert(vid);
                 } else {
                     const double tv = std::clamp((hv - wb.h_lo) / dh, 0., 1.);
                     const double r_ref = (1. - tv) * sorted_radius[st_lo] + tv * sorted_radius[st_hi];
@@ -999,11 +997,8 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
     hole->axis = oriented_axis;
     hole->faces = faces; // Keep the visited list for the next trace reset.
     hole->diameters.resize(num_raw_stages);
-    hole->diameter_vertices.resize(num_raw_stages);
-    for (size_t i = 0; i < num_raw_stages; ++i) {
+    for (size_t i = 0; i < num_raw_stages; ++i)
         hole->diameters[i] = order[i].diameter;
-        hole->diameter_vertices[i].assign(stage_vert_sets[i].begin(), stage_vert_sets[i].end());
-    }
     hole->vertex_weights.reserve(weight_map.size());
     for (const auto &[vid, w] : weight_map)
         hole->vertex_weights.push_back(w);
@@ -1016,6 +1011,91 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
     hole->profile.total_depth = bands.back().h_hi - bands.front().h_lo;
     hole->profile.oriented_axis = oriented_axis;
     hole->profile.segments = std::move(chosen_segments);
+
+    // Refine analytical diameters, axis, and cone semi-angles when every wall face carries matching STEP topology.
+    if (a.step_topology && !wall_faces.empty()) {
+        bool all_cad_ok = true;
+        Vec3 cad_axis = Vec3::Zero();
+        Vec3 cad_origin = Vec3::Zero();
+        bool have_cad_ref = false;
+        for (int wf : wall_faces) {
+            const OCCTFaceTopology *ft = a.step_topology->face_for_triangle(size_t(wf));
+            if (!ft || !ft->is_internal ||
+                (ft->kind != OCCTSurfaceKind::Cylinder && ft->kind != OCCTSurfaceKind::Cone)) {
+                all_cad_ok = false;
+                break;
+            }
+            const Vec3 fax(ft->axis[0], ft->axis[1], ft->axis[2]);
+            const double fax_n = fax.norm();
+            if (fax_n <= 1e-12 || std::abs((fax / fax_n).dot(oriented_axis)) < 1. - 1e-4) {
+                all_cad_ok = false;
+                break;
+            }
+            const Vec3 fu = fax / fax_n;
+            if (!have_cad_ref) {
+                cad_axis = fu.dot(oriented_axis) >= 0. ? fu : -fu;
+                cad_origin = Vec3(ft->origin[0], ft->origin[1], ft->origin[2]);
+                have_cad_ref = true;
+            } else {
+                const Vec3 d = Vec3(ft->origin[0], ft->origin[1], ft->origin[2]) - cad_origin;
+                if ((d - d.dot(cad_axis) * cad_axis).norm() > std::max(1e-3, 1e-4 * std::max(1., ft->radius))) {
+                    all_cad_ok = false;
+                    break;
+                }
+            }
+        }
+        if (all_cad_ok && have_cad_ref) {
+            hole->profile.has_exact_cad = true;
+            hole->axis = cad_axis;
+            hole->profile.oriented_axis = cad_axis;
+            hole->center = cad_origin + cad_axis * cad_axis.dot(refined_center - cad_origin);
+
+            // Refine each band's cylinder diameter & cone semi-angle from its face topology.
+            std::vector<double> cad_stage_r(num_raw_stages, 0.);
+            std::vector<size_t> cad_stage_cnt(num_raw_stages, 0);
+            for (const auto &wb : bands) {
+                if (wb.faces.empty())
+                    continue;
+                const OCCTFaceTopology *ft = a.step_topology->face_for_triangle(size_t(wb.faces.front()));
+                if (!ft)
+                    continue;
+                if (ft->kind == OCCTSurfaceKind::Cylinder && ft->radius > 0.) {
+                    cad_stage_r[wb.stage_lo] += ft->radius;
+                    ++cad_stage_cnt[wb.stage_lo];
+                    if (wb.stage_hi != wb.stage_lo) {
+                        cad_stage_r[wb.stage_hi] += ft->radius;
+                        ++cad_stage_cnt[wb.stage_hi];
+                    }
+                }
+            }
+            for (size_t s = 0; s < num_raw_stages; ++s) {
+                if (cad_stage_cnt[s] > 0)
+                    raw_radius[s] = cad_stage_r[s] / double(cad_stage_cnt[s]);
+            }
+            for (size_t i = 0; i < num_raw_stages; ++i)
+                hole->diameters[i] = 2. * raw_radius[order[i].raw_id];
+            // Rebuild segment diameters using exact CAD cylinder radii while preserving axial lengths.
+            auto refined_segs = build_segments(use_hi);
+            if (refined_segs.size() == hole->profile.segments.size()) {
+                for (size_t si = 0; si < refined_segs.size(); ++si) {
+                    if (refined_segs[si].kind == HoleSegmentKind::ConicalBevel) {
+                        // Find matching conical band's analytical semi-angle if unique.
+                        for (const auto &wb : bands) {
+                            if (wb.stage_lo == wb.stage_hi || wb.faces.empty())
+                                continue;
+                            const OCCTFaceTopology *ft = a.step_topology->face_for_triangle(size_t(wb.faces.front()));
+                            if (ft && ft->kind == OCCTSurfaceKind::Cone && ft->semi_angle > 0. &&
+                                std::abs(ft->semi_angle - refined_segs[si].semi_angle) < 0.05) {
+                                refined_segs[si].semi_angle = ft->semi_angle;
+                                break;
+                            }
+                        }
+                    }
+                }
+                hole->profile.segments = std::move(refined_segs);
+            }
+        }
+    }
     return hole;
 }
 
@@ -1398,12 +1478,10 @@ bool trim_exterior_bevel(const Analysis &data, const Request &request, std::vect
     std::vector<int> next_table(verts.size(), -1);
     Patch cap;
     cap.loops = ordered_loops(cap_edges, next_table);
-    const size_t before_cap = faces.size();
     if (cap.loops.size() != 1 || !triangulate_patch(cap, verts, normal, faces))
         return false;
     const uint32_t rep_facet = uint32_t(patch.faces.front());
     source_facets.resize(faces.size(), rep_facet);
-    (void)before_cap;
     return true;
 }
 
@@ -1451,7 +1529,7 @@ Error change_plane(const Analysis &data, const Request &r, std::vector<Vec3> &ve
     }
 
     std::map<int, Vec3> carried;
-    if (r.operation != Operation::Rotate) {
+    if (r.follow_chamfers && r.operation != Operation::Rotate) {
         const double distance = normal.dot(point - old_point);
         for (const auto &[bevel, backing] : attached_chamfers(data, selected)) {
             const Vec3 &side = a.patch_normals[backing];
@@ -1661,7 +1739,7 @@ Error change_hole(const Analysis &data, const Request &r, std::vector<Vec3> &ver
     for (size_t hi = 0; hi < targets.size(); ++hi) {
         const Hole &hole = *targets[hi];
         const size_t num_stages = hole.diameters.size();
-        if (num_stages == 0 || hole.diameter_vertices.size() != num_stages)
+        if (num_stages == 0 || hole.vertex_weights.empty())
             return Error::Selection;
 
         const Vec3 &axis = hole.axis;
@@ -1703,20 +1781,10 @@ Error change_hole(const Analysis &data, const Request &r, std::vector<Vec3> &ver
             shift = *displacement;
         }
 
-        std::vector<VertexRadialWeight> weights = hole.vertex_weights;
-        if (weights.empty()) {
-            // Fallback for synthetic Hole structs populated only via diameters/diameter_vertices.
-            std::set<int> seen;
-            for (size_t i = 0; i < num_stages; ++i)
-                for (int id : hole.diameter_vertices[i])
-                    if (seen.insert(id).second)
-                        weights.push_back({id, i, i, 0., 0.5 * hole.diameters[i]});
-        }
-
         std::set<int> planar(hole.openings.begin(), hole.openings.end());
         planar.insert(hole.planar_patches.begin(), hole.planar_patches.end());
 
-        for (const VertexRadialWeight &w : weights) {
+        for (const VertexRadialWeight &w : hole.vertex_weights) {
             if (w.vertex < 0 || size_t(w.vertex) >= verts.size() ||
                 w.stage_a >= num_stages || w.stage_b >= num_stages)
                 return Error::Selection;
@@ -2187,6 +2255,68 @@ std::optional<Vec3> offset_direction(const Analysis &data, int patch, OffsetAxis
     return direction;
 }
 
+// Project the two supporting faces onto the chamfer normal. Outward motion
+// stops at their intersection, inward motion before a support or hole is lost.
+std::optional<std::pair<double, double>> chamfer_offset_limits(const Analysis &data, int patch, OffsetAxis axis)
+{
+    const auto direction = offset_direction(data, patch, axis);
+    if (!direction || data.patches[patch].loops.size() != 1)
+        return std::nullopt;
+    const auto &a = *data.geometry;
+    const Vec3 &n = a.patch_normals[patch];
+    const Vec3 origin = point_on_patch(a, data.patches[patch]);
+    const double margin = 4. * a.tolerance;
+    std::set<int> neighbors;
+    for (const auto &edge : data.patches[patch].loops.front()) {
+        const int id = a.face_patch[edge.outside];
+        const double dot = n.dot(a.patch_normals[id]);
+        if (dot > .1 && dot < .995)
+            neighbors.insert(id);
+    }
+    std::optional<std::pair<double, double>> result;
+    for (int i : neighbors) {
+        for (int j : neighbors) {
+            if (i >= j)
+                continue;
+            const Vec3 &u = a.patch_normals[i], &v = a.patch_normals[j];
+            const double c = u.dot(v);
+            if (std::abs(c) >= .5 || std::abs(n.dot(u.cross(v))) > 1e-4)
+                continue;
+            const double x = (n.dot(u) - c * n.dot(v)) / (1. - c * c);
+            const double y = n.dot(v) - c * x;
+            if (x <= 0. || y <= 0.)
+                continue;
+            double high = x * u.dot(point_on_patch(a, data.patches[i]) - origin)
+                        + y * v.dot(point_on_patch(a, data.patches[j]) - origin);
+            double low = -std::numeric_limits<double>::infinity();
+            for (int id : {i, j}) {
+                for (const auto &loop : data.patches[id].loops) {
+                    const bool hole = signed_area(loop, a.mesh.vertices, a.patch_normals[id]) < 0.;
+                    double bound = hole ? -std::numeric_limits<double>::infinity() : 0.;
+                    for (const auto &edge : loop) {
+                        const double h = n.dot(a.mesh.vertices[edge.from] - origin);
+                        bound = hole ? std::max(bound, h) : std::min(bound, h);
+                    }
+                    low = std::max(low, bound);
+                }
+            }
+            if (low >= -margin || high <= margin)
+                continue;
+            const double scale = n.dot(*direction);
+            low = (low + margin) / scale;
+            high = (high - margin) / scale;
+            if (scale < 0.)
+                std::swap(low, high);
+            // A cap surrounded by bevels can have multiple independent
+            // support pairs. Do not constrain it as a single chamfer.
+            if (result)
+                return std::nullopt;
+            result = std::make_pair(low, high);
+        }
+    }
+    return result;
+}
+
 std::optional<Vec3> hole_displacement(const Analysis &data, const Request &r)
 {
     const Hole *target = nullptr;
@@ -2201,9 +2331,10 @@ std::optional<Vec3> hole_displacement(const Analysis &data, const Request &r)
     return hole_displacement_for(data, r, *target);
 }
 
-std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen::Matrix3d &linear, const Cancelled &cancelled)
+std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen::Matrix3d &linear, const Cancelled &cancelled,
+    const StepTopology *step_topo)
 {
-    auto geometry = MeshEdgeFinish::analyze(mesh, linear, cancelled, false);
+    auto geometry = MeshEdgeFinish::analyze(mesh, linear, cancelled, false, step_topo);
     if (!geometry || cancelled())
         return {};
     auto data = std::make_shared<Analysis>();
@@ -2237,7 +2368,50 @@ std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen:
         for (const auto &loop : loops) {
             if (signed_area(loop, geometry->mesh.vertices, axis) >= 0.)
                 continue;
-            const auto rim = circle(loop, geometry->mesh.vertices, geometry->tolerance);
+            auto rim = circle(loop, geometry->mesh.vertices, geometry->tolerance);
+            if (!rim && geometry->step_topology) {
+                // Allow coarse STEP CAD hole loops (>= 5 segments) whose wall faces are coaxial internal cylinders/cones.
+                const std::vector<int> corners = extract_loop_corners(loop, geometry->mesh.vertices, geometry->tolerance);
+                if (corners.size() >= 5) {
+                    const OCCTFaceTopology *ft0 = geometry->step_topology->face_for_triangle(size_t(loop.front().outside));
+                    if (ft0 && ft0->is_internal &&
+                        (ft0->kind == OCCTSurfaceKind::Cylinder || ft0->kind == OCCTSurfaceKind::Cone)) {
+                        const Vec3 ax0(ft0->axis[0], ft0->axis[1], ft0->axis[2]);
+                        if (ax0.norm() > 1e-12 && std::abs(ax0.normalized().dot(axis)) > 1. - 1e-4) {
+                            const Vec3 ax_u = ax0.normalized();
+                            const Vec3 orig0(ft0->origin[0], ft0->origin[1], ft0->origin[2]);
+                            const Vec3 p0 = geometry->mesh.vertices[size_t(loop.front().from)];
+                            const double t_pl = axis.dot(p0 - orig0) / axis.dot(ax_u);
+                            const Vec3 proj_c = orig0 + t_pl * ax_u;
+                            const double r_expected = ft0->kind == OCCTSurfaceKind::Cylinder
+                                ? ft0->radius
+                                : (ft0->radius + t_pl * std::tan(ft0->semi_angle));
+                            bool all_ok = r_expected > 4. * geometry->tolerance;
+                            for (const auto &be : loop) {
+                                const OCCTFaceTopology *ft = geometry->step_topology->face_for_triangle(size_t(be.outside));
+                                if (!ft || !ft->is_internal ||
+                                    (ft->kind != OCCTSurfaceKind::Cylinder && ft->kind != OCCTSurfaceKind::Cone)) {
+                                    all_ok = false;
+                                    break;
+                                }
+                                const Vec3 axi(ft->axis[0], ft->axis[1], ft->axis[2]);
+                                if (axi.norm() <= 1e-12 || std::abs(axi.normalized().dot(ax_u)) <= 1. - 1e-4) {
+                                    all_ok = false;
+                                    break;
+                                }
+                                const Vec3 pv = geometry->mesh.vertices[size_t(be.from)];
+                                const double rv = (pv - proj_c - (pv - proj_c).dot(axis) * axis).norm();
+                                if (std::abs(rv - r_expected) > std::max(4. * geometry->tolerance, 1e-3 * r_expected)) {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            if (all_ok)
+                                rim = Ring{proj_c, r_expected, uint16_t(corners.size())};
+                        }
+                    }
+                }
+            }
             if (!rim)
                 continue;
             const int wall_face = best_loop_outside_face(loop, geometry->mesh.vertices);
@@ -2440,11 +2614,9 @@ Result edit(const Analysis &data, const Request &request, const Cancelled &cance
             }
         }
         for (int patch : rebuild) {
-            const size_t before = faces.size();
             if (triangulate_patch(data.patches[patch], rounded.empty() ? verts : rounded, a.patch_normals[patch], faces)) {
                 const uint32_t rep = uint32_t(data.patches[patch].faces.front());
                 source_facets.resize(faces.size(), rep);
-                (void)before;
                 continue;
             }
             if (request.operation != Operation::Offset)

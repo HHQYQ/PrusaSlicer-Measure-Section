@@ -82,7 +82,6 @@ struct Hole {
     std::vector<int> faces;
     std::vector<int> planar_patches, openings;
     std::vector<double> diameters;
-    std::vector<std::vector<int>> diameter_vertices;
     HoleProfile profile;
     std::vector<VertexRadialWeight> vertex_weights;
 };
@@ -102,6 +101,7 @@ struct Request {
     double value = 0.; // physical millimeters, or degrees for rotation
     double feature_angle = 0.; // in-plane rotation around the feature's attachment
     bool opposite = false;
+    bool follow_chamfers = false;
     size_t diameter_index = 0;
     std::vector<double> diameter_targets;
     std::shared_ptr<const Hole> hole;
@@ -138,7 +138,8 @@ struct Result {
     std::vector<uint32_t> source_facets;
 };
 
-std::shared_ptr<Analysis> analyze(const indexed_triangle_set &, const Eigen::Matrix3d &, const Cancelled &);
+std::shared_ptr<Analysis> analyze(const indexed_triangle_set &, const Eigen::Matrix3d &, const Cancelled &,
+    const StepTopology *step_topo = nullptr);
 std::shared_ptr<Hole> find_hole(const Analysis &, int face, const Cancelled &);
 std::vector<std::shared_ptr<Hole>> find_all_holes(const Analysis &, const Cancelled &, SkippedHoleInfo *skipped = nullptr);
 std::vector<std::shared_ptr<Hole>> match_same_spec_holes(const Analysis &,

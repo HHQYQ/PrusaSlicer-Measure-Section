@@ -4,6 +4,7 @@
 #include "libslic3r/MeshEdgeFinish.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -243,6 +244,26 @@ int main(int argc, char **argv)
             // Flat bottom face (0) must still be rejected.
             require(!m.get_fillet_arc(0, Vec3d(5., 10., 0.)), "reject flat face as R0.5 fillet");
         }
+        // Interior subdivisions leave the four boundary edges unchanged.
+        {
+            auto [box, face] = make_edge_fillet_box(4, 0., false);
+            for (int f : {face, face + 1}) {
+                const auto tri = box.indices[f];
+                const int middle = int(box.vertices.size());
+                box.vertices.push_back(((box.vertices[tri[0]] + box.vertices[tri[1]] + box.vertices[tri[2]]) / 3.f).eval());
+                box.indices[f] = Vec3i(tri[0], tri[1], middle);
+                box.indices.emplace_back(tri[1], tri[2], middle);
+                box.indices.emplace_back(tri[2], tri[0], middle);
+                const int center = int(box.vertices.size());
+                box.vertices.push_back(((box.vertices[tri[0]] + box.vertices[tri[1]] + box.vertices[middle]) / 3.f).eval());
+                box.indices[f] = Vec3i(tri[0], tri[1], center);
+                box.indices.emplace_back(tri[1], middle, center);
+                box.indices.emplace_back(middle, tri[0], center);
+            }
+            Measuring m(box);
+            const auto arc = m.get_fillet_arc(face, box.vertices[box.indices[face][2]].cast<double>());
+            require(arc && std::abs(std::get<1>(arc->get_circle()) - .5) < .001, "ten-triangle R0.5 strip");
+        }
         // 2-segment bevel (3 vertices) must NOT be misclassified as a fillet.
         {
             const auto [bevel, face_idx] = make_edge_fillet_box(2, 0.0, false);
@@ -268,6 +289,541 @@ int main(int argc, char **argv)
             const Vec3d hit_pt = 0.5 * (loop[3] + loop[4]).cast<double>();
             const auto f05 = m05.get_fillet_arc(2, hit_pt);
             require(bool(f05) && std::abs(std::get<1>(f05->get_circle()) - 0.5) < 0.005, "section 3-segment R0.5 arc");
+        }
+        // High-density (725-seg) conical chamfer with split mid-ring triangles must
+        // be recognized as conical (not missed due to >512 segments or >0.3 deg step
+        // filter, and not misclassified as a straight planar chamfer).
+        {
+            const int n = 725;
+            const double r_in = 17.5, r_out = 19.5, z_lo = 0., z_hi = 2.0, z_top = 8.0, r_plate = 25.0;
+            indexed_triangle_set cone;
+            auto add_ring = [&](double r, double z, double phase = 0.) {
+                const int base = int(cone.vertices.size());
+                for (int i = 0; i < n; ++i) {
+                    const double a = 2. * PI * (i + phase) / n;
+                    cone.vertices.emplace_back(float(r * std::cos(a)), float(r * std::sin(a)), float(z));
+                }
+                return base;
+            };
+            const int b_wall_bot = add_ring(r_in, z_top);
+            const int b_in = add_ring(r_in, z_hi);
+            const int b_mid = add_ring(0.5 * (r_in + r_out), 0.5 * (z_lo + z_hi), 0.15);
+            const int b_out = add_ring(r_out, z_lo);
+            const int b_plate_top = add_ring(r_plate, z_lo);
+            const int b_plate_bot = add_ring(r_plate, z_top);
+            auto stitch = [&](int r0, int r1, bool flip) {
+                for (int i = 0; i < n; ++i) {
+                    const int j = (i + 1) % n;
+                    if (!flip) {
+                        cone.indices.emplace_back(r0 + i, r0 + j, r1 + j);
+                        cone.indices.emplace_back(r0 + i, r1 + j, r1 + i);
+                    } else {
+                        cone.indices.emplace_back(r0 + i, r1 + j, r0 + j);
+                        cone.indices.emplace_back(r0 + i, r1 + i, r1 + j);
+                    }
+                }
+            };
+            stitch(b_wall_bot, b_in, false);
+            const size_t chamfer_face_start = cone.indices.size();
+            stitch(b_in, b_mid, false);
+            stitch(b_mid, b_out, false);
+            const size_t chamfer_face_end = cone.indices.size();
+            stitch(b_out, b_plate_top, false);
+            stitch(b_plate_top, b_plate_bot, false);
+            stitch(b_plate_bot, b_wall_bot, false);
+            Measuring dense_m(cone);
+            for (size_t f : {chamfer_face_start, chamfer_face_start + 37, chamfer_face_start + n, chamfer_face_end - 1}) {
+                const auto& t = cone.indices[f];
+                const Vec3d p = (cone.vertices[t[0]] + cone.vertices[t[1]] + cone.vertices[t[2]]).cast<double>() / 3.;
+                const auto ch = dense_m.get_chamfer(f, p);
+                require(ch && ch->conical, "detect 725-seg split conical chamfer");
+                require(std::abs(ch->setback_a - 2.0) < 0.02 && std::abs(ch->setback_b - 2.0) < 0.02,
+                    "725-seg conical chamfer setbacks");
+                require(std::abs(ch->outer_radius - r_out) < 0.02 && std::abs(ch->inner_radius - r_in) < 0.02,
+                    "725-seg conical chamfer radii");
+                require(std::abs(ch->angle_a - 0.25 * PI) < 0.02, "725-seg conical chamfer angle");
+                const auto cf = dense_m.get_feature(f, p);
+                require(!cf || cf->get_type() != SurfaceFeatureType::Circle,
+                    "conical chamfer wall must not be misclassified as cylinder Circle");
+            }
+            // Cylinder wall and flat plate face must be rejected as chamfers, while the
+            // cylindrical bore wall must be recognized as an inner bore Circle by get_feature.
+            {
+                const auto& t0 = cone.indices[0];
+                const Vec3d p0 = (cone.vertices[t0[0]] + cone.vertices[t0[1]] + cone.vertices[t0[2]]).cast<double>() / 3.;
+                require(!dense_m.get_chamfer(0, p0), "reject 725-seg cylinder wall as chamfer");
+                require(!dense_m.get_fillet_arc(0, p0), "reject 725-seg cylinder wall as fillet");
+                const auto bf = dense_m.get_feature(0, p0);
+                require(bf && bf->get_type() == SurfaceFeatureType::Circle &&
+                    std::abs(std::get<1>(bf->get_circle()) - r_in) < 0.01,
+                    "725-seg cylinder wall next to conical chamfer must snap as inner bore Circle");
+            }
+            require(!dense_m.get_chamfer(chamfer_face_end + 10, cone.vertices[cone.indices[chamfer_face_end + 10][0]].cast<double>()),
+                "reject 725-seg flat face as chamfer");
+        }
+        // High-density (720-seg) revolved fillet with a split sliver triangle tilted
+        // by 0.1 deg from its parent band must recover the fillet radius via same-band
+        // neighbor fallback, and never return a partial circumferential arc radius.
+        {
+            const int az_n = 720;
+            const int pr_n = 5;
+            const double R_hole = 17.5, r_fil = 1.0;
+            indexed_triangle_set rev;
+            for (int i = 0; i < az_n; ++i) {
+                const double az = 2. * PI * i / az_n;
+                for (int j = 0; j <= pr_n; ++j) {
+                    const double t = 0.5 * PI * j / pr_n;
+                    const double rad = R_hole + r_fil * (1. - std::cos(t));
+                    const double z = r_fil * std::sin(t);
+                    rev.vertices.emplace_back(float(rad * std::cos(az)), float(rad * std::sin(az)), float(z));
+                }
+            }
+            for (int i = 0; i < az_n; ++i) {
+                const int jn = (i + 1) % az_n;
+                for (int j = 0; j < pr_n; ++j) {
+                    const int a = i * (pr_n + 1) + j;
+                    const int b = jn * (pr_n + 1) + j;
+                    rev.indices.emplace_back(a, b, b + 1);
+                    rev.indices.emplace_back(a, b + 1, a + 1);
+                }
+            }
+            // Split one outer-band quad (i=50, j=4) with a tiny slightly-tilted sliver triangle.
+            const int split_face = 2 * pr_n * 50 + 2 * 4;
+            const Vec3i st = rev.indices[split_face];
+            const Vec3f va = rev.vertices[st[0]], vb = rev.vertices[st[1]], vc = rev.vertices[st[2]];
+            const Vec3f n_hat = (vb - va).cross(vc - va).normalized();
+            const int v_sliv = int(rev.vertices.size());
+            rev.vertices.push_back((0.5f * (va + vb) + 0.0003f * n_hat).eval());
+            rev.indices[split_face] = Vec3i(st[0], v_sliv, st[2]);
+            rev.indices.emplace_back(v_sliv, st[1], st[2]);
+            const int sliver_face = int(rev.indices.size()) - 1;
+            Measuring rev_m(rev, true);
+            for (int f : {0, 4, 2 * pr_n * 100 + 2, 2 * pr_n * 400 + 6, sliver_face}) {
+                const auto& t = rev.indices[f];
+                const Vec3d p = (rev.vertices[t[0]] + rev.vertices[t[1]] + rev.vertices[t[2]]).cast<double>() / 3.;
+                const auto feat = rev_m.get_feature(f, p);
+                require(!feat || feat->get_type() != SurfaceFeatureType::Circle,
+                    "720-seg revolved fillet must not be hijacked as Circle by get_feature");
+                const auto arc = rev_m.get_fillet_arc(f, p);
+                require(arc && std::abs(std::get<1>(arc->get_circle()) - r_fil) < 0.005,
+                    "720-seg revolved fillet must return profile radius, not circumference");
+                require(!rev_m.get_chamfer(f, p), "720-seg revolved fillet must not be detected as chamfer");
+            }
+        }
+        // End-to-end 725-seg high-density hole fillet machining with tangent rim edge
+        // (mirrors the V4 R0.5/R1/R2 BooleanFailed edge case) must succeed and remeasure accurately.
+        {
+            namespace EF = Slic3r::MeshEdgeFinish;
+            const int n = 725;
+            const double r_in = 17.5, r_out = 25.0, h = 6.5;
+            indexed_triangle_set plate;
+            auto add_ring = [&](double r, double z) {
+                const int base = int(plate.vertices.size());
+                for (int i = 0; i < n; ++i) {
+                    const double a = 2. * PI * i / n;
+                    plate.vertices.emplace_back(float(r * std::cos(a)), float(r * std::sin(a)), float(z));
+                }
+                return base;
+            };
+            const int it = add_ring(r_in, h), ib = add_ring(r_in, 0.), ot = add_ring(r_out, h), ob = add_ring(r_out, 0.);
+            for (int i = 0; i < n; ++i) {
+                const int j = (i + 1) % n;
+                plate.indices.emplace_back(it + i, ot + i, ot + j);
+                plate.indices.emplace_back(it + i, ot + j, it + j);
+                plate.indices.emplace_back(ib + i, ib + j, ob + j);
+                plate.indices.emplace_back(ib + i, ob + j, ob + i);
+                plate.indices.emplace_back(it + i, it + j, ib + j);
+                plate.indices.emplace_back(it + i, ib + j, ib + i);
+                plate.indices.emplace_back(ot + i, ob + j, ot + j);
+                plate.indices.emplace_back(ot + i, ob + i, ob + j);
+            }
+            const auto run = [] { return false; };
+            auto shape = EF::analyze(plate, Eigen::Matrix3d::Identity(), run);
+            require(bool(shape), "analyze 725-seg fillet plate");
+            size_t top_rim = size_t(-1);
+            for (size_t i = 0; i < shape->edges.size(); ++i)
+                if (shape->edges[i].kind == EF::Kind::Rim && !shape->edges[i].outer_rim && shape->edges[i].normal.z() > 0.99)
+                    top_rim = i;
+            require(top_rim != size_t(-1), "find 725-seg top inner rim");
+            for (double r : {0.5, 1.0, 2.0}) {
+                const auto res = EF::finish(*shape, {top_rim}, EF::Operation::Fillet, r, 0., run);
+                require(res.error == EF::Error::None, "725-seg inner bore fillet R0.5/R1/R2 must succeed");
+                for (const Vec3d& shift : std::array<Vec3d, 2>{Vec3d::Zero(), Vec3d(100.0, 100.0, 0.5)}) {
+                    indexed_triangle_set shifted = res.mesh;
+                    for (auto& v : shifted.vertices)
+                        v += shift.cast<float>();
+                    Measuring m(shifted);
+                    const double z_top = h + shift.z();
+                    const double z_bot = shift.z();
+                    const double z_seam = z_top - r;
+                    size_t checked = 0;
+                    for (size_t f = 0; f < res.cut_faces.size() && checked < 64; f += 97) {
+                        if (!res.cut_faces[f]) continue;
+                        const auto& t = shifted.indices[f];
+                        const Vec3d p = (shifted.vertices[t[0]] + shifted.vertices[t[1]] + shifted.vertices[t[2]]).cast<double>() / 3.;
+                        const auto feat = m.get_feature(f, p);
+                        require(!feat || feat->get_type() != SurfaceFeatureType::Circle,
+                            "725-seg machined fillet face must not be hijacked as Circle by get_feature");
+                        const auto arc = m.get_fillet_arc(f, p);
+                        require(arc && std::abs(std::get<1>(arc->get_circle()) - r) < 0.01,
+                            "725-seg machined fillet must remeasure to exact radius");
+                        require(!m.get_chamfer(f, p), "725-seg machined fillet must not be detected as chamfer");
+                        ++checked;
+                    }
+                    require(checked >= 16, "sampled enough 725-seg machined fillet faces");
+                    // 1) Top flat face near the outer rim (r_in + r) must snap to the full outer rim Circle.
+                    size_t top_flat_face = size_t(-1);
+                    Vec3d rim_probe = Vec3d::Zero();
+                    for (size_t f = 0; f < shifted.indices.size(); ++f) {
+                        if (res.cut_faces[f]) continue;
+                        const auto& t = shifted.indices[f];
+                        const Vec3d p0 = shifted.vertices[t[0]].cast<double>();
+                        const Vec3d p1 = shifted.vertices[t[1]].cast<double>();
+                        const Vec3d p2 = shifted.vertices[t[2]].cast<double>();
+                        if (std::abs(p0.z() - z_top) > 1e-3 || std::abs(p1.z() - z_top) > 1e-3 || std::abs(p2.z() - z_top) > 1e-3)
+                            continue;
+                        for (const Vec3d& pv : {p0, p1, p2}) {
+                            if (std::abs((pv.head<2>() - shift.head<2>()).norm() - (r_in + r)) < 0.05) {
+                                top_flat_face = f;
+                                rim_probe = pv;
+                                break;
+                            }
+                        }
+                        if (top_flat_face != size_t(-1))
+                            break;
+                    }
+                    require(top_flat_face != size_t(-1), "locate top flat face touching filleted outer rim");
+                    const auto rim_feat = m.get_feature(top_flat_face, rim_probe);
+                    require(rim_feat && rim_feat->get_type() == SurfaceFeatureType::Circle &&
+                        std::abs(std::get<1>(rim_feat->get_circle()) - (r_in + r)) < 0.02 &&
+                        std::abs(std::get<0>(rim_feat->get_circle()).z() - z_top) < 0.01,
+                        "top flat face outer rim after fillet must snap as full Circle");
+                    // 2) Inner cylindrical bore wall must snap to exact inner bore Circle (r_in)
+                    //    with deterministic endpoint Z snapping (upper tangent seam vs bottom rim),
+                    //    and must not be detected as fillet or chamfer.
+                    size_t bore_checked = 0;
+                    for (size_t f = 0; f < shifted.indices.size() && bore_checked < 16; f += 31) {
+                        if (res.cut_faces[f]) continue;
+                        const auto& t = shifted.indices[f];
+                        const Vec3d p0 = shifted.vertices[t[0]].cast<double>();
+                        const Vec3d p1 = shifted.vertices[t[1]].cast<double>();
+                        const Vec3d p2 = shifted.vertices[t[2]].cast<double>();
+                        const Vec3d fn = (p1 - p0).cross(p2 - p0);
+                        if (fn.norm() < 1e-9 || std::abs(fn.normalized().z()) > 0.02)
+                            continue;
+                        const Vec3d pc = (p0 + p1 + p2) / 3.;
+                        if (std::abs((pc.head<2>() - shift.head<2>()).norm() - r_in) > 0.05)
+                            continue;
+                        const Vec3d p_upper(pc.x(), pc.y(), z_seam - 0.1);
+                        const Vec3d p_lower(pc.x(), pc.y(), z_bot + 0.1);
+                        const auto bore_hi = m.get_feature(f, p_upper);
+                        const auto bore_lo = m.get_feature(f, p_lower);
+                        require(bore_hi && bore_hi->get_type() == SurfaceFeatureType::Circle,
+                            "725-seg inner bore upper half must snap as Circle");
+                        require(bore_lo && bore_lo->get_type() == SurfaceFeatureType::Circle,
+                            "725-seg inner bore lower half must snap as Circle");
+                        const auto [c_hi, r_hi, n_hi] = bore_hi->get_circle();
+                        const auto [c_lo, r_lo, n_lo] = bore_lo->get_circle();
+                        require(std::abs(r_hi - r_in) < 0.01 && std::abs(c_hi.z() - z_seam) < 0.01 && n_hi.z() > 0.999,
+                            "725-seg inner bore upper pick must snap deterministically to upper tangent seam");
+                        require(std::abs(r_lo - r_in) < 0.01 && std::abs(c_lo.z() - z_bot) < 0.01 && n_lo.z() < -0.999,
+                            "725-seg inner bore lower pick must snap deterministically to bottom rim");
+                        require(!m.get_fillet_arc(f, pc), "725-seg inner bore wall must not be detected as fillet");
+                        require(!m.get_chamfer(f, pc), "725-seg inner bore wall must not be detected as chamfer");
+                        ++bore_checked;
+                    }
+                    require(bore_checked >= 8, "sampled enough 725-seg inner bore wall faces");
+                }
+            }
+            // Negative check: a D-hole (flat chord > 30 deg) on a flat face must NOT snap as a full Circle.
+            {
+                indexed_triangle_set dplate;
+                std::vector<Vec3f> dloop;
+                const int dn = 36;
+                for (int i = 0; i < dn; ++i) {
+                    const double a = 2. * PI * i / dn;
+                    if (std::cos(a) > 0.7) continue; // cut flat D-chord (~90 deg span)
+                    dloop.emplace_back(float(10. * std::cos(a)), float(10. * std::sin(a)), 0.f);
+                }
+                dplate.vertices = dloop;
+                for (int i = 1; i + 1 < int(dloop.size()); ++i)
+                    dplate.indices.emplace_back(0, i, i + 1);
+                Measuring dm(dplate, true);
+                const auto& df = dm.get_plane_features(0);
+                bool any_full_circle_r10 = false;
+                for (const auto& feat : df)
+                    if (feat.get_type() == SurfaceFeatureType::Circle && std::abs(std::get<1>(feat.get_circle()) - 10.) < 0.1)
+                        any_full_circle_r10 = true;
+                // Note: the 270-deg arc portion of a D-hole MAY be detected as a partial circular arc,
+                // so check that the flat chord itself is still an Edge (not swallowed by whole-border circle).
+                bool has_flat_edge = false;
+                for (const auto& feat : df)
+                    if (feat.get_type() == SurfaceFeatureType::Edge) {
+                        const auto& [ea, eb] = feat.get_edge();
+                        if ((eb - ea).norm() > 10.) has_flat_edge = true;
+                    }
+                require(has_flat_edge, "D-hole flat chord must remain an Edge, not swallowed into full Circle");
+            }
+        }
+        // Coarse 3-segment revolved fillet (15/45/75 deg) middle band must not be misclassified as conical chamfer.
+        {
+            const int az_n = 64, pr_n = 3;
+            const double R_hole = 10.0, r_fil = 0.5;
+            indexed_triangle_set rev3;
+            for (int i = 0; i < az_n; ++i) {
+                const double az = 2. * PI * i / az_n;
+                for (int j = 0; j <= pr_n; ++j) {
+                    const double t = 0.5 * PI * j / pr_n;
+                    const double rad = R_hole + r_fil * (1. - std::cos(t));
+                    const double z = r_fil * std::sin(t);
+                    rev3.vertices.emplace_back(float(rad * std::cos(az)), float(rad * std::sin(az)), float(z));
+                }
+            }
+            for (int i = 0; i < az_n; ++i) {
+                const int jn = (i + 1) % az_n;
+                for (int j = 0; j < pr_n; ++j) {
+                    const int a = i * (pr_n + 1) + j;
+                    const int b = jn * (pr_n + 1) + j;
+                    rev3.indices.emplace_back(a, b, b + 1);
+                    rev3.indices.emplace_back(a, b + 1, a + 1);
+                }
+            }
+            Measuring rev3_m(rev3, true);
+            const int mid_f = 2; // j=1 middle 45-degree band
+            require(!rev3_m.get_chamfer(mid_f, rev3.vertices[rev3.indices[mid_f][0]].cast<double>()),
+                "reject 3-segment revolved fillet middle band as conical chamfer");
+            const auto& mt = rev3.indices[mid_f];
+            const Vec3d mp = (rev3.vertices[mt[0]] + rev3.vertices[mt[1]] + rev3.vertices[mt[2]]).cast<double>() / 3.;
+            const auto mf = rev3_m.get_feature(mid_f, mp);
+            require(!mf || mf->get_type() != SurfaceFeatureType::Circle,
+                "reject 3-segment revolved fillet middle band as cylinder Circle");
+        }
+        // Normal-density (48-seg) filleted hole R0.5/R1/R2 + thin-wall R0.5 + large-plate fine Ø2.5 hole +
+        // external boss + sectioned 180-deg bore + negative rejections (flat, 3D D-hole, 2-seg bevel,
+        // coarse <24-seg holes, non-uniformly scaled elliptical cylinder).
+        {
+            namespace EF = Slic3r::MeshEdgeFinish;
+            auto make_ring_plate = [](int n, double r_in, double r_out, double h_z, double sx = 1.0, double sy = 1.0) {
+                indexed_triangle_set plate;
+                auto add_ring = [&](double r, double z) {
+                    const int base = int(plate.vertices.size());
+                    for (int i = 0; i < n; ++i) {
+                        const double a = 2. * PI * i / n;
+                        plate.vertices.emplace_back(float(sx * r * std::cos(a)), float(sy * r * std::sin(a)), float(z));
+                    }
+                    return base;
+                };
+                const int it = add_ring(r_in, h_z), ib = add_ring(r_in, 0.), ot = add_ring(r_out, h_z), ob = add_ring(r_out, 0.);
+                for (int i = 0; i < n; ++i) {
+                    const int j = (i + 1) % n;
+                    plate.indices.emplace_back(it + i, ot + i, ot + j);
+                    plate.indices.emplace_back(it + i, ot + j, it + j);
+                    plate.indices.emplace_back(ib + i, ib + j, ob + j);
+                    plate.indices.emplace_back(ib + i, ob + j, ob + i);
+                    plate.indices.emplace_back(it + i, it + j, ib + j);
+                    plate.indices.emplace_back(it + i, ib + j, ib + i);
+                    plate.indices.emplace_back(ot + i, ob + j, ot + j);
+                    plate.indices.emplace_back(ot + i, ob + i, ob + j);
+                }
+                return plate;
+            };
+            const auto run = [] { return false; };
+            // 1) Normal-density 48-seg Ø10 hole with R0.5/R1/R2 fillets: outer rim, fillet arc, inner bore.
+            {
+                const double r_in = 5.0, r_out = 14.0, h_z = 8.0;
+                const auto plate = make_ring_plate(48, r_in, r_out, h_z);
+                auto shape = EF::analyze(plate, Eigen::Matrix3d::Identity(), run);
+                require(bool(shape), "analyze 48-seg fillet plate");
+                size_t top_rim = size_t(-1);
+                for (size_t i = 0; i < shape->edges.size(); ++i)
+                    if (shape->edges[i].kind == EF::Kind::Rim && !shape->edges[i].outer_rim && shape->edges[i].normal.z() > 0.99)
+                        top_rim = i;
+                require(top_rim != size_t(-1), "find 48-seg top inner rim");
+                for (double r : {0.5, 1.0, 2.0}) {
+                    const auto res = EF::finish(*shape, {top_rim}, EF::Operation::Fillet, r, 0., run);
+                    require(res.error == EF::Error::None, "48-seg fillet R0.5/R1/R2 must succeed");
+                    Measuring m(res.mesh);
+                    size_t fillet_hits = 0, bore_hits = 0, outer_hits = 0;
+                    for (size_t f = 0; f < res.mesh.indices.size(); ++f) {
+                        const auto& t = res.mesh.indices[f];
+                        const Vec3d p0 = res.mesh.vertices[t[0]].cast<double>();
+                        const Vec3d p1 = res.mesh.vertices[t[1]].cast<double>();
+                        const Vec3d p2 = res.mesh.vertices[t[2]].cast<double>();
+                        const Vec3d pc = (p0 + p1 + p2) / 3.;
+                        if (res.cut_faces[f]) {
+                            const auto feat = m.get_feature(f, pc);
+                            require(!feat || feat->get_type() != SurfaceFeatureType::Circle,
+                                "48-seg fillet face must not be hijacked as Circle by get_feature");
+                            const auto arc = m.get_fillet_arc(f, pc);
+                            require(arc && std::abs(std::get<1>(arc->get_circle()) - r) < 0.01,
+                                "48-seg fillet face must measure exact fillet radius");
+                            ++fillet_hits;
+                        } else {
+                            const Vec3d fn = (p1 - p0).cross(p2 - p0);
+                            if (fn.norm() < 1e-9) continue;
+                            const Vec3d fnu = fn.normalized();
+                            if (std::abs(fnu.z()) < 0.02 && std::abs(pc.head<2>().norm() - r_in) < 0.1) {
+                                const auto bf = m.get_feature(f, Vec3d(pc.x(), pc.y(), h_z - r - 0.1));
+                                require(bf && bf->get_type() == SurfaceFeatureType::Circle &&
+                                    std::abs(std::get<1>(bf->get_circle()) - r_in) < 0.01 &&
+                                    std::abs(std::get<0>(bf->get_circle()).z() - (h_z - r)) < 0.01,
+                                    "48-seg inner bore must snap to Ø10 at upper tangent seam");
+                                require(!m.get_fillet_arc(f, pc), "48-seg inner bore must not be detected as fillet");
+                                ++bore_hits;
+                            } else if (outer_hits == 0 && fnu.z() > 0.99 && std::abs(pc.z() - h_z) < 1e-3) {
+                                for (const Vec3d& pv : {p0, p1, p2}) {
+                                    if (std::abs(pv.head<2>().norm() - (r_in + r)) < 0.05) {
+                                        const auto rf = m.get_feature(f, pv);
+                                        require(rf && rf->get_type() == SurfaceFeatureType::Circle &&
+                                            std::abs(std::get<1>(rf->get_circle()) - (r_in + r)) < 0.02,
+                                            "48-seg outer fillet rim must snap as full Circle");
+                                        ++outer_hits;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    require(fillet_hits > 0 && bore_hits > 0 && outer_hits > 0,
+                        "48-seg filleted hole must capture outer rim, fillet arc, and inner bore");
+                }
+            }
+            // 2) Thin-wall (1.0 mm plate, 0.5 mm remaining bore height) 48-seg R0.5 fillet:
+            //    verifies surface_fillet tangent-end trimming when bore height <= 2.5 * step.
+            {
+                const auto thin = make_ring_plate(48, 5.0, 12.0, 1.0);
+                auto shape = EF::analyze(thin, Eigen::Matrix3d::Identity(), run);
+                require(bool(shape), "analyze thin-wall R0.5 plate");
+                size_t top_rim = size_t(-1);
+                for (size_t i = 0; i < shape->edges.size(); ++i)
+                    if (shape->edges[i].kind == EF::Kind::Rim && !shape->edges[i].outer_rim && shape->edges[i].normal.z() > 0.99)
+                        top_rim = i;
+                require(top_rim != size_t(-1), "find thin-wall top rim");
+                const auto res = EF::finish(*shape, {top_rim}, EF::Operation::Fillet, 0.5, 0., run);
+                require(res.error == EF::Error::None, "thin-wall R0.5 fillet must succeed");
+                Measuring m(res.mesh);
+                size_t thin_hits = 0;
+                for (size_t f = 0; f < res.cut_faces.size(); ++f) {
+                    if (!res.cut_faces[f]) continue;
+                    const auto& t = res.mesh.indices[f];
+                    const Vec3d p = (res.mesh.vertices[t[0]] + res.mesh.vertices[t[1]] + res.mesh.vertices[t[2]]).cast<double>() / 3.;
+                    const auto arc = m.get_fillet_arc(f, p);
+                    require(arc && std::abs(std::get<1>(arc->get_circle()) - 0.5) < 0.01,
+                        "thin-wall R0.5 fillet must measure exact R0.5 without bore-wall contamination");
+                    ++thin_hits;
+                }
+                require(thin_hits > 0, "checked thin-wall R0.5 fillet faces");
+            }
+            // 3) Large plate (diag >= 200 mm) with fine 720-seg Ø2.5 mm hole (R1.25): scale-invariance check.
+            {
+                const auto large = make_ring_plate(720, 1.25, 110.0, 6.0);
+                Measuring m(large);
+                // Per-segment interleaved layout: +0/+1 top, +2/+3 bot, +4/+5 inner bore, +6/+7 outer boss.
+                const size_t bore_f = size_t(8 * 10 + 4);
+                const auto& tb = large.indices[bore_f];
+                const Vec3d pb = (large.vertices[tb[0]] + large.vertices[tb[1]] + large.vertices[tb[2]]).cast<double>() / 3.;
+                const auto bf = m.get_feature(bore_f, pb);
+                require(bf && bf->get_type() == SurfaceFeatureType::Circle &&
+                    std::abs(std::get<1>(bf->get_circle()) - 1.25) < 0.005,
+                    "large plate 720-seg Ø2.5 mm bore must snap as exact Circle");
+                require(!m.get_fillet_arc(bore_f, pb), "large plate Ø2.5 mm bore must not be detected as fillet");
+                // Outer cylindrical wall (R=110) must also snap as external cylinder Circle.
+                const size_t boss_f = size_t(8 * 10 + 6);
+                const auto& to = large.indices[boss_f];
+                const Vec3d po = (large.vertices[to[0]] + large.vertices[to[1]] + large.vertices[to[2]]).cast<double>() / 3.;
+                const auto of = m.get_feature(boss_f, po);
+                require(of && of->get_type() == SurfaceFeatureType::Circle &&
+                    std::abs(std::get<1>(of->get_circle()) - 110.0) < 0.02,
+                    "external cylindrical boss wall must snap as Circle");
+                // Flat plate face interior (away from rims) must remain a Plane.
+                const Vec3d mid_top(55.0, 0.0, 6.0);
+                const auto pf = m.get_feature(0, mid_top);
+                require(pf && pf->get_type() == SurfaceFeatureType::Plane,
+                    "flat plate interior away from rims must remain a Plane");
+            }
+            // 4) Sectioned 180-deg cylindrical bore (open boundaries): must still detect bore Circle.
+            {
+                indexed_triangle_set half_bore;
+                const int half_n = 24; // 48-seg circle cut in half (180 deg)
+                const double r_in = 8.0, h_z = 6.0;
+                for (int i = 0; i <= half_n; ++i) {
+                    const double a = PI * i / half_n;
+                    half_bore.vertices.emplace_back(float(r_in * std::cos(a)), float(r_in * std::sin(a)), 0.f);
+                    half_bore.vertices.emplace_back(float(r_in * std::cos(a)), float(r_in * std::sin(a)), float(h_z));
+                }
+                for (int i = 0; i < half_n; ++i) {
+                    const int a = 2 * i, b = 2 * (i + 1);
+                    half_bore.indices.emplace_back(a, b + 1, b);
+                    half_bore.indices.emplace_back(a, a + 1, b + 1);
+                }
+                Measuring ms(half_bore, true);
+                const auto& th = half_bore.indices[12];
+                const Vec3d ph = (half_bore.vertices[th[0]] + half_bore.vertices[th[1]] + half_bore.vertices[th[2]]).cast<double>() / 3.;
+                const auto hf = ms.get_feature(12, ph);
+                require(hf && hf->get_type() == SurfaceFeatureType::Circle &&
+                    std::abs(std::get<1>(hf->get_circle()) - r_in) < 0.01,
+                    "sectioned 180-deg cylindrical bore must snap as Circle");
+            }
+            // 5) Negative rejections on 3D walls: coarse <24-seg holes (16-seg & 20-seg),
+            //    non-uniformly scaled elliptical bore, 3D D-hole, and 2-segment bevel.
+            for (int coarse_n : {16, 20}) {
+                const auto coarse = make_ring_plate(coarse_n, 10.0, 20.0, 6.0);
+                Measuring mc(coarse);
+                const size_t wall_f = size_t(8 * 2 + 4);
+                const auto& tw = coarse.indices[wall_f];
+                const Vec3d pw = (coarse.vertices[tw[0]] + coarse.vertices[tw[1]] + coarse.vertices[tw[2]]).cast<double>() / 3.;
+                const auto wf = mc.get_feature(wall_f, pw);
+                require(!wf || wf->get_type() != SurfaceFeatureType::Circle,
+                    "coarse <24-seg hole wall must not be detected as cylinder Circle");
+            }
+            {
+                const auto ellip = make_ring_plate(48, 10.0, 20.0, 6.0, 1.2, 0.85);
+                Measuring me(ellip);
+                const size_t wall_f = size_t(8 * 4 + 4);
+                const auto& tw = ellip.indices[wall_f];
+                const Vec3d pw = (ellip.vertices[tw[0]] + ellip.vertices[tw[1]] + ellip.vertices[tw[2]]).cast<double>() / 3.;
+                const auto wf = me.get_feature(wall_f, pw);
+                require(!wf || wf->get_type() != SurfaceFeatureType::Circle,
+                    "elliptical non-uniformly scaled bore must not be detected as cylinder Circle");
+            }
+            {
+                // 3D D-hole (36-seg arc with ~90-deg flat chord extruded in Z).
+                std::vector<Vec2d> dpts;
+                const int dn = 36;
+                for (int i = 0; i < dn; ++i) {
+                    const double a = 2. * PI * i / dn;
+                    if (std::cos(a) > 0.7) continue;
+                    dpts.emplace_back(10. * std::cos(a), 10. * std::sin(a));
+                }
+                indexed_triangle_set dhole;
+                const int m = int(dpts.size());
+                for (double z : {0., 6.})
+                    for (const auto& q : dpts)
+                        dhole.vertices.emplace_back(float(q.x()), float(q.y()), float(z));
+                for (int i = 0; i < m; ++i) {
+                    const int j = (i + 1) % m;
+                    dhole.indices.emplace_back(i, m + j, j);
+                    dhole.indices.emplace_back(i, m + i, m + j);
+                }
+                Measuring md(dhole, false);
+                for (size_t f = 0; f < dhole.indices.size(); f += 5) {
+                    const auto& td = dhole.indices[f];
+                    const Vec3d pd = (dhole.vertices[td[0]] + dhole.vertices[td[1]] + dhole.vertices[td[2]]).cast<double>() / 3.;
+                    const auto df = md.get_feature(f, pd);
+                    require(!df || df->get_type() != SurfaceFeatureType::Circle,
+                        "3D D-hole wall must not be detected as full cylinder Circle");
+                }
+            }
+            {
+                const auto [bevel, bface] = make_edge_fillet_box(2, 0.0, false);
+                Measuring mb(bevel);
+                const auto& tb = bevel.indices[bface];
+                const Vec3d pb = (bevel.vertices[tb[0]] + bevel.vertices[tb[1]] + bevel.vertices[tb[2]]).cast<double>() / 3.;
+                const auto bf = mb.get_feature(bface, pb);
+                require(!bf || bf->get_type() != SurfaceFeatureType::Circle,
+                    "2-segment bevel must not be detected as Circle by get_feature");
+                require(!mb.get_fillet_arc(bface, pb), "2-segment bevel must not be detected as fillet");
+            }
         }
         // Direct picks on a revolved fillet must return the small profile radius,
         // even far from the original coordinate axes and without a section.

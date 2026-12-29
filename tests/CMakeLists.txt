@@ -66,9 +66,10 @@ if (WIN32)
 endif ()
 add_test(NAME pinned_measurement_tests COMMAND pinned_measurement_tests)
 
-# The review fixtures are local validation data, outside the source tree.
+# OpenCASCADE-based STEP & recipe replay tests (mesh_edit_recipe_tests synthesizes its own STEP fixtures;
+# only step0_gate_tests requires the external local review evidence directory).
 set(STEP0_VALIDATION_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../PrusaSlicer-validation" CACHE PATH "Step 0 validation directory")
-if (WIN32 AND EXISTS "${STEP0_VALIDATION_ROOT}/step0-gate/evidence")
+if (WIN32)
     find_package(OpenCASCADE 7.6.1 REQUIRED)
     set(STEP0_GATE_OCCT_LIBS
         TKSTEP
@@ -90,14 +91,21 @@ if (WIN32 AND EXISTS "${STEP0_VALIDATION_ROOT}/step0-gate/evidence")
     )
     slic3r_remap_configs("${STEP0_GATE_OCCT_LIBS}" RelWithDebInfo Release)
 
-    add_executable(step0_gate_tests libslic3r/test_step0_gate.cpp)
-    target_include_directories(step0_gate_tests PRIVATE ${OpenCASCADE_INCLUDE_DIR})
-    target_link_libraries(step0_gate_tests PRIVATE libslic3r ${STEP0_GATE_OCCT_LIBS})
-    add_dependencies(step0_gate_tests OCCTWrapper)
-    if (WIN32)
+    if (EXISTS "${STEP0_VALIDATION_ROOT}/step0-gate/evidence")
+        add_executable(step0_gate_tests libslic3r/test_step0_gate.cpp)
+        target_include_directories(step0_gate_tests PRIVATE ${OpenCASCADE_INCLUDE_DIR})
+        target_link_libraries(step0_gate_tests PRIVATE libslic3r ${STEP0_GATE_OCCT_LIBS})
+        add_dependencies(step0_gate_tests OCCTWrapper)
         prusaslicer_copy_dlls(step0_gate_tests)
-    endif ()
-    add_test(NAME step0_gate_tests COMMAND step0_gate_tests "${STEP0_VALIDATION_ROOT}")
+        add_test(NAME step0_gate_tests COMMAND step0_gate_tests "${STEP0_VALIDATION_ROOT}")
+    endif()
+
+    add_executable(mesh_edit_recipe_tests libslic3r/test_mesh_edit_recipe.cpp)
+    target_include_directories(mesh_edit_recipe_tests PRIVATE ${OpenCASCADE_INCLUDE_DIR})
+    target_link_libraries(mesh_edit_recipe_tests PRIVATE libslic3r ${STEP0_GATE_OCCT_LIBS})
+    add_dependencies(mesh_edit_recipe_tests OCCTWrapper)
+    prusaslicer_copy_dlls(mesh_edit_recipe_tests)
+    add_test(NAME mesh_edit_recipe_tests COMMAND mesh_edit_recipe_tests)
 endif()
 
 if (SLIC3R_GUI)

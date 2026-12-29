@@ -64,6 +64,27 @@ std::string format_signed_scalar(double raw, PinnedMeasure::ValueUnit unit, bool
     return (scaled >= 0.0 ? "+" : "") + format_number(scaled, decimals) + (use_inches ? " in" : " mm");
 }
 
+std::string format_fillet_radius_value(const PinnedMeasure::EvaluatedItem &eval, bool use_inches, bool include_delta)
+{
+    const auto format_r_and_d = [&](double diameter) {
+        return "R " + format_scalar(0.5 * diameter, eval.unit, use_inches)
+             + " (Ø " + format_scalar(diameter, eval.unit, use_inches) + ")";
+    };
+    if (eval.has_preview && eval.preview_value.has_value()) {
+        const double delta = eval.preview_delta.value_or(*eval.preview_value - eval.committed_value);
+        constexpr double eps = 1e-4;
+        if (std::abs(delta) > eps) {
+            std::string s = "R " + format_scalar(0.5 * eval.committed_value, eval.unit, use_inches)
+                          + " → R " + format_scalar(0.5 * *eval.preview_value, eval.unit, use_inches);
+            if (include_delta)
+                s += " (" + format_signed_scalar(0.5 * delta, eval.unit, use_inches) + ")";
+            return s;
+        }
+        return format_r_and_d(*eval.preview_value);
+    }
+    return format_r_and_d(eval.value);
+}
+
 } // namespace
 
 std::string format_item_value(const PinnedMeasure::EvaluatedItem &eval, bool use_inches, bool include_delta, bool symmetric_c)
@@ -73,7 +94,7 @@ std::string format_item_value(const PinnedMeasure::EvaluatedItem &eval, bool use
                              : "";
     if (eval.has_preview && eval.preview_value.has_value()) {
         const double delta = eval.preview_delta.value_or(*eval.preview_value - eval.committed_value);
-        const double eps = (eval.unit == PinnedMeasure::ValueUnit::Radians) ? 1e-4 : 1e-4;
+        constexpr double eps = 1e-4;
         if (std::abs(delta) > eps) {
             std::string s = prefix + format_scalar(eval.committed_value, eval.unit, use_inches)
                           + " → " + prefix + format_scalar(*eval.preview_value, eval.unit, use_inches);
@@ -90,11 +111,16 @@ std::string format_item_summary(const PinnedMeasure::Item &item, const PinnedMea
 {
     std::string head = item.label.empty() ? ("#" + std::to_string(item.id)) : item.label;
     const bool sym_c = (item.kind == PinnedMeasure::Kind::Chamfer && item.prefer_strict_distance);
+    const bool fillet_r = (item.kind == PinnedMeasure::Kind::CircleDiameter && item.prefer_strict_distance);
+    const auto val_str = [&]() {
+        return fillet_r ? format_fillet_radius_value(eval, use_inches, true)
+                        : format_item_value(eval, use_inches, true, sym_c);
+    };
     switch (eval.status) {
     case PinnedMeasure::EvalStatus::Valid:
-        return head + ": " + format_item_value(eval, use_inches, true, sym_c);
+        return head + ": " + val_str();
     case PinnedMeasure::EvalStatus::HiddenBySection:
-        return head + ": " + format_item_value(eval, use_inches, true, sym_c) + " [" + _u8L("Hidden by section") + "]";
+        return head + ": " + val_str() + " [" + _u8L("Hidden by section") + "]";
     case PinnedMeasure::EvalStatus::InvalidatedBySection:
         return head + ": " + _u8L("Invalidated by section change");
     case PinnedMeasure::EvalStatus::InvalidatedGeometry:

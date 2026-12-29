@@ -42,6 +42,7 @@ class ConfigOptionsGroup;
 class FreqChangedParams;
 class ObjectInfo;
 class SlicedInfo;
+class FeatureTreePanel;
 class ObjectManipulation;
 class ObjectSettings;
 class ObjectLayers;
@@ -78,6 +79,7 @@ class Sidebar : public wxPanel
     std::vector<PlaterPresetComboBox*>  m_combos_filament;
 
     ObjectList*     m_object_list               { nullptr };
+    FeatureTreePanel* m_feature_tree            { nullptr };
     ObjectInfo*     m_object_info               { nullptr };
     SlicedInfo*     m_sliced_info               { nullptr };
     wxBoxSizer*     m_btns_sizer                { nullptr };
@@ -131,6 +133,7 @@ public:
     wxButton*               get_wiping_dialog_button();
 
     void show_info_sizer();
+    void update_feature_tree();
     void show_sliced_info_sizer(const bool show);
     void show_btns_sizer(const bool show);
     void show_bulk_btns_sizer(const bool show);
@@ -171,6 +174,15 @@ public:
 
     bool is_collapsed{ false };
 };
+
+struct RecipeHighlightState {
+    int      object_idx = -1;
+    int      inst_idx   = 0;
+    uint64_t volume_uid = 0;
+    uint32_t step_id    = 0;
+};
+
+RecipeHighlightState get_recipe_tree_highlight();
 
 } // namespace GUI
 } // namespace Slic3r

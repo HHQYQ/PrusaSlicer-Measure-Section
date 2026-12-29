@@ -52,7 +52,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: payload
-          key: prusa-297-win2022-v143-x64-app-v1-${{ hashFiles('src/**', 'resources/**', 'deps/**', 'bundled_deps/**', 'cmake/**', 'CMakeLists.txt', 'version.inc', 'build-utils/project-branding.iss', 'tests/CMakeLists.txt', 'tests/libslic3r/test_mesh_edge_finish.cpp', 'tests/libslic3r/test_mesh_face_edit.cpp', 'tests/libslic3r/test_view_transparency.cpp', 'tests/libslic3r/test_measure_references.cpp') }}
+          key: prusa-297-win2022-v143-x64-app-v1-${{ hashFiles('src/**', 'resources/**', 'deps/**', 'bundled_deps/**', 'cmake/**', 'CMakeLists.txt', 'version.inc', 'build-utils/project-branding.iss', 'tests/CMakeLists.txt', 'tests/libslic3r/test_mesh_edge_finish.cpp', 'tests/libslic3r/test_mesh_face_edit.cpp', 'tests/libslic3r/test_view_transparency.cpp', 'tests/libslic3r/test_measure_references.cpp', 'tests/libslic3r/test_pinned_measurement.cpp', 'tests/libslic3r/test_mesh_edit_recipe.cpp') }}
 
       - name: Restore compiled dependencies
         if: ${{ steps.app-cache.outputs.cache-hit != 'true' }}
@@ -88,9 +88,9 @@ jobs:
           if errorlevel 1 exit /b 1
           cmake -S . -B build-win -G "Visual Studio 17 2022" -A x64 -DCMAKE_CONFIGURATION_TYPES=Release "-DCMAKE_PREFIX_PATH=%CD%\deps-build\destdir\usr\local" "-DCMAKE_INSTALL_PREFIX=%CD%\payload" -DSLIC3R_BUILD_TESTS=ON
           if errorlevel 1 exit /b 1
-          cmake --build build-win --config Release --parallel 2 --target PrusaSlicer_app_gui PrusaSlicer_app_console PrusaSlicer_app_gcodeviewer OCCTWrapper PrusaSlicerDllsCopy mesh_edge_finish_tests mesh_face_edit_tests view_transparency_tests measure_reference_tests
+          cmake --build build-win --config Release --parallel 2 --target PrusaSlicer_app_gui PrusaSlicer_app_console PrusaSlicer_app_gcodeviewer OCCTWrapper PrusaSlicerDllsCopy mesh_edge_finish_tests mesh_face_edit_tests view_transparency_tests measure_reference_tests pinned_measurement_tests mesh_edit_recipe_tests
           if errorlevel 1 exit /b 1
-          ctest --test-dir build-win -C Release -R "^(mesh_edge_finish|mesh_face_edit|view_transparency|measure_reference)_tests$" --output-on-failure --no-tests=error
+          ctest --test-dir build-win -C Release -R "^(mesh_edge_finish|mesh_face_edit|view_transparency|measure_reference|pinned_measurement|mesh_edit_recipe)_tests$" --output-on-failure --no-tests=error
           if errorlevel 1 exit /b 1
 
       - name: Compile translations and stage application files
@@ -172,54 +172,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ($env:PROJECT_VERSION -eq '2.9.7.11') {
-            $previousDir = Join-Path $env:RUNNER_TEMP 'PrusaThreePointPrevious'
-            $asset = 'PrusaSlicer-2.9.7.10-Three-Point-Circle-x64-Setup.exe'
-            gh release download v2.9.7.10-three-point-circle --repo $env:GITHUB_REPOSITORY --pattern $asset --dir $previousDir
-            if ($LASTEXITCODE -ne 0) { throw 'The 2.9.7.10 upgrade baseline is required.' }
-            $previous = Join-Path $previousDir $asset
-            if ((Get-FileHash -LiteralPath $previous -Algorithm SHA256).Hash -ne '60fd1c5fb26ef2ebe7413bbbaeb48ad4def879794dada8da9f806e47a17eb055') {
-              throw 'The 2.9.7.10 installer does not match the recorded checksum.'
-            }
-            "setup=$previous" >> $env:GITHUB_OUTPUT
-            return
-          }
-          if ($env:PROJECT_VERSION -eq '2.9.7.12') {
-            $previousDir = Join-Path $env:RUNNER_TEMP 'PrusaThreePointPrevious'
-            $asset = 'PrusaSlicer-2.9.7.11-Three-Point-Circle-x64-Setup.exe'
-            gh release download v2.9.7.11-three-point-circle --repo $env:GITHUB_REPOSITORY --pattern $asset --dir $previousDir
-            if ($LASTEXITCODE -ne 0) { throw 'The 2.9.7.11 upgrade baseline is required.' }
-            $previous = Join-Path $previousDir $asset
-            if ((Get-FileHash -LiteralPath $previous -Algorithm SHA256).Hash -ne '2beaed1b1b74eaab130c43779ae2ea8238de8af9a74b75e99c6b35772d71d545') {
-              throw 'The 2.9.7.11 installer does not match the recorded checksum.'
-            }
-            "setup=$previous" >> $env:GITHUB_OUTPUT
-            return
-          }
-          if ($env:PROJECT_VERSION -eq '2.9.7.13') {
-            $previousDir = Join-Path $env:RUNNER_TEMP 'PrusaThreePointPrevious'
-            $asset = 'PrusaSlicer-2.9.7.12-Three-Point-Circle-x64-Setup.exe'
-            gh release download v2.9.7.12-three-point-circle --repo $env:GITHUB_REPOSITORY --pattern $asset --dir $previousDir
-            if ($LASTEXITCODE -ne 0) { throw 'The 2.9.7.12 upgrade baseline is required.' }
-            $previous = Join-Path $previousDir $asset
-            if ((Get-FileHash -LiteralPath $previous -Algorithm SHA256).Hash -ne '9441ca81fb59d640a6cff6a1cdae16f8aabbe3ed72e33074a78229ed3db63234') {
-              throw 'The 2.9.7.12 installer does not match the recorded checksum.'
-            }
-            "setup=$previous" >> $env:GITHUB_OUTPUT
-            return
-          }
-          if ($env:PROJECT_VERSION -eq '2.9.7.14') {
-            $previousDir = Join-Path $env:RUNNER_TEMP 'PrusaThreePointPrevious'
-            $asset = 'PrusaSlicer-2.9.7.13-Three-Point-Circle-x64-Setup.exe'
-            gh release download v2.9.7.13-three-point-circle --repo $env:GITHUB_REPOSITORY --pattern $asset --dir $previousDir
-            if ($LASTEXITCODE -ne 0) { throw 'The 2.9.7.13 upgrade baseline is required.' }
-            $previous = Join-Path $previousDir $asset
-            if ((Get-FileHash -LiteralPath $previous -Algorithm SHA256).Hash -ne 'a1d45cc2a33382d9160f6f5fc15496628bc84048a77110defcce508e99f4e1b9') {
-              throw 'The 2.9.7.13 installer does not match the recorded checksum.'
-            }
-            "setup=$previous" >> $env:GITHUB_OUTPUT
-            return
-          }
           $runId = gh run list --workflow build_windows.yml --branch $env:GITHUB_REF_NAME `
             --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty'
           if ($LASTEXITCODE -ne 0 -or !$runId) { return }
@@ -264,10 +216,12 @@ jobs:
             throw 'The registered directory, name or version is incorrect.'
           }
           $versionInfo = (Get-Item -LiteralPath $installedExe).VersionInfo
+          $displayVer = $env:PROJECT_VERSION -replace '\.\d+$', ''
+          $expectedDesc = "$env:PROJECT_NAME $displayVer (based on PrusaSlicer 2.9.7)"
           $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "$env:PROJECT_NAME\$env:PROJECT_NAME.lnk"
-          if ($versionInfo.ProductName -ne $env:PROJECT_NAME -or $versionInfo.FileDescription -ne $displayName -or
+          if ($versionInfo.ProductName -ne $env:PROJECT_NAME -or $versionInfo.FileDescription -ne $expectedDesc -or
               $versionInfo.ProductVersionRaw.ToString() -ne $env:PROJECT_VERSION -or !(Test-Path -LiteralPath $shortcut)) {
-            throw 'The installed executable branding or Start menu shortcut is incorrect.'
+            throw "The installed executable branding or Start menu shortcut is incorrect (FileDescription='$($versionInfo.FileDescription)')."
           }
           if ((Get-FileHash -LiteralPath $installedExe).Hash -ne $expectedHash -or
               (Get-FileHash -LiteralPath $preset).Hash -ne $presetHash) {
@@ -286,9 +240,6 @@ jobs:
           if ($app.ExitCode -ne 0 -or !(Select-String -Path $stdout -Pattern '2\.9\.7' -Quiet)) {
             throw "Installed PrusaSlicer smoke test failed. Exit code: $($app.ExitCode)"
           }
-          $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $(Split-Path $setup -Leaf)" | Set-Content -Encoding ascii 'installer-output\SHA256.txt'
-          Get-Content 'installer-output\SHA256.txt'
 
       - name: Package portable application and matching source
         run: |
@@ -318,7 +269,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $version = '${{ steps.package.outputs.version }}'
-          $tag = "v$version-three-point-circle"
+          $tag = "v$version"
           $assets = @(Get-ChildItem -LiteralPath installer-output -File | ForEach-Object FullName)
           gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "$env:PROJECT_NAME $version" --notes-file "build-utils/release-notes-$version.md"
           if ($LASTEXITCODE -ne 0) { throw 'Release publication failed.' }

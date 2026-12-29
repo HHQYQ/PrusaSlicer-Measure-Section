@@ -26,6 +26,7 @@ struct indexed_triangle_set;
 namespace Slic3r {
 
 class TriangleMesh;
+struct StepTopology;
 
 namespace Measure {
 
@@ -143,8 +144,8 @@ class MeasuringImpl;
 
 class Measuring {
 public:
-    // Construct the measurement object on a given its.
-    explicit Measuring(const indexed_triangle_set& its, bool allow_open_boundaries = false);
+    // Construct the measurement object on a given its, optionally attaching matching analytical STEP topology.
+    explicit Measuring(const indexed_triangle_set& its, bool allow_open_boundaries = false, const StepTopology* step_topo = nullptr);
     ~Measuring();
 
 

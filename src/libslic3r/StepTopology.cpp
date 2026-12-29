@@ -505,31 +505,20 @@ std::shared_ptr<StepTopology> StepTopology::from_occt_repair_safe(
     return out;
 }
 
-std::shared_ptr<StepTopology> StepTopology::transformed(
+std::vector<OCCTFaceTopology> StepTopology::transformed_faces(
     const Eigen::Transform<double, 3, Eigen::Affine> &t,
-    bool                                              fix_left_handed,
-    const indexed_triangle_set                       &transformed_its) const
+    bool                                              fix_left_handed) const
 {
-    if (transformed_its.indices.empty()
-        || transformed_its.indices.size() != triangle_face_ids.size()
-        || transformed_its.indices.size() > static_cast<size_t>(UINT32_MAX - 1))
-        return nullptr;
-
-    auto out = std::make_shared<StepTopology>();
-    out->facet_count       = static_cast<uint32_t>(transformed_its.indices.size());
-    out->mesh_topology_sig = ViewTransparency::topology_signature(transformed_its);
-    out->local_bbox        = compute_local_bbox(transformed_its);
-    out->faces             = faces;
-    out->triangle_face_ids = triangle_face_ids;
+    std::vector<OCCTFaceTopology> out_faces = faces;
 
     const Eigen::Matrix3d M   = t.matrix().block<3, 3>(0, 0);
     const Eigen::Vector3d tr  = t.matrix().block<3, 1>(0, 3);
     const double          det = M.determinant();
 
     if (!std::isfinite(det) || std::abs(det) <= 1e-18) {
-        for (OCCTFaceTopology &face : out->faces)
+        for (OCCTFaceTopology &face : out_faces)
             reset_to_other(face);
-        return out;
+        return out_faces;
     }
 
     const Eigen::Matrix3d M_inv_T     = M.inverse().transpose();
@@ -538,7 +527,7 @@ std::shared_ptr<StepTopology> StepTopology::transformed(
     // When det < 0 and fix_left_handed is false, triangle winding is not flipped so mesh normals invert.
     const double          orient_sign = (det < 0.0 && !fix_left_handed) ? -1.0 : 1.0;
 
-    for (OCCTFaceTopology &face : out->faces) {
+    for (OCCTFaceTopology &face : out_faces) {
         if (face.kind == OCCTSurfaceKind::Other)
             continue;
 
@@ -651,6 +640,40 @@ std::shared_ptr<StepTopology> StepTopology::transformed(
         }
     }
 
+    return out_faces;
+}
+
+std::shared_ptr<StepTopology> StepTopology::clone_with_transformed_faces(
+    const Eigen::Transform<double, 3, Eigen::Affine> &t,
+    bool                                              fix_left_handed) const
+{
+    if (empty())
+        return nullptr;
+    auto out = std::make_shared<StepTopology>();
+    out->mesh_topology_sig = mesh_topology_sig;
+    out->facet_count       = facet_count;
+    out->local_bbox        = local_bbox;
+    out->faces             = transformed_faces(t, fix_left_handed);
+    out->triangle_face_ids = triangle_face_ids;
+    return out;
+}
+
+std::shared_ptr<StepTopology> StepTopology::transformed(
+    const Eigen::Transform<double, 3, Eigen::Affine> &t,
+    bool                                              fix_left_handed,
+    const indexed_triangle_set                       &transformed_its) const
+{
+    if (transformed_its.indices.empty()
+        || transformed_its.indices.size() != triangle_face_ids.size()
+        || transformed_its.indices.size() > static_cast<size_t>(UINT32_MAX - 1))
+        return nullptr;
+
+    auto out = std::make_shared<StepTopology>();
+    out->facet_count       = static_cast<uint32_t>(transformed_its.indices.size());
+    out->mesh_topology_sig = ViewTransparency::topology_signature(transformed_its);
+    out->local_bbox        = compute_local_bbox(transformed_its);
+    out->faces             = transformed_faces(t, fix_left_handed);
+    out->triangle_face_ids = triangle_face_ids;
     return out;
 }
 

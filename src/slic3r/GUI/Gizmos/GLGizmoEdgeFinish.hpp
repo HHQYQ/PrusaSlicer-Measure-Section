@@ -4,6 +4,7 @@
 
 #include "GLGizmoBase.hpp"
 #include "libslic3r/MeshEdgeFinish.hpp"
+#include "libslic3r/MeshEditRecipe.hpp"
 #include "libslic3r/PinnedMeasurement.hpp"
 #include "slic3r/GUI/GLModel.hpp"
 
@@ -32,11 +33,13 @@ private:
     struct Target {
         std::pair<size_t, size_t> id;
         std::shared_ptr<const TriangleMesh> mesh;
+        std::shared_ptr<const StepTopology> step_topology;
         Transform3d pose = Transform3d::Identity();
         uint64_t volume_uid = 0;
         bool operator==(const Target &other) const
         {
-            return id == other.id && mesh == other.mesh && pose.matrix() == other.pose.matrix() && volume_uid == other.volume_uid;
+            return id == other.id && mesh == other.mesh && step_topology == other.step_topology &&
+                pose.matrix() == other.pose.matrix() && volume_uid == other.volume_uid;
         }
     };
     struct Pick {
@@ -49,6 +52,8 @@ private:
         std::shared_ptr<const indexed_triangle_set> shape;
         std::shared_ptr<const TriangleMesh> mesh, hull;
         std::shared_ptr<const PinnedMeasure::EditCorrespondence> correspondence;
+        std::vector<uint32_t> source_facets;
+        std::optional<MeshEditRecipe::Step> pending_step;
         PinnedMeasure::PreviewSyncToken sync_token;
         std::array<GLModel::Geometry, 2> preview_surfaces;
         MeshEdgeFinish::Error error = MeshEdgeFinish::Error::None;
@@ -66,8 +71,29 @@ private:
     void on_render() override;
     void on_render_input_window(float x, float y, float bottom_limit) override;
 
+    struct AnalysisCacheKey {
+        uint64_t topo_sig = 0;
+        size_t vertex_count = 0;
+        size_t facet_count = 0;
+        std::array<double, 9> linear{};
+        std::shared_ptr<const StepTopology> step_topo;
+        bool operator==(const AnalysisCacheKey &other) const
+        {
+            return topo_sig == other.topo_sig && vertex_count == other.vertex_count &&
+                facet_count == other.facet_count && linear == other.linear && step_topo == other.step_topo;
+        }
+    };
+    struct AnalysisCacheEntry {
+        AnalysisCacheKey key;
+        std::shared_ptr<const MeshEdgeFinish::Analysis> analysis;
+    };
+
     std::optional<Target> selected_target() const;
+    AnalysisCacheKey make_cache_key(const Target &target, uint64_t topo_sig) const;
+    std::shared_ptr<const MeshEdgeFinish::Analysis> lookup_cached_analysis(const AnalysisCacheKey &key);
+    void store_cached_analysis(const AnalysisCacheKey &key, std::shared_ptr<const MeshEdgeFinish::Analysis> analysis);
     void invalidate_preview();
+    void start_analysis(const Target &target, uint64_t signature, bool want_rims);
     void sync_target();
     void poll();
     void start_preview();
@@ -82,10 +108,14 @@ private:
     double m_size = 1.;
     std::optional<Target> m_target;
     std::shared_ptr<const MeshEdgeFinish::Analysis> m_analysis;
+    std::vector<AnalysisCacheEntry> m_analysis_cache;
+    std::optional<AnalysisCacheKey> m_pending_analysis;
     std::shared_ptr<std::atomic_bool> m_cancel;
     std::future<Work> m_worker;
     Work m_preview;
     bool m_analysis_failed = false;
+    bool m_recognizing_rims = false;
+    bool m_pending_bed_reselect = false;
     bool m_show_preview = false;
     bool m_preparing_apply = false;
     bool m_lines_dirty = true;

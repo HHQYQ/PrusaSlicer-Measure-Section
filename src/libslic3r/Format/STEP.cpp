@@ -169,7 +169,7 @@ bool load_step_with_topologies(
     OCCTResult                      occt_object;
     std::vector<OCCTVolumeTopology> occt_topologies;
     const bool loaded = use_topology_loader
-        ? fns.load_with_topology(path, &occt_object, (out_volume_topologies != nullptr) ? &occt_topologies : nullptr, deflections)
+        ? fns.load_with_topology(path, &occt_object, &occt_topologies, deflections)
         : fns.load_legacy(path, &occt_object, deflections);
 
     if (!loaded || occt_object.volumes.empty())
@@ -188,8 +188,7 @@ bool load_step_with_topologies(
     new_object->input_file  = path;
     new_object->name        = occt_object.object_name;
 
-    const bool have_raw_topologies = (out_volume_topologies != nullptr)
-        && use_topology_loader
+    const bool have_raw_topologies = use_topology_loader
         && (occt_topologies.size() == occt_object.volumes.size());
     if (out_volume_topologies != nullptr)
         out_volume_topologies->reserve(occt_object.volumes.size());
@@ -212,14 +211,21 @@ bool load_step_with_topologies(
 
         ModelVolume *new_volume = new_object->add_volume(std::move(triangle_mesh));
         // add_volume centers the mesh and stores the inverse shift on the volume.
-        if (vol_topo)
+        if (vol_topo) {
             vol_topo = vol_topo->transformed(new_volume->get_matrix().inverse(), false, new_volume->mesh().its);
+            new_volume->set_step_topology(vol_topo);
+        }
         new_volume->name = occt_object.volumes[i].volume_name.empty()
                          ? std::string("Part") + std::to_string(i + 1)
                          : occt_object.volumes[i].volume_name;
         new_volume->source.input_file = path;
         new_volume->source.object_idx = static_cast<int>(model->objects.size()) - 1;
         new_volume->source.volume_idx = static_cast<int>(new_object->volumes.size()) - 1;
+        if (deflections.has_value()) {
+            new_volume->source.has_step_deflections   = true;
+            new_volume->source.step_linear_deflection = deflections->first;
+            new_volume->source.step_angle_deflection  = deflections->second;
+        }
 
         if (out_volume_topologies != nullptr)
             out_volume_topologies->push_back(std::move(vol_topo));

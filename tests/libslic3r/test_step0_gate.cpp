@@ -1014,7 +1014,9 @@ void run_step_topology_end_to_end_tests(const fs::path &val_root, const fs::path
         require(legacy_model.objects.front()->volumes.front()->mesh().its.indices.size() == step_its.indices.size(),
             "force_legacy_loader triangle count must match");
 
-        const fs::path old_dll = val_root / "trial-2.9.7.14" / "PrusaSlicer-2.9.7.14-Portable" / "OCCTWrapper.dll";
+        fs::path old_dll = val_root / "tools" / "OCCTWrapper.dll";
+        if (!fs::exists(old_dll))
+            old_dll = val_root / "trial-2.9.7.14" / "PrusaSlicer-2.9.7.14-Portable" / "OCCTWrapper.dll";
         if (fs::exists(old_dll) && argv0 != nullptr) {
             const fs::path self_exe = fs::absolute(fs::path(argv0));
             if (fs::exists(self_exe)) {

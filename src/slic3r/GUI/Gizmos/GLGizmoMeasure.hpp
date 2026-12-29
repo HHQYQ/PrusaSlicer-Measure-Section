@@ -194,11 +194,16 @@ class GLGizmoMeasure : public GLGizmoBase
 
     struct CircleSelection {
         std::vector<PointPick> points;
+        int cylinder_face = -1;
+        bool step_cylinder = false;
+        bool is_fillet_arc = false;
+        double local_radial_error = -1.;
         std::optional<Measure::SurfaceFeature> circle;
     };
     CircleSelection m_current_circle;
     CircleSelection m_first_circle;
     std::optional<Measure::SurfaceFeature> m_hover_circle;
+    bool m_hover_circle_is_fillet{ false };
     GLModel m_circle_outline;
 
     struct PlaneReference {
@@ -224,7 +229,7 @@ class GLGizmoMeasure : public GLGizmoBase
     GLModel m_hover_chamfer_model;
 
     std::optional<PointPick> pick_point(const Vec2d& mouse_pos, bool snap_to_vertex) const;
-    std::optional<Measure::SurfaceFeature> detected_circle(size_t face, const Vec3d& position) const;
+    std::optional<Measure::SurfaceFeature> detected_circle(size_t face, const Vec3d& position, bool* is_fillet = nullptr) const;
     bool circle_hidden(const CircleSelection& selection) const;
     bool measures_circles() const;
     CircleSelection& circle_to_pick();
@@ -239,14 +244,13 @@ class GLGizmoMeasure : public GLGizmoBase
     void render_chamfer_options();
     void render_pinned_list();
     int pinned_object_idx() const;
-    PinnedMeasure::FeatureAnchor build_circle_anchor(const CircleSelection& selection, bool measure_center) const;
+    PinnedMeasure::FeatureAnchor build_circle_anchor(const CircleSelection& selection) const;
     PinnedMeasure::FeatureAnchor build_feature_anchor(const SelectedFeatures::Item& item) const;
     void add_pinned_item(PinnedMeasure::Kind kind, PinnedMeasure::ValueUnit unit,
                          const PinnedMeasure::FeatureAnchor& first,
                          const PinnedMeasure::FeatureAnchor& second,
                          double committed_value, const std::string& label_prefix,
-                         bool prefer_strict = false,
-                         PinnedMeasure::CircleDistanceComponent circle_dist_comp = PinnedMeasure::CircleDistanceComponent::Center3D);
+                         bool prefer_strict = false);
     void clear_reference_plane();
     void clear_circle_points();
     void clear_chamfer();

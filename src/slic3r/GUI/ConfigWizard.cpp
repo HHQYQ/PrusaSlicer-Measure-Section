@@ -67,7 +67,6 @@
 #include "UnsavedChangesDialog.hpp"
 #include "UpdatesUIManager.hpp"
 #include "Plater.hpp" // #ysFIXME - implement getter for preset_archive_database from GetApp()???
-#include "slic3r/Utils/AppUpdater.hpp"
 #include "slic3r/GUI/I18N.hpp"
 #include "slic3r/Config/Version.hpp"
 

@@ -89,8 +89,6 @@ struct SectionSnapshot {
         const std::array<double, 4> &first_plane,
         const std::array<double, 4> &second_plane = {0., 0., 1., std::numeric_limits<double>::max()}) noexcept;
 
-    bool is_point_clipped(const Vec3d &world_pt, double eps = EPSILON) const noexcept;
-
     template<class Archive>
     void serialize(Archive &ar)
     {
@@ -184,10 +182,7 @@ struct FinishedEdgeRecord {
     Vec3d                 local_p1           = Vec3d::Zero(); // Straight: start vertex; Rim: local circle center
     Vec3d                 local_p2           = Vec3d::Zero(); // Straight: end vertex;   Rim: local outward plane normal
     bool                  has_endpoints      = false;
-    double                local_radius       = 0.;
-    double                cut_size           = 0.;
     std::vector<int>      corner_indices;
-    std::vector<uint32_t> source_edge_facets;
 };
 
 struct EditCorrespondence {
@@ -199,7 +194,6 @@ struct EditCorrespondence {
 
     std::vector<bool>                         cut_faces;
     std::vector<FinishedEdgeRecord>           finished_edges;
-    double                                    finish_size     = 0.;
 
     std::vector<uint32_t>                     source_facets;
     double                                    local_tolerance = 0.;
@@ -209,12 +203,6 @@ struct EditCorrespondence {
     // Construct directly from MeshFaceEdit::Result (with optional MeshFaceEdit::Analysis for non-unit workspace metric).
     EditCorrespondence(const MeshFaceEdit::Result &face_result,
                        const MeshFaceEdit::Analysis *face_analysis = nullptr);
-
-    // Construct directly from MeshEdgeFinish::Result + finished MeshEdgeFinish::Edge items in volume-local space.
-    EditCorrespondence(const MeshEdgeFinish::Result &edge_result,
-                       const std::vector<MeshEdgeFinish::Edge> &local_finished_edges,
-                       const indexed_triangle_set *source_local_mesh = nullptr,
-                       double cut_size = 0.);
 
     // Construct directly from MeshEdgeFinish::Analysis + selected edge indices + MeshEdgeFinish::Result.
     EditCorrespondence(const MeshEdgeFinish::Analysis &edge_analysis,
@@ -226,22 +214,11 @@ struct EditCorrespondence {
         const MeshFaceEdit::Result   &face_result,
         const MeshFaceEdit::Analysis *face_analysis = nullptr);
 
-    static EditCorrespondence from_edge_finish_local(
-        const MeshEdgeFinish::Result            &edge_result,
-        const std::vector<MeshEdgeFinish::Edge> &local_finished_edges,
-        const indexed_triangle_set              *source_local_mesh = nullptr,
-        double                                   cut_size = 0.);
-
     static EditCorrespondence from_edge_finish(
         const MeshEdgeFinish::Analysis &edge_analysis,
         const std::vector<size_t>      &selected_edge_indices,
         const MeshEdgeFinish::Result   &edge_result,
         double                          cut_size = 0.);
-
-    // Convert a workspace MeshEdgeFinish::Edge into volume-local space.
-    static MeshEdgeFinish::Edge edge_to_local(
-        const MeshEdgeFinish::Analysis &edge_analysis,
-        const MeshEdgeFinish::Edge     &work_edge);
 };
 
 struct PreviewSyncToken {
@@ -291,12 +268,6 @@ struct VolumeEvalInput {
     const EditCorrespondence   *preview_correspondence = nullptr;
 };
 
-struct VolumeMeshInput {
-    uint64_t                    volume_uid = 0;
-    const indexed_triangle_set *mesh       = nullptr;
-    Eigen::Matrix3d             linear     = Eigen::Matrix3d::Identity();
-};
-
 struct EvaluatedItem {
     uint32_t    id              = 0;
     Kind        kind            = Kind::FeaturePair;
@@ -315,9 +286,6 @@ struct EvaluatedItem {
     Vec3d world_label = Vec3d::Zero();
 
     std::optional<Measure::SurfaceFeature>   world_first;
-    std::optional<Measure::SurfaceFeature>   world_second;
-    std::optional<Measure::AngleAndEdges>    world_angle;
-    std::optional<Measure::CircleComparison> circle_comparison;
 };
 
 // Provenance-aware anchor builders (all coordinates in volume-local space).
@@ -325,10 +293,6 @@ FeatureAnchor make_vertex_anchor(uint64_t volume_uid, uint64_t topo_sig, const V
 FeatureAnchor make_edge_anchor(uint64_t volume_uid, uint64_t topo_sig, const Vec3d &local_start, const Vec3d &local_end,
                                bool measure_center_point = false);
 FeatureAnchor make_plane_anchor(uint64_t volume_uid, uint64_t topo_sig, const Vec3d &local_origin, const Vec3d &local_outward_normal);
-FeatureAnchor make_hole_anchor(uint64_t volume_uid, uint64_t topo_sig, HoleAnchorRole role,
-                               const Vec3d &local_center, const Vec3d &local_outward_axis, double local_radius,
-                               double axial_span_min = 0., double axial_span_max = 0.,
-                               bool measure_center_point = false);
 std::optional<FeatureAnchor> make_three_point_circle_anchor(
     uint64_t volume_uid, uint64_t topo_sig,
     const std::array<Vec3d, 3> &local_sample_pts,
@@ -373,10 +337,6 @@ void rebind_items_after_mesh_change(
     const indexed_triangle_set &new_mesh,
     const Eigen::Matrix3d      &volume_linear = Eigen::Matrix3d::Identity());
 
-void rebind_items_after_mesh_change(
-    std::vector<Item>                  &items,
-    const std::vector<VolumeMeshInput> &volumes);
-
 // Volume lifecycle synchronization helpers.
 void on_volume_deleted(
     std::vector<Item> &items,
@@ -402,7 +362,7 @@ inline void on_volume_transform_folded(
     on_volume_transform_folded(items, volume_uid, aligned, updated_local_mesh);
 }
 
-// Versioned ("v1") locale-independent 3MF codec (capped at <= 16 MiB, non-throwing).
+// Versioned ("v1"/"v2") locale-independent 3MF codec (capped at <= 16 MiB, non-throwing).
 std::string encode_3mf(const std::vector<Item> &items, uint32_t next_id);
 bool decode_3mf(std::string_view encoded, std::vector<Item> &out_items, uint32_t &out_next_id) noexcept;
 

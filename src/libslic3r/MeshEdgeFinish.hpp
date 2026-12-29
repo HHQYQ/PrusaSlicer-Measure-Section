@@ -14,6 +14,10 @@
 #include <type_traits>
 #include <vector>
 
+namespace Slic3r {
+struct StepTopology;
+}
+
 namespace Slic3r::MeshEdgeFinish {
 
 using Vec3 = Eigen::Matrix<double, 3, 1, Eigen::DontAlign>;
@@ -84,7 +88,9 @@ struct Analysis {
     std::vector<Edge> edges;
     // Candidate segments touch these facets, including neighboring coplanar facets.
     std::vector<std::vector<std::pair<size_t, size_t>>> facet_segments;
+    std::shared_ptr<const StepTopology> step_topology;
     mutable std::shared_ptr<MeshValidationCache> validation_cache;
+    bool rims_extracted = false;
 };
 
 struct Limits {
@@ -129,7 +135,9 @@ struct BedContactSelection {
 };
 
 std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen::Matrix3d &linear,
-    const Cancelled &cancelled, bool find_edges = true);
+    const Cancelled &cancelled, bool find_edges = true, const StepTopology *step_topo = nullptr,
+    bool find_rims = true);
+std::shared_ptr<Analysis> with_rims(const Analysis &base, const Cancelled &cancelled);
 std::shared_ptr<MeshValidationCache> make_mesh_validation_cache();
 bool valid_edited_mesh(const indexed_triangle_set &mesh, int64_t euler, MeshValidationCache *cache = nullptr);
 bool valid_edited_mesh_incremental(const indexed_triangle_set &mesh, const Analysis &source,

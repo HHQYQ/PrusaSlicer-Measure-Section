@@ -10,7 +10,10 @@
 #include "slic3r/GUI/ImGuiWrapper.hpp"
 #include "slic3r/GUI/MsgDialog.hpp"
 #include "slic3r/GUI/Plater.hpp"
+#include "slic3r/GUI/Sidebar.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/ChamferOffsetLimits.hpp"
+#include "libslic3r/FaceEditLimits.hpp"
 #include "libslic3r/AppConfig.hpp"
 #include "libslic3r/libslic3r.h"
 
@@ -20,6 +23,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <set>
 
 namespace Slic3r::GUI {
@@ -112,7 +116,7 @@ std::optional<GLGizmoFaceEdit::Target> GLGizmoFaceEdit::selected_target() const
     const auto &volume = *object->volumes.front();
     if (!volume.is_model_part() || volume.is_text() || volume.is_svg())
         return std::nullopt;
-    return Target{scene.geometry_id, volume.mesh_ptr(), scene.world_matrix(), volume.id().id};
+    return Target{scene.geometry_id, volume.mesh_ptr(), volume.valid_step_topology(), scene.world_matrix(), volume.id().id};
 }
 
 void GLGizmoFaceEdit::invalidate_preview()
@@ -127,14 +131,30 @@ void GLGizmoFaceEdit::invalidate_preview()
     set_dirty();
 }
 
+void GLGizmoFaceEdit::select_measured_rim(uint64_t uid, const Vec3d &center, const Vec3d &axis, double radius, int wall)
+{
+    sync_target();
+    if (!m_holes || !m_target || m_target->volume_uid != uid)
+        return;
+    reset_selection();
+    m_request.operation = FE::Operation::Diameter;
+    m_request.diameter_mode = FE::DiameterEditMode::TargetDiameter;
+    m_measured_rim = MeasuredRim{center, axis, radius, wall};
+    set_dirty();
+}
+
 void GLGizmoFaceEdit::reset_selection()
 {
+    m_measured_rim.reset();
     m_request.patches.clear();
+    m_chamfer_limits.reset();
     m_request.offset_axis = FE::OffsetAxis::Normal;
+    m_request.follow_chamfers = false;
     m_feature_frame.reset();
     m_request.reference_patch = -1;
     m_request.edge.reset();
     m_request.hole.reset();
+    m_opening_limits.reset();
     m_request.diameter_index = 0;
     m_request.diameter_targets.clear();
     m_request.diameter_deltas.clear();
@@ -205,7 +225,7 @@ void GLGizmoFaceEdit::start(Job job, int face)
             const auto cancelled = [&] { return stop->load(); };
             try {
                 if (job == Job::Analyze) {
-                    work.analysis = FE::analyze(target.mesh->its, target.pose.linear(), cancelled);
+                    work.analysis = FE::analyze(target.mesh->its, target.pose.linear(), cancelled, target.step_topology.get());
                     if (!work.analysis)
                         work.error = FE::Error::InvalidMesh;
                 } else if (job == Job::FindHole) {
@@ -230,6 +250,8 @@ void GLGizmoFaceEdit::start(Job job, int face)
                     if (result.error == FE::Error::None && !cancelled()) {
                         work.correspondence = std::make_shared<PinnedMeasure::EditCorrespondence>(
                             PinnedMeasure::EditCorrespondence::from_face_edit(result, analysis.get()));
+                        work.source_facets = result.source_facets;
+                        work.pending_step = MeshEditRecipe::make_face_edit_step(0, *analysis, request, result);
                         work.sync_token = {target.volume_uid, topo_sig, generation, target.pose, 0.};
                         work.shape = std::make_shared<const indexed_triangle_set>(std::move(result.mesh));
                     }
@@ -256,6 +278,7 @@ void GLGizmoFaceEdit::poll()
                 m_analysis = std::move(work.analysis);
                 m_analysis_failed = !m_analysis;
             } else if (m_job == Job::FindHole) {
+                m_opening_limits.reset();
                 m_request.hole = std::move(work.hole);
                 m_request.diameter_index = 0;
                 if (m_request.hole && m_request.operation == FE::Operation::Diameter) {
@@ -286,6 +309,27 @@ void GLGizmoFaceEdit::poll()
     }
     if (m_target && !m_analysis && !m_analysis_failed && !m_worker.valid())
         start(Job::Analyze);
+    if (m_target && m_analysis && m_measured_rim && !m_worker.valid()) {
+        const auto &a = *m_analysis->geometry;
+        const Matrix3d rot = m_target->pose.linear() * a.from_work;
+        const Vec3d origin = m_target->pose * a.local_origin;
+        const double tol = std::max(4. * a.tolerance, .001);
+        int face = m_measured_rim->wall;
+        for (const auto &rim : m_analysis->hole_rims) {
+            if (m_measured_rim->wall >= 0) break;
+            if ((origin + rot * rim.center - m_measured_rim->center).norm() > tol ||
+                std::abs(rim.radius - m_measured_rim->radius) > tol ||
+                std::abs((rot * a.patch_normals[rim.patch]).dot(m_measured_rim->axis)) < .9999)
+                continue;
+            if (face >= 0) { face = -1; break; }
+            face = rim.wall_face;
+        }
+        m_measured_rim.reset();
+        if (face >= 0)
+            start(Job::FindHole, face);
+        else
+            m_error = FE::Error::Selection;
+    }
     if (m_worker.valid())
         m_parent.schedule_extra_frame(33);
 }
@@ -442,6 +486,8 @@ void GLGizmoFaceEdit::pick(const Vec2d &mouse)
                 return;
             }
         }
+        if (operation == FE::Operation::Rotate)
+            m_rotation_limits = FE::rotation_limits(*m_analysis, m_request.patches.front(), *m_request.edge);
         m_pick_reference = false;
     } else if (hole_operation(operation)) {
         reset_selection();
@@ -458,6 +504,8 @@ void GLGizmoFaceEdit::pick(const Vec2d &mouse)
         m_request.patches.assign(1, patch);
         if (operation == FE::Operation::Offset && !FE::offset_direction(*m_analysis, patch, m_request.offset_axis))
             m_request.offset_axis = FE::OffsetAxis::Normal;
+        if (operation == FE::Operation::Offset)
+            m_chamfer_limits = FE::chamfer_offset_limits(*m_analysis, patch, m_request.offset_axis);
         m_request.reference_patch = -1;
         m_request.edge.reset();
     }
@@ -483,14 +531,103 @@ void GLGizmoFaceEdit::apply()
         if (confirm.ShowModal() != wxID_YES || !(selected_target() == target) || !m_preview.shape)
             return;
     }
+    bool delete_suppressed = false;
+    if (m_preview.pending_step && volume->edit_recipe.has_suppressed_steps()) {
+        int suppressed_cnt = 0;
+        for (const auto &s : volume->edit_recipe.steps)
+            if (s.suppressed)
+                ++suppressed_cnt;
+        const wxString qmsg = wxString::Format(
+            _L("This part has %d suppressed step(s) in the Feature Tree. Permanently delete them before applying this new edit?"),
+            suppressed_cnt) + "\n\n" +
+            _L("Yes: delete suppressed steps and apply") + "\n" +
+            _L("No: keep suppressed steps and append at end");
+        MessageDialog ask(plater, qmsg, _L("Feature Tree"), wxYES_NO | wxCANCEL | wxICON_QUESTION);
+        const int ans = ask.ShowModal();
+        if (ans == wxID_CANCEL || !(selected_target() == target) || !m_preview.shape)
+            return;
+        delete_suppressed = (ans == wxID_YES);
+    }
     Work result = std::move(m_preview);
     Plater::TakeSnapshot snapshot(plater, on_get_name());
     auto *object = plater->model().objects[index];
     volume = object->volumes.front();
     const uint64_t old_uid = volume->id().id;
+    const auto old_topo = volume->valid_step_topology();
     const indexed_triangle_set old_mesh = !object->pinned_measurements.empty() ? volume->mesh().its : indexed_triangle_set{};
     plater->clear_before_change_mesh(index, _u8L("Surface painting was removed after face editing."));
+    if (result.pending_step) {
+        if (volume->edit_recipe.empty() || !volume->edit_recipe.has_base_snapshot()) {
+            volume->edit_recipe.source_input_file      = volume->source.input_file;
+            volume->edit_recipe.source_object_idx      = volume->source.object_idx;
+            volume->edit_recipe.source_volume_idx      = volume->source.volume_idx;
+            volume->edit_recipe.source_volume_name     = volume->name;
+            volume->edit_recipe.source_mesh_offset     = volume->source.mesh_offset;
+            volume->edit_recipe.source_in_inches       = volume->source.is_converted_from_inches;
+            volume->edit_recipe.source_in_meters       = volume->source.is_converted_from_meters;
+            volume->edit_recipe.has_step_deflections   = volume->source.has_step_deflections;
+            volume->edit_recipe.step_linear_deflection = volume->source.step_linear_deflection;
+            volume->edit_recipe.step_angle_deflection  = volume->source.step_angle_deflection;
+            if (volume->edit_recipe.empty()) {
+                volume->edit_recipe.base_mesh          = std::make_shared<const indexed_triangle_set>(volume->mesh().its);
+                volume->edit_recipe.base_step_topology = old_topo;
+                volume->edit_recipe.source_mtime_sec   = MeshEditRecipe::query_file_mtime_sec(volume->source.input_file);
+                volume->edit_recipe.source_fingerprint = MeshEditRecipe::compute_mesh_fingerprint(volume->mesh().its);
+                volume->edit_recipe.source_format      = MeshEditRecipe::detect_source_format(volume->source.input_file, old_topo != nullptr);
+            }
+        }
+        if (delete_suppressed) {
+            auto &steps = volume->edit_recipe.steps;
+            steps.erase(std::remove_if(steps.begin(), steps.end(), [](const MeshEditRecipe::Step &s) { return s.suppressed; }), steps.end());
+        }
+        result.pending_step->step_id     = volume->edit_recipe.next_step_id++;
+        result.pending_step->suppressed  = false;
+        result.pending_step->last_status = MeshEditRecipe::TargetStatus::Applied;
+        result.pending_step->last_reason.clear();
+        volume->edit_recipe.steps.push_back(std::move(*result.pending_step));
+    }
     volume->set_mesh_and_convex_hull(std::move(result.mesh), std::move(result.hull));
+    if (old_topo && result.source_facets.size() == volume->mesh().its.indices.size()) {
+        std::set<uint32_t> demoted;
+        const auto &new_its = volume->mesh().its;
+        for (size_t ni = 0; ni < result.source_facets.size(); ++ni) {
+            const uint32_t oi = result.source_facets[ni];
+            if (oi == UINT32_MAX || oi >= old_topo->triangle_face_ids.size())
+                continue;
+            const uint32_t fid = old_topo->triangle_face_ids[oi];
+            if (fid >= old_topo->faces.size())
+                continue;
+            const OCCTFaceTopology &ft = old_topo->faces[fid];
+            const auto &tri = new_its.indices[ni];
+            if (ft.kind == OCCTSurfaceKind::Plane) {
+                const Vec3d orig(ft.origin[0], ft.origin[1], ft.origin[2]);
+                const Vec3d ax(ft.axis[0], ft.axis[1], ft.axis[2]);
+                for (int k = 0; k < 3; ++k) {
+                    if (std::abs((new_its.vertices[size_t(tri[k])].cast<double>() - orig).dot(ax)) > 0.005) {
+                        demoted.insert(fid);
+                        break;
+                    }
+                }
+            } else if (ft.kind == OCCTSurfaceKind::Cylinder || ft.kind == OCCTSurfaceKind::Cone) {
+                const Vec3d orig(ft.origin[0], ft.origin[1], ft.origin[2]);
+                const Vec3d ax(ft.axis[0], ft.axis[1], ft.axis[2]);
+                for (int k = 0; k < 3; ++k) {
+                    const Vec3d d = new_its.vertices[size_t(tri[k])].cast<double>() - orig;
+                    const double h = d.dot(ax);
+                    const double r_pt = (d - h * ax).norm();
+                    const double r_exp = ft.kind == OCCTSurfaceKind::Cylinder ? ft.radius : (ft.radius + h * std::tan(ft.semi_angle));
+                    if (std::abs(r_pt - r_exp) > std::max(0.01, 0.002 * std::max(1.0, r_exp))) {
+                        demoted.insert(fid);
+                        break;
+                    }
+                }
+            }
+        }
+        std::vector<std::pair<uint32_t, OCCTFaceTopology>> updates;
+        for (uint32_t fid : demoted)
+            updates.emplace_back(fid, OCCTFaceTopology{});
+        volume->set_step_topology(old_topo->remapped_after_edit(new_its, result.source_facets, updates));
+    }
     volume->discard_splittable();
     volume->set_new_unique_id();
     if (!object->pinned_measurements.empty()) {
@@ -506,11 +643,11 @@ void GLGizmoFaceEdit::apply()
                 item.second.volume_uid = new_uid;
         }
     }
-    volume->source = ModelVolume::Source();
     object->invalidate_bounding_box();
     plater->changed_mesh(index);
     wxGetApp().obj_list()->update_info_items(index);
     wxGetApp().obj_list()->update_item_error_icon(index, -1);
+    plater->sidebar().update_feature_tree();
     sync_target();
 }
 
@@ -580,7 +717,7 @@ void GLGizmoFaceEdit::update_lines()
         };
         for (int patch : m_request.patches) {
             fill_patch(selected, selected_fill, patch);
-            if (op == FE::Operation::Offset || op == FE::Operation::Align)
+            if (m_request.follow_chamfers && (op == FE::Operation::Offset || op == FE::Operation::Align))
                 for (const auto &[bevel, backing] : FE::attached_chamfers(*m_analysis, patch))
                     fill_patch(selected, selected_fill, bevel);
         }
@@ -874,8 +1011,11 @@ void GLGizmoFaceEdit::on_render_input_window(float x, float y, float bottom_limi
             ImGui::PopTextWrapPos();
         };
         ImGui::TextColored(ImVec4(1.f, .58f, .18f, 1.f), "%s", _u8L("Orange: editing selection").c_str());
-        if (op == FE::Operation::Offset)
-            help(_u8L("Supported perimeter chamfers follow the selected face."));
+        if ((op == FE::Operation::Offset || op == FE::Operation::Align) &&
+            ImGui::Checkbox(_u8L("Follow perimeter chamfers").c_str(), &m_request.follow_chamfers)) {
+            m_lines_dirty = true;
+            invalidate_preview();
+        }
         if (op == FE::Operation::MoveHole && !m_request.use_batch_targets && ImGui::Checkbox(_u8L("Set distance to reference edge").c_str(), &m_by_edge)) {
             m_request.edge.reset();
             m_pick_reference = false;
@@ -917,6 +1057,7 @@ void GLGizmoFaceEdit::on_render_input_window(float x, float y, float bottom_limi
                     m_imgui->disabled_begin(disabled);
                     if (ImGui::Selectable(directions[i].c_str(), axis == m_request.offset_axis)) {
                         m_request.offset_axis = axis;
+                        m_chamfer_limits = FE::chamfer_offset_limits(*m_analysis, patch, axis);
                         invalidate_preview();
                     }
                     m_imgui->disabled_end();
@@ -1078,12 +1219,52 @@ void GLGizmoFaceEdit::on_render_input_window(float x, float y, float bottom_limi
             invalidate_preview();
         }
 
-        m_imgui->disabled_begin(!selected || (m_request.use_batch_targets && m_request.target_holes.empty()) ||
+        bool outside_limits = false;
+        if (selected && op == FE::Operation::Rotate && m_request.edge) {
+            const auto [lo, hi] = m_rotation_limits;
+            outside_limits = !std::isfinite(m_request.value) || m_request.value < lo || m_request.value > hi;
+            ImGui::Text(_u8L("Rotation limits: %.3f to %.3f degrees").c_str(),
+                std::ceil(lo * 1000.) / 1000., std::floor(hi * 1000.) / 1000.);
+        }
+        if (hole && m_request.hole && !m_request.use_batch_targets && m_request.hole->diameters.size() == 1 &&
+            (op == FE::Operation::Diameter || !m_by_edge)) {
+            const bool move = op == FE::Operation::MoveHole;
+            if (!m_opening_limits || (move && !m_limit_direction.isApprox(m_request.direction))) {
+                m_limit_direction = m_request.direction;
+                m_opening_limits = FE::opening_limits(*m_analysis, *m_request.hole, move, m_limit_direction);
+            }
+            auto [lo, hi] = *m_opening_limits;
+            const bool delta = m_request.diameter_mode == FE::DiameterEditMode::DeltaOffset;
+            if (!move && delta) {
+                lo -= m_request.hole->diameters.front();
+                hi -= m_request.hole->diameters.front();
+            }
+            const double value = move ? m_request.value :
+                (delta ? m_request.diameter_deltas.front() : m_request.diameter_targets.front());
+            if (std::isfinite(lo) && std::isfinite(hi)) {
+                outside_limits = !std::isfinite(value) || value < lo || value > hi;
+                if (outside_limits) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.f, .35f, .2f, 1.f));
+                ImGui::Text(_u8L("Opening limits: %.4f to %.4f %s").c_str(),
+                    std::ceil(lo * scale * 10000.) / 10000., std::floor(hi * scale * 10000.) / 10000., unit);
+                if (outside_limits) ImGui::PopStyleColor();
+            }
+        }
+        if (op == FE::Operation::Offset && selected && m_chamfer_limits) {
+            const auto [lo, hi] = *m_chamfer_limits;
+            outside_limits = !std::isfinite(m_request.value) || m_request.value < lo || m_request.value > hi;
+            if (outside_limits)
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.f, .35f, .2f, 1.f));
+            ImGui::Text(_u8L("Chamfer offset: min %.4f, max %.4f %s").c_str(),
+                std::ceil(lo * scale * 10000.) / 10000., std::floor(hi * scale * 10000.) / 10000., unit);
+            if (outside_limits)
+                ImGui::PopStyleColor();
+        }
+        m_imgui->disabled_begin(outside_limits || !selected || (m_request.use_batch_targets && m_request.target_holes.empty()) ||
             (needs_ref && (!has_ref || m_pick_reference)) || m_worker.valid());
         const bool preview = ImGuiPureWrap::button(_u8L("Preview"));
         m_imgui->disabled_end();
         ImGui::SameLine();
-        m_imgui->disabled_begin(!m_preview.shape || m_worker.valid());
+        m_imgui->disabled_begin(outside_limits || !m_preview.shape || m_worker.valid());
         const bool apply_now = ImGuiPureWrap::button(_u8L("Apply"));
         m_imgui->disabled_end();
         ImGui::SameLine();
@@ -1097,7 +1278,7 @@ void GLGizmoFaceEdit::on_render_input_window(float x, float y, float bottom_limi
         else if (apply_now)
             apply();
         if (m_worker.valid())
-            ImGuiPureWrap::text(m_job == Job::FindHole ? _u8L("Identifying the hole...") :
+            ImGuiPureWrap::text((m_job == Job::FindHole || m_job == Job::MatchHoles) ? _u8L("Identifying the hole...") :
                 m_job == Job::Hull ? _u8L("Preparing to apply...") : _u8L("Computing preview..."));
         else if (m_preview.shape) {
             const std::array<std::string, 3> views{_u8L("Overlay"), _u8L("Before edit"), _u8L("After edit")};
@@ -1122,6 +1303,16 @@ void GLGizmoFaceEdit::on_render_input_window(float x, float y, float bottom_limi
         }
         if (!m_worker.valid() && m_error != FE::Error::None)
             help(error_text(m_error));
+    }
+    if (const int obj_idx = m_parent.get_selection().get_object_idx(); obj_idx >= 0) {
+        const auto *model_obj = wxGetApp().plater()->model().objects[obj_idx];
+        if (model_obj && !model_obj->volumes.empty()) {
+            const ModelVolume *vol = model_obj->volumes.front();
+            if (vol->has_valid_step_topology())
+                ImGuiPureWrap::text(_u8L("STEP exact topology active"));
+            if (!vol->edit_recipe.empty())
+                ImGui::Text(_u8L("Edit recipe: %d step(s) (see Feature Tree)").c_str(), int(vol->edit_recipe.steps.size()));
+        }
     }
     const bool close = ImGuiPureWrap::button(_u8L("Cancel"));
     ImGuiPureWrap::end();
@@ -1322,6 +1513,8 @@ void GLGizmoFaceEdit::render_handles()
     if (drag.squaredNorm() > 0.) {
         if (offset || by_edge) {
             m_request.value += drag.dot(linear) / linear.squaredNorm();
+            if (offset && m_chamfer_limits)
+                m_request.value = std::clamp(m_request.value, m_chamfer_limits->first, m_chamfer_limits->second);
             if (by_edge)
                 m_request.value = std::max(0., m_request.value);
         } else {

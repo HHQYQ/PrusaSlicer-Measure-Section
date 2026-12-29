@@ -27,6 +27,8 @@
 #include "TriangleSelector.hpp"
 #include "ViewTransparency.hpp"
 #include "PinnedMeasurement.hpp"
+#include "StepTopology.hpp"
+#include "MeshEditRecipe.hpp"
 #include "Feature/FullSpectrum/VirtualExtruder.hpp"
 
 #include <map>
@@ -767,11 +769,15 @@ public:
         bool is_converted_from_inches{ false };
         bool is_converted_from_meters{ false };
         bool is_from_builtin_objects{ false };
+        bool has_step_deflections{ false };
+        double step_linear_deflection{ 0. };
+        double step_angle_deflection{ 0. };
 
         template<class Archive> void serialize(Archive& ar) { 
             //FIXME Vojtech: Serialize / deserialize only if the Source is set.
             // likely testing input_file or object_idx would be sufficient.
-            ar(input_file, object_idx, volume_idx, mesh_offset, transform, is_converted_from_inches, is_converted_from_meters, is_from_builtin_objects);
+            ar(input_file, object_idx, volume_idx, mesh_offset, transform, is_converted_from_inches, is_converted_from_meters, is_from_builtin_objects,
+               has_step_deflections, step_linear_deflection, step_angle_deflection);
         }
     };
     Source              source;
@@ -815,19 +821,26 @@ public:
     // The triangular model.
     const TriangleMesh& mesh() const { return *m_mesh.get(); }
     std::shared_ptr<const TriangleMesh> mesh_ptr() const { return m_mesh; }
-    void                set_mesh(const TriangleMesh &mesh) { m_mesh = std::make_shared<const TriangleMesh>(mesh); }
-    void                set_mesh(TriangleMesh &&mesh) { m_mesh = std::make_shared<const TriangleMesh>(std::move(mesh)); }
-    void                set_mesh(const indexed_triangle_set &mesh) { m_mesh = std::make_shared<const TriangleMesh>(mesh); }
-    void                set_mesh(indexed_triangle_set &&mesh) { m_mesh = std::make_shared<const TriangleMesh>(std::move(mesh)); }
-    void                set_mesh(std::shared_ptr<const TriangleMesh> &mesh) { m_mesh = mesh; }
-    void                set_mesh(std::unique_ptr<const TriangleMesh> &&mesh) { m_mesh = std::move(mesh); }
+    void                set_mesh(const TriangleMesh &mesh) { m_mesh = std::make_shared<const TriangleMesh>(mesh); m_step_topology.reset(); }
+    void                set_mesh(TriangleMesh &&mesh) { m_mesh = std::make_shared<const TriangleMesh>(std::move(mesh)); m_step_topology.reset(); }
+    void                set_mesh(const indexed_triangle_set &mesh) { m_mesh = std::make_shared<const TriangleMesh>(mesh); m_step_topology.reset(); }
+    void                set_mesh(indexed_triangle_set &&mesh) { m_mesh = std::make_shared<const TriangleMesh>(std::move(mesh)); m_step_topology.reset(); }
+    void                set_mesh(std::shared_ptr<const TriangleMesh> &mesh) { m_mesh = mesh; m_step_topology.reset(); }
+    void                set_mesh(std::unique_ptr<const TriangleMesh> &&mesh) { m_mesh = std::move(mesh); m_step_topology.reset(); }
     void                set_mesh_and_convex_hull(std::shared_ptr<const TriangleMesh> mesh, std::shared_ptr<const TriangleMesh> hull)
     {
         m_mesh = std::move(mesh);
         m_convex_hull = std::move(hull);
+        m_step_topology.reset();
     }
-	void				reset_mesh() { m_mesh = std::make_shared<const TriangleMesh>(); }
+	void				reset_mesh() { m_mesh = std::make_shared<const TriangleMesh>(); m_step_topology.reset(); }
     const std::shared_ptr<const TriangleMesh>& get_mesh_shared_ptr() const { return m_mesh; }
+
+    std::shared_ptr<const StepTopology> valid_step_topology() const;
+    bool                has_valid_step_topology() const { return valid_step_topology() != nullptr; }
+    void                set_step_topology(std::shared_ptr<StepTopology> topo) { m_step_topology = std::move(topo); }
+
+    MeshEditRecipe::VolumeRecipe edit_recipe;
     // Configuration parameters specific to an object model geometry or a modifier volume, 
     // overriding the global Slic3r settings and the ModelObject settings.
     ModelConfigObject	config;
@@ -969,6 +982,7 @@ private:
     ModelObject*                    	object;
     // The triangular model.
     std::shared_ptr<const TriangleMesh> m_mesh;
+    std::shared_ptr<StepTopology>       m_step_topology;
     // Is it an object to be printed, or a modifier volume?
     ModelVolumeType                 	m_type;
     t_model_material_id             	m_material_id;
@@ -1020,7 +1034,8 @@ private:
         name(other.name), source(other.source), m_mesh(other.m_mesh), m_convex_hull(other.m_convex_hull),
         config(other.config), m_type(other.m_type), object(object), m_transformation(other.m_transformation),
         supported_facets(other.supported_facets), seam_facets(other.seam_facets), mm_segmentation_facets(other.mm_segmentation_facets),
-        fuzzy_skin_facets(other.fuzzy_skin_facets), cut_info(other.cut_info), text_configuration(other.text_configuration), emboss_shape(other.emboss_shape)
+        fuzzy_skin_facets(other.fuzzy_skin_facets), cut_info(other.cut_info), text_configuration(other.text_configuration), emboss_shape(other.emboss_shape),
+        m_step_topology(other.m_step_topology), edit_recipe(other.edit_recipe)
     {
 		assert(this->id().valid()); 
         assert(this->config.id().valid()); 
@@ -1106,6 +1121,15 @@ private:
 				this->calculate_convex_hull();
 		} else
 			m_convex_hull.reset();
+        bool has_step_topo = false;
+        ar(has_step_topo);
+        if (has_step_topo) {
+            m_step_topology = std::make_shared<StepTopology>();
+            ar(*m_step_topology);
+        } else {
+            m_step_topology.reset();
+        }
+        ar(edit_recipe);
 	}
 	template<class Archive> void save(Archive &ar) const {
 		bool has_convex_hull = m_convex_hull.get() != nullptr;
@@ -1119,6 +1143,11 @@ private:
         cereal::save(ar, emboss_shape);
 		if (has_convex_hull)
 			cereal::save_optional(ar, m_convex_hull);
+        bool has_step_topo = (m_step_topology != nullptr);
+        ar(has_step_topo);
+        if (has_step_topo)
+            ar(*m_step_topology);
+        ar(edit_recipe);
 	}
 };
 

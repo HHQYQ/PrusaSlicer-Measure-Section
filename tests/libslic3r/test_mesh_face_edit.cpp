@@ -1,5 +1,7 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
 #include "libslic3r/MeshFaceEdit.hpp"
+#include "libslic3r/ChamferOffsetLimits.hpp"
+#include "libslic3r/FaceEditLimits.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/libslic3r.h"
 
@@ -134,6 +136,19 @@ void hole_cases(const std::filesystem::path &directory)
         std::cout << name << std::endl;
         const bool through = std::string(name) != "blind";
         const auto original = plate(profile, through);
+        if (profile.front().second == profile[1].second) {
+            namespace EF = Slic3r::MeshEdgeFinish;
+            const auto edges = EF::analyze(original, Eigen::Matrix3d::Identity(), run);
+            check(bool(edges), "analyze bore for edge finish");
+            bool found = false;
+            for (const auto &edge : edges->edges)
+                if (edge.kind == EF::Kind::Rim && edge.normal.z() > 0.99 &&
+                    std::abs((edge.center + edges->local_origin).z() - profile.front().first) < 0.001) {
+                    near(profile.front().first - profile[1].first, edge.depth, "stop at first shoulder or floor");
+                    found = true;
+                }
+            check(found, "top bore rim");
+        }
         fixtures(directory, name, original);
         auto a = prepare(original);
         auto hole = locate_hole(*a);
@@ -143,6 +158,12 @@ void hole_cases(const std::filesystem::path &directory)
         Request r;
         r.hole = hole;
         r.operation = Operation::Diameter;
+        if (expected_stages == 1) {
+            const auto diameter = opening_limits(*a, *hole, false, Vec3::Zero());
+            const auto move = opening_limits(*a, *hole, true, Vec3::UnitX());
+            check(diameter.first > 0. && diameter.second > hole->diameters.front() && std::isfinite(diameter.second), "bore limits");
+            check(move.first < -3. && move.second > 3. && std::isfinite(move.first) && std::isfinite(move.second), "move limits");
+        }
         for (const double increment : {1., -1.}) {
             r.value = hole->diameters.front() + increment;
             const auto edited = edit(*a, r, run);
@@ -230,6 +251,9 @@ void planar_cases(const std::filesystem::path &directory)
     const auto a = prepare(original, 1.5);
     const int cap = planar(*a, Vec3::UnitZ(), 8.);
     const int bottom = planar(*a, -Vec3::UnitZ(), 0.);
+    const auto hinge = a->patches[cap].loops.front().front();
+    const auto bounds = rotation_limits(*a, cap, {hinge.from, hinge.to});
+    check(bounds.first < 0. && bounds.second > 0. && bounds.second - bounds.first < 180., "rotation limits");
     Request r;
     r.patches = {cap};
     r.value = 2.;
@@ -337,6 +361,11 @@ void planar_cases(const std::filesystem::path &directory)
     const auto beveled = prepare(chamfered);
     const int beveled_top = planar(*beveled, Vec3::UnitZ(), 10.);
     check(attached_chamfers(*beveled, beveled_top).size() == 4, "detect four attached bevel faces");
+    const int slope = attached_chamfers(*beveled, beveled_top).front().first;
+    const auto range = chamfer_offset_limits(*beveled, slope, OffsetAxis::Normal);
+    check(range && std::abs(range->second - std::sqrt(.5)) < .001 &&
+        std::abs(range->first + 9. * std::sqrt(.5)) < .001, "chamfer normal offset bounds");
+    check(!chamfer_offset_limits(*beveled, beveled_top, OffsetAxis::Normal), "no bevel bounds on flat top");
     r = {};
     r.patches = {beveled_top};
     r.offset_axis = OffsetAxis::X;
@@ -344,9 +373,23 @@ void planar_cases(const std::filesystem::path &directory)
     r.patches = {int(std::max_element(beveled->geometry->patch_normals.begin(), beveled->geometry->patch_normals.end(),
         [](const Vec3 &a, const Vec3 &b) { return a.x() < b.x(); }) - beveled->geometry->patch_normals.begin())};
     r.value = 1.;
+    r.follow_chamfers = true;
     check(edit(*beveled, r, run).error == Error::None, "offset the side along X");
     r.patches = {beveled_top};
     r.offset_axis = OffsetAxis::Z;
+    // Default follow_chamfers == false: offsetting the top face leaves the bevel planes fixed (lower bevel vertices stay at z = 9).
+    r.follow_chamfers = false;
+    check(!Request{}.follow_chamfers, "follow_chamfers defaults to false");
+    r.value = -0.5;
+    result = edit(*beveled, r, run);
+    check(result.error == Error::None, "offset top without following perimeter chamfers");
+    for (const auto &p : result.mesh.vertices) {
+        if (p.z() < .001)
+            continue;
+        near(std::abs(p.x()) > 9.75 ? 9. : 9.5, p.z(), "bevel plane stays fixed when follow_chamfers is false");
+    }
+    // Opt-in follow_chamfers == true: perimeter chamfers follow the selected top face.
+    r.follow_chamfers = true;
     for (double displacement : {2., -2.}) {
         r.value = displacement;
         result = edit(*beveled, r, run);
@@ -527,6 +570,18 @@ void check_feed_base(const char *path, const std::filesystem::path &directory)
         ++matched;
         Request request;
         request.patches = {int(id)};
+        const auto limits = chamfer_offset_limits(*analysis, int(id), OffsetAxis::Normal);
+        const auto along = chamfer_offset_limits(*analysis, int(id), OffsetAxis::Y);
+        check(limits && along && limits->first < -2. && limits->first > -15. && limits->second > .05,
+            "feed base chamfer limits");
+        near(limits->first, normal.y() * (normal.y() < 0. ? along->second : along->first), "signed axis limit");
+        for (double endpoint : {limits->first, limits->second}) {
+            request.value = endpoint;
+            const auto preview = edit(*analysis, request, run);
+            std::cout << "offset endpoint " << endpoint << " error=" << int(preview.error) << std::endl;
+            check(preview.error == Error::None, "feed base limit must preview");
+        }
+        std::cout << "offset bounds " << limits->first << " .. " << limits->second << std::endl;
         request.value = -2.;
         const auto result = edit(*analysis, request, run);
         std::cout << "chamfer " << id << " Y=" << point.y() << " error=" << int(result.error) << std::endl;

@@ -1,14 +1,18 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
-#include "MeshEdgeFinish.hpp"
+#include "MeshEdgeFinishCutter.hpp"
+#include "StepTopology.hpp"
 
 #include <Eigen/LU>
 #include <Eigen/SVD>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_reduce.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Slic3r::MeshEdgeFinish {
 namespace {
@@ -174,13 +178,37 @@ bool planar_patches(Analysis &out, const Neighbors &neighbors, Borders *borders,
         const int patch = int(out.patch_normals.size());
         const Vec3 &normal = normals[f];
         const Vec3 &origin = mesh.vertices[mesh.indices[f][0]];
-        out.patch_normals.push_back(normal);
+        const uint32_t seed_fid = out.step_topology ? out.step_topology->face_id_for_triangle(size_t(f)) : kInvalidStepFaceId;
+        const OCCTFaceTopology *seed_ft = out.step_topology ? out.step_topology->face_for_triangle(size_t(f)) : nullptr;
+        Vec3 patch_normal = normal;
+        if (seed_ft && seed_ft->kind == OCCTSurfaceKind::Plane) {
+            const Vec3 cad_n(seed_ft->axis[0], seed_ft->axis[1], seed_ft->axis[2]);
+            if (cad_n.norm() > 1e-12 && cad_n.normalized().dot(normal) > 0.99)
+                patch_normal = cad_n.normalized();
+        }
+        out.patch_normals.push_back(patch_normal);
         queue.assign(1, f);
         out.face_patch[f] = patch;
         for (size_t i = 0; i < queue.size(); ++i)
             for (int n : neighbors[queue[i]]) {
                 if (out.face_patch[n] != -1 || normals[n].dot(normal) < plane_angle)
                     continue;
+                if (out.step_topology) {
+                    const uint32_t nb_fid = out.step_topology->face_id_for_triangle(size_t(n));
+                    const OCCTFaceTopology *nb_ft = out.step_topology->face_for_triangle(size_t(n));
+                    const bool seed_is_plane = seed_ft && seed_ft->kind == OCCTSurfaceKind::Plane;
+                    const bool nb_is_plane   = nb_ft && nb_ft->kind == OCCTSurfaceKind::Plane;
+                    if (seed_is_plane != nb_is_plane)
+                        continue;
+                    if (seed_is_plane && nb_is_plane && seed_fid != nb_fid)
+                        continue;
+                    const bool seed_is_curved = seed_ft && (seed_ft->kind == OCCTSurfaceKind::Cylinder || seed_ft->kind == OCCTSurfaceKind::Cone);
+                    const bool nb_is_curved   = nb_ft && (nb_ft->kind == OCCTSurfaceKind::Cylinder || nb_ft->kind == OCCTSurfaceKind::Cone);
+                    if (seed_is_plane && nb_is_curved)
+                        continue;
+                    if (seed_is_curved && nb_is_plane)
+                        continue;
+                }
                 const auto &ids = mesh.indices[n];
                 if (std::abs(normal.dot(mesh.vertices[ids[0]] - origin)) <= out.tolerance &&
                     std::abs(normal.dot(mesh.vertices[ids[1]] - origin)) <= out.tolerance &&
@@ -202,10 +230,46 @@ bool planar_patches(Analysis &out, const Neighbors &neighbors, Borders *borders,
     return true;
 }
 
+Borders build_borders(const Analysis &out)
+{
+    Borders borders(out.patch_normals.size());
+    for (int face = 0; face < int(out.mesh.indices.size()); ++face)
+        for (int slot = 0; slot < 3; ++slot) {
+            const int other = out.face_neighbors[face][slot], patch = out.face_patch[face];
+            if (out.face_patch[other] != patch)
+                borders[patch].push_back({out.mesh.indices[face][slot], out.mesh.indices[face][(slot + 1) % 3], face, other});
+        }
+    return borders;
+}
+
+void finalize_edges(Analysis &out)
+{
+    if (out.mesh.vertices.empty())
+        return;
+    Vec3 lower = out.mesh.vertices.front(), upper = lower;
+    for (const Vec3 &p : out.mesh.vertices) {
+        lower = lower.cwiseMin(p);
+        upper = upper.cwiseMax(p);
+    }
+    const double extent = (upper - lower).norm();
+    for (Edge &edge : out.edges)
+        edge.retreat = std::min(edge.retreat, extent);
+    out.facet_segments.assign(out.mesh.indices.size(), {});
+    for (size_t i = 0; i < out.edges.size(); ++i)
+        for (size_t j = 0; j < out.edges[i].segments.size(); ++j) {
+            const Segment &s = out.edges[i].segments[j];
+            for (int f : {s.face, s.other_face}) {
+                out.facet_segments[f].emplace_back(i, j);
+                for (int next : out.face_neighbors[f])
+                    out.facet_segments[next].emplace_back(i, j);
+            }
+        }
+}
+
 // Distance to the first boundary in a support plane, across a strip swept
 // perpendicular to the edge. Subsequent 3D validation also checks its corners.
 double strip_limit(const Analysis &a, const std::vector<Segment> &border, int from, int to, const Vec3 &side,
-    const std::vector<int> &excluded, bool skip_vertical_ends = false)
+    const std::vector<int> &excluded)
 {
     const Vec3 origin = a.mesh.vertices[from];
     const Vec3 axis = (a.mesh.vertices[to] - origin).normalized();
@@ -217,9 +281,6 @@ double strip_limit(const Analysis &a, const std::vector<Segment> &border, int fr
             continue;
         const Vec3 u = a.mesh.vertices[s.from] - origin, v = a.mesh.vertices[s.to] - origin;
         const double x = u.dot(axis), y = v.dot(axis), du = u.dot(side), dv = v.dot(side);
-        if (skip_vertical_ends && std::abs(x - y) <= eps &&
-            (std::abs(x) <= eps || std::abs(x - length) <= eps))
-            continue;
         if (std::max(x, y) < eps || std::min(x, y) > length - eps || std::max(du, dv) <= eps)
             continue;
         double lo = 0., hi = 1.;
@@ -228,8 +289,13 @@ double strip_limit(const Analysis &a, const std::vector<Segment> &border, int fr
             lo = std::max(lo, std::min(t0, t1));
             hi = std::min(hi, std::max(t0, t1));
         }
-        if (lo <= hi)
-            best = std::min(best, std::max(0., std::min(du + lo * (dv - du), du + hi * (dv - du))));
+        if (lo <= hi) {
+            const double d_lo = du + lo * (dv - du);
+            const double d_hi = du + hi * (dv - du);
+            if (std::max(d_lo, d_hi) <= eps)
+                continue;
+            best = std::min(best, std::max(0., std::min(d_lo, d_hi)));
+        }
     }
     return best;
 }
@@ -237,12 +303,62 @@ double strip_limit(const Analysis &a, const std::vector<Segment> &border, int fr
 void recognize_rim(Analysis &a, const Borders &borders, int patch, const std::vector<Segment> &loop,
     std::vector<bool> &curved)
 {
-    if (loop.size() < 24)
-        return;
     const Vec3 normal = a.patch_normals[patch];
+    const Vec3 origin = a.mesh.vertices[loop.front().from];
+
+    // Check if every adjacent wall face in this closed loop belongs to a coaxial analytical STEP cylinder.
+    bool step_cyl_ok = false;
+    Vec3 step_center = Vec3::Zero();
+    double step_radius = 0.;
+    bool step_internal = false;
+    if (a.step_topology && loop.size() >= 8) {
+        const OCCTFaceTopology *ft0 = a.step_topology->face_for_triangle(size_t(loop.front().other_face));
+        if (ft0 && ft0->kind == OCCTSurfaceKind::Cylinder && ft0->radius > a.tolerance) {
+            const Vec3 ax0(ft0->axis[0], ft0->axis[1], ft0->axis[2]);
+            const double ax0_n = ax0.norm();
+            if (ax0_n > 1e-12 && std::abs((ax0 / ax0_n).dot(normal)) > 1. - 1e-4) {
+                const Vec3 ax_u = ax0 / ax0_n;
+                const Vec3 orig0(ft0->origin[0], ft0->origin[1], ft0->origin[2]);
+                const double t_plane = normal.dot(origin - orig0) / normal.dot(ax_u);
+                const Vec3 proj_c = orig0 + t_plane * ax_u;
+                const double r0 = ft0->radius;
+                const double tol_match = std::max(1e-3, 1e-4 * r0);
+                bool all_match = true;
+                for (const Segment &s : loop) {
+                    const OCCTFaceTopology *ft = a.step_topology->face_for_triangle(size_t(s.other_face));
+                    if (!ft || ft->kind != OCCTSurfaceKind::Cylinder || ft->is_internal != ft0->is_internal ||
+                        std::abs(ft->radius - r0) > tol_match) {
+                        all_match = false;
+                        break;
+                    }
+                    const Vec3 axi(ft->axis[0], ft->axis[1], ft->axis[2]);
+                    if (axi.norm() <= 1e-12 || std::abs(axi.normalized().dot(ax_u)) <= 1. - 1e-4) {
+                        all_match = false;
+                        break;
+                    }
+                    const Vec3 oi(ft->origin[0], ft->origin[1], ft->origin[2]);
+                    const Vec3 d = oi - proj_c;
+                    if ((d - d.dot(ax_u) * ax_u).norm() > tol_match) {
+                        all_match = false;
+                        break;
+                    }
+                }
+                if (all_match) {
+                    step_cyl_ok = true;
+                    step_center = proj_c;
+                    step_radius = r0;
+                    step_internal = ft0->is_internal;
+                }
+            }
+        }
+    }
+
+    const size_t min_sides = step_cyl_ok ? 8u : 24u;
+    if (loop.size() < min_sides)
+        return;
+
     std::vector<int> corners;
     Vec3 area = Vec3::Zero();
-    const Vec3 origin = a.mesh.vertices[loop.front().from];
     for (size_t i = 0; i < loop.size(); ++i) {
         const Vec3 p = a.mesh.vertices[loop[i].from];
         const Vec3 u = p - a.mesh.vertices[loop[(i + loop.size() - 1) % loop.size()].from];
@@ -253,69 +369,126 @@ void recognize_rim(Analysis &a, const Borders &borders, int patch, const std::ve
             corners.push_back(loop[i].from);
         area += (p - origin).cross(a.mesh.vertices[loop[i].to] - origin);
     }
-    if (corners.size() < 24 || std::abs(area.dot(normal)) <= a.tolerance * a.tolerance)
+    if (corners.size() < min_sides || std::abs(area.dot(normal)) <= a.tolerance * a.tolerance)
         return;
     const bool inner = area.dot(normal) < 0.;
-    const Vec3 x = (a.mesh.vertices[corners[1]] - a.mesh.vertices[corners[0]]).normalized();
-    const Vec3 y = normal.cross(x).normalized();
-    std::vector<Vec2> xy;
-    Vec2 mean = Vec2::Zero();
-    for (int i : corners) {
-        const Vec3 p = a.mesh.vertices[i] - origin;
-        xy.emplace_back(p.dot(x), p.dot(y));
-        mean += xy.back();
-    }
-    mean /= double(xy.size());
-    Eigen::Matrix2d fit = Eigen::Matrix2d::Zero();
-    Vec2 rhs = Vec2::Zero();
-    for (const Vec2 &p : xy) {
-        const Vec2 q = p - mean;
-        fit += q * q.transpose();
-        rhs += q.squaredNorm() * q;
-    }
-    if (fit.determinant() <= 0.)
+    if (step_cyl_ok && inner != step_internal)
+        step_cyl_ok = false;
+    if (!step_cyl_ok && corners.size() < 24)
         return;
-    const Vec2 c = mean + 0.5 * (fit.inverse() * rhs);
+
+    Vec3 fit_center = Vec3::Zero();
     double radius = 0.;
-    for (const Vec2 &p : xy)
-        radius += (p - c).norm();
-    radius /= xy.size();
-    if (!std::isfinite(radius) || radius <= a.tolerance)
-        return;
+    if (step_cyl_ok) {
+        fit_center = step_center;
+        radius = step_radius;
+    } else {
+        const Vec3 x = (a.mesh.vertices[corners[1]] - a.mesh.vertices[corners[0]]).normalized();
+        const Vec3 y = normal.cross(x).normalized();
+        std::vector<Vec2> xy;
+        Vec2 mean = Vec2::Zero();
+        for (int i : corners) {
+            const Vec3 p = a.mesh.vertices[i] - origin;
+            xy.emplace_back(p.dot(x), p.dot(y));
+            mean += xy.back();
+        }
+        mean /= double(xy.size());
+        Eigen::Matrix2d fit = Eigen::Matrix2d::Zero();
+        Vec2 rhs = Vec2::Zero();
+        for (const Vec2 &p : xy) {
+            const Vec2 q = p - mean;
+            fit += q * q.transpose();
+            rhs += q.squaredNorm() * q;
+        }
+        if (fit.determinant() <= 0.)
+            return;
+        const Vec2 c = mean + 0.5 * (fit.inverse() * rhs);
+        for (const Vec2 &p : xy)
+            radius += (p - c).norm();
+        radius /= xy.size();
+        if (!std::isfinite(radius) || radius <= a.tolerance)
+            return;
+        fit_center = origin + c.x() * x + c.y() * y;
+    }
+
+    const Vec3 x_dir = (a.mesh.vertices[corners[0]] - fit_center).normalized();
+    const Vec3 y_dir = normal.cross(x_dir).normalized();
+    const double max_step = step_cyl_ok ? (pi / 3. + 0.05) : (pi / 12. + 1e-5);
+    const double rad_tol  = step_cyl_ok ? std::max(4. * a.tolerance, 0.005 * radius) : std::max(3. * a.tolerance, 0.002 * radius);
+    const double sum_tol  = step_cyl_ok ? 1e-3 : 1e-5;
     double angle_sum = 0.;
-    for (size_t i = 0; i < xy.size(); ++i) {
-        const Vec2 u = xy[i] - c, v = xy[(i + 1) % xy.size()] - c;
+    for (size_t i = 0; i < corners.size(); ++i) {
+        const Vec3 du3 = a.mesh.vertices[corners[i]] - fit_center;
+        const Vec3 dv3 = a.mesh.vertices[corners[(i + 1) % corners.size()]] - fit_center;
+        const Vec2 u(du3.dot(x_dir), du3.dot(y_dir));
+        const Vec2 v(dv3.dot(x_dir), dv3.dot(y_dir));
         const double angle = std::atan2((inner ? -1. : 1.) * (u.x() * v.y() - u.y() * v.x()), u.dot(v));
-        if (std::abs(u.norm() - radius) > std::max(3. * a.tolerance, 0.002 * radius) ||
-            angle <= 0. || angle > pi / 12. + 1e-5)
+        if (std::abs(u.norm() - radius) > rad_tol || angle <= 0. || angle > max_step)
             return;
         angle_sum += angle;
     }
-    if (std::abs(angle_sum - 2. * pi) > 1e-5)
+    if (std::abs(angle_sum - 2. * pi) > sum_tol)
         return;
 
     Edge e;
     e.kind = Kind::Rim;
     e.outer_rim = !inner;
     e.normal = normal;
-    e.center = origin + c.x() * x + c.y() * y;
+    e.center = fit_center;
     e.corners = std::move(corners);
     e.patches.push_back(patch);
+    std::unordered_set<int> walls;
+    const double axial_tol = std::max(a.tolerance / std::max(radius, 1.), 1e-3);
     e.retreat = e.depth = std::numeric_limits<double>::infinity();
     for (const Segment &s : loop) {
         const int wall = a.face_patch[s.other_face];
         const Vec3 &wall_normal = a.patch_normals[wall];
-        const Vec3 p = a.mesh.vertices[s.from], q = a.mesh.vertices[s.to];
-        if (std::abs(wall_normal.dot(normal)) > std::max(a.tolerance / std::max(radius, 1.), 1e-3) ||
+        const Vec3 p = a.mesh.vertices[s.from];
+        if (std::abs(wall_normal.dot(normal)) > axial_tol ||
             (inner ? 1. : -1.) * wall_normal.dot(e.center - p) <= a.tolerance)
             return;
-        e.patches.push_back(wall);
-        e.depth = std::min(e.depth, strip_limit(a, borders[wall], s.from, s.to, -normal, {patch}, true));
-        // Loop winding points the setback into material at both holes and outer rims.
-        const Vec3 inward = normal.cross(q - p).normalized();
-        e.retreat = std::min(e.retreat, strip_limit(a, borders[patch], s.from, s.to, inward, {}));
-        if (!inner)
-            e.retreat = std::min(e.retreat, inward.dot(e.center - p));
+        if (walls.insert(wall).second)
+            e.patches.push_back(wall);
+    }
+    // On perforated plates each chord tests every boundary on the supporting
+    // plane. Reduce independent strips without changing edge order or sampling.
+    using Range = tbb::blocked_range<size_t>;
+    const auto clearance = [&](const Range &range, double best) {
+        for (size_t i = range.begin(); i < range.end(); ++i) {
+            const Segment &s = loop[i];
+            const Vec3 &p = a.mesh.vertices[s.from];
+            const Vec3 inward = normal.cross(a.mesh.vertices[s.to] - p).normalized();
+            best = std::min(best, strip_limit(a, borders[patch], s.from, s.to, inward, {}));
+            if (!inner)
+                best = std::min(best, inward.dot(e.center - p));
+        }
+        return best;
+    };
+    const Range range(0, loop.size(), 16);
+    e.retreat = loop.size() * borders[patch].size() < 100000 ?
+        clearance(range, e.retreat) : tbb::parallel_reduce(range, e.retreat, clearance,
+            [](double x, double y) { return std::min(x, y); });
+    // Staggered cylinder tessellations split a wall along diagonals. Follow
+    // the connected axial patches and measure only their exposed boundary.
+    for (size_t i = 1; i < e.patches.size(); ++i) {
+        for (const Segment &s : borders[e.patches[i]]) {
+            const int next = a.face_patch[s.other_face];
+            if (next == patch || walls.count(next))
+                continue;
+            const Vec3 &n = a.patch_normals[next];
+            const Vec3 p = a.mesh.vertices[s.from] - e.center;
+            if (std::abs(n.dot(normal)) <= axial_tol &&
+                (inner ? -1. : 1.) * n.dot(p) > a.tolerance &&
+                std::all_of(borders[next].begin(), borders[next].end(), [&](const Segment &b) {
+                    const Vec3 v = a.mesh.vertices[b.from] - e.center;
+                    return std::abs(v.cross(normal).norm() - radius) <= rad_tol;
+                })) {
+                walls.insert(next);
+                e.patches.push_back(next);
+                continue;
+            }
+            e.depth = std::min({e.depth, -normal.dot(p), normal.dot(e.center - a.mesh.vertices[s.to])});
+        }
     }
     for (size_t i = 1; i < e.patches.size(); ++i)
         curved[e.patches[i]] = true;
@@ -327,11 +500,12 @@ void recognize_rim(Analysis &a, const Borders &borders, int patch, const std::ve
 
 void rims(Analysis &out, const Borders &borders, std::vector<bool> &curved, const Cancelled &cancelled)
 {
+    const size_t min_boundary = out.step_topology ? 8u : 24u;
     for (int patch = 0; patch < int(borders.size()); ++patch) {
         if (cancelled())
             return;
         const auto &boundary = borders[patch];
-        if (boundary.size() < 24)
+        if (boundary.size() < min_boundary)
             continue;
         std::map<int, int> next;
         for (int i = 0; i < int(boundary.size()); ++i) {
@@ -450,7 +624,7 @@ int arc_segments(double radius, double angle)
     return std::max(3, int(std::ceil(angle / (2. * half_step))));
 }
 
-void join_rings(Surface &mesh, int count, int first_fan_corner = 0, bool annular = false)
+void join_rings(Surface &mesh, int count, int first_fan_corner = 0, bool annular = false, bool centered = false)
 {
     const int rings = int(mesh.vertices.size()) / count;
     for (int i = 0; i < (annular ? rings : rings - 1); ++i)
@@ -461,7 +635,20 @@ void join_rings(Surface &mesh, int count, int first_fan_corner = 0, bool annular
             mesh.indices.emplace_back(k + j, other + next, other + j);
         }
     const int end = (rings - 1) * count;
-    for (int j = 1; !annular && j < count - 1; ++j) {
+    // A fan from a rim vertex can fold over short, nearly collinear STL edges.
+    if (centered) {
+        for (int base : {0, end}) {
+            Vec3 center = Vec3::Zero();
+            for (int j = 0; j < count; ++j)
+                center += mesh.vertices[base + j];
+            const int hub = int(mesh.vertices.size());
+            mesh.vertices.push_back(center / count);
+            for (int j = 0; j < count; ++j) {
+                const int a = base + j, b = base + (j + 1) % count;
+                mesh.indices.emplace_back(hub, base == 0 ? b : a, base == 0 ? a : b);
+            }
+        }
+    } else for (int j = 1; !annular && j < count - 1; ++j) {
         const int i0 = first_fan_corner, i1 = (i0 + j) % count, i2 = (i0 + j + 1) % count;
         mesh.indices.emplace_back(i0, i2, i1);
         mesh.indices.emplace_back(end + i0, end + i1, end + i2);
@@ -474,7 +661,7 @@ void join_rings(Surface &mesh, int count, int first_fan_corner = 0, bool annular
 } // namespace
 
 std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen::Matrix3d &linear,
-    const Cancelled &cancelled, bool find_edges)
+    const Cancelled &cancelled, bool find_edges, const StepTopology *step_topo, bool find_rims)
 {
     if (mesh.indices.size() < 4 || mesh.vertices.size() < 4 || !linear.allFinite() || linear.determinant() == 0.)
         return {};
@@ -510,6 +697,12 @@ std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen:
     out->tolerance = std::max(1e-5, (upper - lower).norm() * 8. * std::numeric_limits<float>::epsilon());
     if (!std::isfinite(out->tolerance))
         return {};
+    if (step_topo && step_topo->matches_mesh(mesh)) {
+        Eigen::Transform<double, 3, Eigen::Affine> to_work = Eigen::Transform<double, 3, Eigen::Affine>::Identity();
+        to_work.linear() = metric;
+        to_work.translation() = -metric * out->local_origin;
+        out->step_topology = step_topo->clone_with_transformed_faces(to_work, false);
+    }
     Neighbors neighbors;
     FlatAdjacency incident;
     Borders borders;
@@ -521,23 +714,44 @@ std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen:
     if (!find_edges)
         return out;
     std::vector<bool> curved(borders.size(), false);
-    rims(*out, borders, curved, cancelled);
+    if (find_rims) {
+        rims(*out, borders, curved, cancelled);
+        if (cancelled())
+            return {};
+        out->rims_extracted = true;
+    }
     straight_edges(*out, borders, out->incident, curved, cancelled);
     if (cancelled())
         return {};
-    const double extent = (upper - lower).norm();
-    for (Edge &edge : out->edges)
-        edge.retreat = std::min(edge.retreat, extent);
-    out->facet_segments.resize(mesh.indices.size());
-    for (size_t i = 0; i < out->edges.size(); ++i)
-        for (size_t j = 0; j < out->edges[i].segments.size(); ++j) {
-            const Segment &s = out->edges[i].segments[j];
-            for (int f : {s.face, s.other_face}) {
-                out->facet_segments[f].emplace_back(i, j);
-                for (int next : out->face_neighbors[f])
-                    out->facet_segments[next].emplace_back(i, j);
-            }
-        }
+    finalize_edges(*out);
+    return out;
+}
+
+std::shared_ptr<Analysis> with_rims(const Analysis &base, const Cancelled &cancelled)
+{
+    auto out = std::make_shared<Analysis>(base);
+    if (out->rims_extracted)
+        return out;
+    if (out->face_neighbors.size() != out->mesh.indices.size() || out->face_patch.size() != out->mesh.indices.size())
+        return {};
+    const Borders borders = build_borders(*out);
+    std::vector<bool> curved(borders.size(), false);
+    const size_t existing_count = out->edges.size();
+    rims(*out, borders, curved, cancelled);
+    if (cancelled())
+        return {};
+    std::vector<Edge> filtered;
+    filtered.reserve(out->edges.size());
+    for (size_t i = 0; i < out->edges.size(); ++i) {
+        Edge &e = out->edges[i];
+        if (i < existing_count && e.kind == Kind::Straight && e.patches.size() >= 2 &&
+            (curved[e.patches[0]] || curved[e.patches[1]]))
+            continue;
+        filtered.push_back(std::move(e));
+    }
+    out->edges = std::move(filtered);
+    out->rims_extracted = true;
+    finalize_edges(*out);
     return out;
 }
 
@@ -637,6 +851,12 @@ bool points_span_edge(const Analysis &a, size_t id, const std::vector<Vec3> &poi
 Surface make_cutter(const Analysis &a, size_t id, Operation operation, double size,
     std::pair<size_t, size_t> &profile_faces)
 {
+    return make_cutter(a, id, operation, size, profile_faces, false);
+}
+
+Surface make_cutter(const Analysis &a, size_t id, Operation operation, double size,
+    std::pair<size_t, size_t> &profile_faces, bool extend_bore)
+{
     const Edge &edge = a.edges.at(id);
     const bool fillet = operation == Operation::Fillet;
     const double pad = 4. * a.tolerance;
@@ -644,19 +864,60 @@ Surface make_cutter(const Analysis &a, size_t id, Operation operation, double si
     if (edge.kind == Kind::Rim) {
         const int count = int(edge.corners.size());
         std::vector<Vec3> offset;
+        bool radial = fillet;
         for (int i = 0; i < count; ++i) {
             const Vec3 &p = a.mesh.vertices[edge.corners[i]];
             const Vec3 before = edge.normal.cross(p - a.mesh.vertices[edge.corners[(i + count - 1) % count]]).normalized();
             const Vec3 after = edge.normal.cross(a.mesh.vertices[edge.corners[(i + 1) % count]] - p).normalized();
             offset.push_back((before + after) / (1. + before.dot(after)));
+            if (radial) {
+                const Vec3 direction = (edge.outer_rim ? -1. : 1.) * (p - edge.center).normalized();
+                radial = size * (1. - std::min(direction.dot(before), direction.dot(after))) <= a.tolerance;
+            }
         }
+        // Avoid amplifying STL quantization in the bisectors of tiny chords.
+        // Keep exact miter offsets for coarse polygons outside the setback tolerance.
+        if (radial)
+            for (int i = 0; i < count; ++i)
+                offset[i] = (edge.outer_rim ? -1. : 1.) * (a.mesh.vertices[edge.corners[i]] - edge.center).normalized();
         // Keep the measured bore polygon at the tangency seam.
         auto append = [&](double depth, double retreat) {
             for (int i = 0; i < count; ++i)
                 result.vertices.push_back(a.mesh.vertices[edge.corners[i]] - depth * edge.normal + retreat * offset[i]);
         };
-        append(-pad, size);
+        if (extend_bore && !fillet && !edge.outer_rim) {
+            // Extend the same 45-degree profile past both supporting faces.
+            // Rings exactly on the mouth and wall can leave sliver triangles
+            // when the Boolean intersections are rounded back to STL floats.
+            append(-pad, size + pad);
+            append(size + pad, -pad);
+            join_rings(result, count, 0, false, true);
+            profile_faces = {0, 2 * size_t(count)};
+            return result;
+        }
         const int n = fillet ? arc_segments(size, 0.5 * pi) : 1;
+        if (extend_bore && fillet && !edge.outer_rim && n >= 2) {
+            // Extend the first and last fillet chords past the mouth face and bore wall
+            // so neither cutter ring sits tangentially on the supporting faces. The
+            // extended chords pass exactly through (0, size) and (size, 0), preserving
+            // the fillet radius while eliminating sub-tolerance tangent slivers.
+            const double dt = 0.5 * pi / n;
+            const double d1 = size * (1. - std::cos(dt)), r1 = size * (1. - std::sin(dt));
+            const double alpha = pad / d1;
+            append(-pad, size + alpha * (size - r1));
+            for (int i = 1; i < n; ++i) {
+                const double t = 0.5 * pi * i / n;
+                append(size * (1. - std::cos(t)), size * (1. - std::sin(t)));
+            }
+            const double tl = 0.5 * pi * (n - 1) / n;
+            const double dl = size * (1. - std::cos(tl)), rl = size * (1. - std::sin(tl));
+            const double beta = pad / rl;
+            append(size + beta * (size - dl), -pad);
+            join_rings(result, count, 0, false, true);
+            profile_faces = {0, 2 * size_t(count) * size_t(n)};
+            return result;
+        }
+        append(-pad, size);
         for (int i = 0; i < n; ++i) {
             const double t = 0.5 * pi * i / n;
             append(size * (1. - std::cos(t)), size * (1. - std::sin(t)));
@@ -666,7 +927,7 @@ Surface make_cutter(const Analysis &a, size_t id, Operation operation, double si
         // Close outside the wall so the cutter never removes the cylinder core.
         if (edge.outer_rim)
             append(-pad, -pad);
-        join_rings(result, count, 0, edge.outer_rim);
+        join_rings(result, count, 0, edge.outer_rim, !edge.outer_rim);
         profile_faces = {2 * size_t(count), 2 * size_t(count) * (n + 1)};
     } else {
         const Vec3 normal_a = a.patch_normals[edge.patches[0]], normal_b = a.patch_normals[edge.patches[1]];
@@ -835,7 +1096,8 @@ bool is_inner_polygonal_circle(const Analysis &a, int patch, const std::vector<P
         const Vec3 &p = a.mesh.vertices[loop[i].from];
         const Vec3 u = p - a.mesh.vertices[loop[(i + loop.size() - 1) % loop.size()].from];
         const Vec3 v = a.mesh.vertices[loop[i].to] - p;
-        if (u.dot(v) <= 0. || u.cross(v).norm() > a.tolerance * std::max(u.norm(), v.norm()))
+        const double un = u.norm(), vn = v.norm();
+        if (u.dot(v) <= 0. || u.cross(v).norm() > 1e-4 * un * vn)
             corners.push_back(loop[i].from);
     }
     const size_t min_corners = strict_24_gon ? 24 : 8;
@@ -907,7 +1169,7 @@ bool is_inner_polygonal_circle(const Analysis &a, int patch, const std::vector<P
         const Vec3 &wall_normal = a.patch_normals[wall];
         const Vec3 &p = a.mesh.vertices[s.from];
         if (strict_24_gon) {
-            if (std::abs(wall_normal.dot(normal)) > a.tolerance / std::max(radius, 1.) ||
+            if (std::abs(wall_normal.dot(normal)) > std::max(a.tolerance / std::max(radius, 1.), 1e-3) ||
                 wall_normal.dot(center3d - p) <= a.tolerance)
                 return false;
         } else {

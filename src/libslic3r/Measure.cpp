@@ -18,6 +18,7 @@
 #include "libslic3r/libslic3r.h"
 #include "Measure.hpp"
 #include "MeasureUtils.hpp"
+#include "StepTopology.hpp"
 #include "libslic3r/Geometry/Circle.hpp"
 #include "libslic3r/SurfaceMesh.hpp"
 #include "admesh/stl.h"
@@ -121,7 +122,7 @@ static std::array<Vec3d, 3> orthonormal_basis(const Vec3d& v)
 
 class MeasuringImpl {
 public:
-    explicit MeasuringImpl(const indexed_triangle_set& its, bool allow_open_boundaries);
+    explicit MeasuringImpl(const indexed_triangle_set& its, bool allow_open_boundaries, const StepTopology* step_topo = nullptr);
     struct PlaneData {
         std::vector<int> facets;
         std::vector<std::vector<Vec3d>> borders; // FIXME: should be in fact local in update_planes()
@@ -131,11 +132,20 @@ public:
         bool features_extracted = false;
     };
 
+    struct CylinderInfo {
+        Vec3d  origin = Vec3d::Zero();
+        Vec3d  axis   = Vec3d::UnitZ();
+        double radius = 0.0;
+        double h_min  = 0.0;
+        double h_max  = 0.0;
+    };
+
     std::optional<SurfaceFeature> get_feature(size_t face_idx, const Vec3d& point);
     std::optional<SurfaceFeature> get_fillet_arc(size_t face_idx, const Vec3d& point);
-    std::optional<ChamferMeasurement> get_chamfer(size_t face_idx, const Vec3d& point) const;
+    std::optional<ChamferMeasurement> get_chamfer(size_t face_idx) const;
     std::optional<ChamferMeasurement> conical_chamfer(size_t plane_id) const;
     std::optional<SurfaceFeature> surface_fillet(size_t plane_id, const Vec3d& point) const;
+    const CylinderInfo* get_cylinder(size_t plane_id);
     std::optional<SurfaceFeature> get_plane(size_t face_idx) const;
     int get_num_of_planes() const;
     const std::vector<int>& get_plane_triangle_indices(int idx) const;
@@ -146,12 +156,27 @@ private:
     void update_planes(bool allow_open_boundaries);
     void extract_plane_borders(size_t plane_id);
     void extract_features(int plane_idx);
+    uint32_t next_facet_gen();
+    uint32_t next_plane_gen();
+    const CylinderInfo* try_cylinder_axis(size_t plane_id, const Vec3d& cand_ax);
     
-    std::vector<PlaneData> m_planes;
-    std::vector<size_t>    m_face_to_plane;
-    std::vector<Vec3i>     m_face_neighbors;
+    std::vector<PlaneData>    m_planes;
+    std::vector<size_t>       m_face_to_plane;
+    std::vector<Vec3i>        m_face_neighbors;
+    std::vector<int>          m_plane_to_cylinder; // -2: unchecked, -1: not a cylinder, >= 0: index into m_cylinders
+    std::vector<CylinderInfo> m_cylinders;
+    std::vector<uint32_t>     m_facet_stamp;
+    uint32_t                  m_facet_stamp_gen = 0;
+    std::vector<uint32_t>     m_plane_stamp;
+    uint32_t                  m_plane_stamp_gen = 0;
+    std::vector<int>          m_cyl_facets_buf;
+    std::vector<size_t>       m_cyl_planes_buf;
+    std::shared_ptr<const StepTopology> m_step_topo;
+    std::unordered_map<uint32_t, std::vector<size_t>> m_step_face_tris;
     bool                   m_allow_open_boundaries = false;
     indexed_triangle_set   m_its;
+
+    bool step_cylinder_span(uint32_t fid, const OCCTFaceTopology& f, double& sweep_rad, double& h_min, double& h_max) const;
 };
 
 
@@ -159,9 +184,17 @@ private:
 
 
 
-MeasuringImpl::MeasuringImpl(const indexed_triangle_set& its, bool allow_open_boundaries)
+MeasuringImpl::MeasuringImpl(const indexed_triangle_set& its, bool allow_open_boundaries, const StepTopology* step_topo)
 : m_its(its)
 {
+    if (step_topo != nullptr && step_topo->matches_mesh(m_its)) {
+        m_step_topo = std::make_shared<StepTopology>(*step_topo);
+        for (size_t ti = 0; ti < m_step_topo->triangle_face_ids.size(); ++ti) {
+            const uint32_t fid = m_step_topo->triangle_face_ids[ti];
+            if (fid < m_step_topo->faces.size() && m_step_topo->faces[fid].kind == OCCTSurfaceKind::Cylinder)
+                m_step_face_tris[fid].push_back(ti);
+        }
+    }
     update_planes(allow_open_boundaries);
 
     // Extracting features will be done as needed.
@@ -170,6 +203,49 @@ MeasuringImpl::MeasuringImpl(const indexed_triangle_set& its, bool allow_open_bo
     for (int i=0; i<int(m_planes.size()); ++i)
         extract_features(i);
 #endif
+}
+
+bool MeasuringImpl::step_cylinder_span(uint32_t fid, const OCCTFaceTopology& f, double& sweep_rad, double& h_min, double& h_max) const
+{
+    sweep_rad = 0.;
+    h_min = 0.;
+    h_max = 0.;
+    auto it = m_step_face_tris.find(fid);
+    if (it == m_step_face_tris.end() || it->second.empty() || f.radius <= 0.)
+        return false;
+    const Vec3d orig(f.origin[0], f.origin[1], f.origin[2]);
+    const Vec3d ax_raw(f.axis[0], f.axis[1], f.axis[2]);
+    if (ax_raw.norm() <= 1e-12)
+        return false;
+    const Vec3d ax = ax_raw.normalized();
+    const Vec3d ref = (std::abs(ax.x()) < 0.9) ? Vec3d::UnitX() : Vec3d::UnitY();
+    const Vec3d u = ax.cross(ref).normalized();
+    const Vec3d v = ax.cross(u).normalized();
+
+    std::vector<double> angles;
+    angles.reserve(it->second.size() * 3u);
+    h_min = std::numeric_limits<double>::infinity();
+    h_max = -std::numeric_limits<double>::infinity();
+    for (size_t ti : it->second) {
+        const auto& tri = m_its.indices[ti];
+        for (int k = 0; k < 3; ++k) {
+            const Vec3d d = m_its.vertices[tri[k]].cast<double>() - orig;
+            const double h = d.dot(ax);
+            h_min = std::min(h_min, h);
+            h_max = std::max(h_max, h);
+            const Vec3d r = d - h * ax;
+            if (r.squaredNorm() > 1e-12)
+                angles.push_back(std::atan2(r.dot(v), r.dot(u)));
+        }
+    }
+    if (angles.size() < 2 || !std::isfinite(h_min) || !std::isfinite(h_max))
+        return false;
+    std::sort(angles.begin(), angles.end());
+    double max_gap = (angles.front() + 2. * PI) - angles.back();
+    for (size_t i = 1; i < angles.size(); ++i)
+        max_gap = std::max(max_gap, angles[i] - angles[i - 1]);
+    sweep_rad = std::clamp(2. * PI - max_gap, 0., 2. * PI);
+    return true;
 }
 
 
@@ -192,36 +268,76 @@ void MeasuringImpl::update_planes(bool allow_open_boundaries)
     m_planes.reserve(num_of_facets / 5); // empty plane data object is quite lightweight, let's save the initial reallocations
 
 
-    // First go through all the triangles and fill in m_planes vector. For each "plane"
-    // detected on the model, it will contain list of facets that are part of it.
-    // We will also fill in m_face_to_plane, which contains index into m_planes
-    // for each of the source facets.
-    for (size_t seed = 0; seed < num_of_facets; ++seed) {
-        if (m_face_to_plane[seed] != size_t(-1))
-            continue;
-        const size_t plane_idx = m_planes.size();
-        PlaneData& plane = m_planes.emplace_back();
-        plane.normal = face_normals[seed].cast<double>().normalized();
-        plane.facets.push_back(int(seed));
-        m_face_to_plane[seed] = plane_idx;
-        // Mark on enqueue so two paths around a hole cannot add the same facet twice.
-        for (size_t i = 0; i < plane.facets.size(); ++i) {
-            const Vec3i& neighbors = face_neighbors[plane.facets[i]];
-            for (int j = 0; j < 3; ++j) {
-                const int neighbor = neighbors[j];
-                if (neighbor >= 0 && m_face_to_plane[neighbor] == size_t(-1) &&
-                    is_same_normal(face_normals[neighbor], face_normals[seed])) {
-                    m_face_to_plane[neighbor] = plane_idx;
-                    plane.facets.push_back(neighbor);
+    // Seed well-conditioned triangles before microscopic needle slivers so strictly
+    // coplanar float32-quantized flat-face slivers (1-ULP z jitter on a tiny edge)
+    // stay merged into their parent flat face instead of punching V-notches in borders.
+    auto tri_cross2 = [&](size_t f) -> double {
+        const auto& t = m_its.indices[f];
+        const Vec3d p0 = m_its.vertices[t[0]].cast<double>();
+        const Vec3d p1 = m_its.vertices[t[1]].cast<double>();
+        const Vec3d p2 = m_its.vertices[t[2]].cast<double>();
+        return (p1 - p0).cross(p2 - p0).squaredNorm();
+    };
+    for (int pass = 0; pass < 2; ++pass) {
+        for (size_t seed = 0; seed < num_of_facets; ++seed) {
+            if (m_face_to_plane[seed] != size_t(-1))
+                continue;
+            if (pass == 0 && tri_cross2(seed) < 1e-6)
+                continue;
+            const size_t plane_idx = m_planes.size();
+            PlaneData& plane = m_planes.emplace_back();
+            plane.normal = face_normals[seed].cast<double>().normalized();
+            const Vec3d seed_origin = m_its.vertices[m_its.indices[seed][0]].cast<double>();
+            const double coplanar_tol = std::max(2e-6, 2e-7 * std::abs(seed_origin.dot(plane.normal)));
+            const double max_sliver_alt = std::min(0.025, 2500. * coplanar_tol);
+            const bool allow_coplanar_sliver = (pass == 0);
+            plane.facets.push_back(int(seed));
+            m_face_to_plane[seed] = plane_idx;
+            // Mark on enqueue so two paths around a hole cannot add the same facet twice.
+            for (size_t i = 0; i < plane.facets.size(); ++i) {
+                const Vec3i& neighbors = face_neighbors[plane.facets[i]];
+                for (int j = 0; j < 3; ++j) {
+                    const int neighbor = neighbors[j];
+                    if (neighbor < 0 || m_face_to_plane[neighbor] != size_t(-1))
+                        continue;
+                    bool same = is_same_normal(face_normals[neighbor], face_normals[seed]);
+                    if (!same && allow_coplanar_sliver) {
+                        const auto& nt = m_its.indices[neighbor];
+                        const Vec3d q0 = m_its.vertices[nt[0]].cast<double>();
+                        const Vec3d q1 = m_its.vertices[nt[1]].cast<double>();
+                        const Vec3d q2 = m_its.vertices[nt[2]].cast<double>();
+                        if (std::abs(plane.normal.dot(q0 - seed_origin)) <= coplanar_tol &&
+                            std::abs(plane.normal.dot(q1 - seed_origin)) <= coplanar_tol &&
+                            std::abs(plane.normal.dot(q2 - seed_origin)) <= coplanar_tol) {
+                            const Vec3d nd = (q1 - q0).cross(q2 - q0);
+                            const double nd_len = nd.norm();
+                            const double max_e = std::max({(q1 - q0).norm(), (q2 - q1).norm(), (q0 - q2).norm()});
+                            const double alt = max_e > 1e-12 ? (nd_len / max_e) : 0.;
+                            // Only absorb genuine needle slivers so adjacent curved fillet/cylinder
+                            // strips at large world coordinates are never merged across ~0.5 deg seams.
+                            if (alt <= max_sliver_alt)
+                                same = (nd_len <= 0.) || (nd.dot(plane.normal) > 0.995 * nd_len);
+                        }
+                    }
+                    if (same) {
+                        m_face_to_plane[neighbor] = plane_idx;
+                        plane.facets.push_back(neighbor);
+                    }
                 }
             }
+            std::sort(plane.facets.begin(), plane.facets.end());
         }
-        std::sort(plane.facets.begin(), plane.facets.end());
     }
     
     // Check that each facet is part of one of the planes.
     assert(std::none_of(m_face_to_plane.begin(), m_face_to_plane.end(), [](size_t val) { return val == size_t(-1); }));
     m_planes.shrink_to_fit();
+    m_plane_to_cylinder.assign(m_planes.size(), -2);
+    m_cylinders.clear();
+    m_facet_stamp.assign(num_of_facets, 0);
+    m_facet_stamp_gen = 0;
+    m_plane_stamp.assign(m_planes.size(), 0);
+    m_plane_stamp_gen = 0;
 }
 
 void MeasuringImpl::extract_plane_borders(size_t plane_id)
@@ -335,6 +451,8 @@ void MeasuringImpl::extract_plane_borders(size_t plane_id)
 
 
 
+static std::optional<std::tuple<Vec3d, double, Vec3d>> fit_closed_circle(const std::vector<Vec3d>& points);
+
 void MeasuringImpl::extract_features(int plane_idx)
 {
     assert(! m_planes[plane_idx].features_extracted);
@@ -359,30 +477,160 @@ void MeasuringImpl::extract_features(int plane_idx)
 
         bool done = false;
 
-        if (border.size() > 4) {
-            const auto& [center, radius, err] = get_center_and_radius(border, trafo, trafo_inv);
-
-            if (err < 0.05) {
-                // The whole border is one circle. Just add it into the list of features
-                // and we are done.
-
-                bool is_polygon = border.size()>4 && border.size()<=8;
-                bool lengths_match = std::all_of(border.begin()+2, border.end(), [is_polygon](const Vec3d& pt) {
-                        return Slic3r::is_approx((pt - *((&pt)-1)).squaredNorm(), (*((&pt)-1) - *((&pt)-2)).squaredNorm(), is_polygon ? 0.01 : 0.01);
-                    });
-
-                if (lengths_match && (is_polygon || border.size() > 8)) {
-                    if (is_polygon) {
-                        // This is a polygon, add the separate edges with the center.
-                        for (int j=0; j<int(border.size()); ++j)
-                            plane.surface_features.emplace_back(SurfaceFeature(SurfaceFeatureType::Edge,
-                                border[j==0 ? border.size()-1 : j-1], border[j],
-                                std::make_optional(center)));
-                    } else {
-                        // The fit went well and it has more than 8 points - let's consider this a circle.
-                        plane.surface_features.emplace_back(SurfaceFeature(SurfaceFeatureType::Circle, center, plane.normal, std::nullopt, radius));
+        // If analytical STEP topology is attached, detect closed borders adjacent to a coaxial STEP cylinder
+        // even when tessellated coarsely (<= 8 segments).
+        if (m_step_topo && border.size() >= 3) {
+            const double p_dist_tol = 1e-3;
+            const OCCTFaceTopology* matched_cyl = nullptr;
+            // Find any triangle in this plane touching border[0]..border[1] and inspect its non-plane neighbor.
+            auto find_border_cyl = [&](const Vec3d& a_pt, const Vec3d& b_pt) -> uint32_t {
+                for (int fi : plane.facets) {
+                    const auto& tri = m_its.indices[size_t(fi)];
+                    for (int k = 0; k < 3; ++k) {
+                        const Vec3d p0 = m_its.vertices[tri[k]].cast<double>();
+                        const Vec3d p1 = m_its.vertices[tri[(k + 1) % 3]].cast<double>();
+                        const bool match = ((p0 - a_pt).squaredNorm() <= p_dist_tol * p_dist_tol && (p1 - b_pt).squaredNorm() <= p_dist_tol * p_dist_tol) ||
+                                           ((p0 - b_pt).squaredNorm() <= p_dist_tol * p_dist_tol && (p1 - a_pt).squaredNorm() <= p_dist_tol * p_dist_tol);
+                        if (!match)
+                            continue;
+                        const int nb = m_face_neighbors[size_t(fi)][k];
+                        if (nb >= 0 && m_face_to_plane[size_t(nb)] != size_t(plane_idx))
+                            return m_step_topo->face_id_for_triangle(size_t(nb));
                     }
-                    done = true;
+                }
+                return kInvalidStepFaceId;
+            };
+            bool all_same_cyl = true;
+            Vec3d proj_center = Vec3d::Zero();
+            for (size_t bi = 0; bi < border.size(); ++bi) {
+                const uint32_t fid = find_border_cyl(border[bi], border[(bi + 1) % border.size()]);
+                const OCCTFaceTopology* ft = (fid < m_step_topo->faces.size()) ? &m_step_topo->faces[fid] : nullptr;
+                if (!ft || ft->kind != OCCTSurfaceKind::Cylinder || ft->radius <= 0.) {
+                    all_same_cyl = false;
+                    break;
+                }
+                const Vec3d fax(ft->axis[0], ft->axis[1], ft->axis[2]);
+                if (fax.norm() <= 1e-12 || std::abs(fax.normalized().dot(plane.normal)) <= 1. - 1e-4) {
+                    all_same_cyl = false;
+                    break;
+                }
+                if (!matched_cyl) {
+                    matched_cyl = ft;
+                    const Vec3d orig(ft->origin[0], ft->origin[1], ft->origin[2]);
+                    const Vec3d ax_u = fax.normalized();
+                    const double t_pl = plane.normal.dot(border.front() - orig) / plane.normal.dot(ax_u);
+                    proj_center = orig + t_pl * ax_u;
+                } else {
+                    if (std::abs(ft->radius - matched_cyl->radius) > std::max(1e-3, 1e-4 * matched_cyl->radius)) {
+                        all_same_cyl = false;
+                        break;
+                    }
+                    const Vec3d orig(ft->origin[0], ft->origin[1], ft->origin[2]);
+                    const Vec3d ax_u = Vec3d(matched_cyl->axis[0], matched_cyl->axis[1], matched_cyl->axis[2]).normalized();
+                    const Vec3d d = orig - proj_center;
+                    if ((d - d.dot(ax_u) * ax_u).norm() > std::max(1e-3, 1e-4 * matched_cyl->radius)) {
+                        all_same_cyl = false;
+                        break;
+                    }
+                }
+                const Vec3d dv = border[bi] - proj_center;
+                if (std::abs((dv - dv.dot(plane.normal) * plane.normal).norm() - matched_cyl->radius) > std::max(2e-3, 0.002 * matched_cyl->radius)) {
+                    all_same_cyl = false;
+                    break;
+                }
+            }
+            if (all_same_cyl && matched_cyl) {
+                plane.surface_features.emplace_back(SurfaceFeature(SurfaceFeatureType::Circle, proj_center, plane.normal, std::nullopt, matched_cyl->radius));
+                done = true;
+            }
+        }
+
+        if (!done && border.size() > 4) {
+            // Collapse collinear Boolean-split vertices before checking circularity
+            // or polygon regularity so uneven chord subdivisions never break circle
+            // detection, and a split 3/4-corner triangle/quad is never mistaken for a circle.
+            std::vector<Vec3d> corners;
+            corners.reserve(border.size());
+            const size_t bn = border.size();
+            for (size_t i = 0; i < bn; ++i) {
+                const Vec3d a = border[i] - border[(i + bn - 1) % bn];
+                const Vec3d b = border[(i + 1) % bn] - border[i];
+                const double an = a.norm(), b_len = b.norm();
+                if (an < 1e-9 || b_len < 1e-9)
+                    continue;
+                if (a.dot(b) <= 0. || a.cross(b).norm() > 5e-4 * an * b_len)
+                    corners.push_back(border[i]);
+            }
+            if (corners.size() > 4) {
+                const std::vector<Vec3d>& loop_pts = corners;
+                const bool is_polygon = loop_pts.size() <= 8;
+                auto approx_rel_len = [](double la, double lb) {
+                    const double m = std::max(la, lb);
+                    return m > 1e-9 && std::abs(la - lb) <= std::max(1e-4, 0.05 * m);
+                };
+                const double close_len = (loop_pts.front() - loop_pts.back()).norm();
+                const double first_len = (loop_pts[1] - loop_pts[0]).norm();
+                bool lengths_match = approx_rel_len(close_len, first_len);
+                for (size_t i = 2; lengths_match && i < loop_pts.size(); ++i)
+                    lengths_match = approx_rel_len((loop_pts[i] - loop_pts[i - 1]).norm(),
+                                                   (loop_pts[i - 1] - loop_pts[i - 2]).norm());
+
+                if (lengths_match) {
+                    const auto& [center, radius, err] = get_center_and_radius(loop_pts, trafo, trafo_inv);
+                    const double err_tol = std::min(0.05, 0.05 * radius);
+                    if (radius >= 0.02 && err < err_tol) {
+                        if (is_polygon) {
+                            // This is a regular polygon, add the separate edges with the center.
+                            for (size_t j = 0; j < loop_pts.size(); ++j)
+                                plane.surface_features.emplace_back(SurfaceFeature(SurfaceFeatureType::Edge,
+                                    loop_pts[j == 0 ? loop_pts.size() - 1 : j - 1], loop_pts[j],
+                                    std::make_optional(center)));
+                        } else {
+                            // The fit went well and it has more than 8 points - let's consider this a circle.
+                            plane.surface_features.emplace_back(SurfaceFeature(SurfaceFeatureType::Circle, center, plane.normal, std::nullopt, radius));
+                        }
+                        done = true;
+                    }
+                } else if (!is_polygon && loop_pts.size() >= 12) {
+                    // Boolean fillets/chamfers split circular rims unevenly where they cross
+                    // planar triangulation edges. Accept closed planar loops whose vertices all
+                    // lie tightly on a fitted circle with monotonic 360-deg sweep and <= 30-deg chords.
+                    if (const auto fit = fit_closed_circle(loop_pts)) {
+                        const auto [center, radius, fit_normal] = *fit;
+                        const double rad_tol = std::min(0.02, std::max(0.005, radius * 0.002));
+                        bool valid_circle = std::abs(fit_normal.dot(plane.normal)) > 0.999;
+                        double total_angle = 0.;
+                        double max_step = 0.;
+                        double sign = 0.;
+                        size_t distinct_steps = 0;
+                        const size_t cn = loop_pts.size();
+                        for (size_t i = 0; valid_circle && i < cn; ++i) {
+                            const Vec3d r0 = loop_pts[i] - center;
+                            const Vec3d r1 = loop_pts[(i + 1) % cn] - center;
+                            if (std::abs(r0.norm() - radius) > rad_tol || std::abs(plane.normal.dot(r0)) > rad_tol) {
+                                valid_circle = false;
+                                break;
+                            }
+                            const double da = std::atan2(plane.normal.dot(r0.cross(r1)), r0.dot(r1));
+                            if (std::abs(da) > 1e-4) {
+                                if (sign == 0.)
+                                    sign = da > 0. ? 1. : -1.;
+                                else if (da * sign < -1e-3) {
+                                    valid_circle = false;
+                                    break;
+                                }
+                                ++distinct_steps;
+                                max_step = std::max(max_step, std::abs(da));
+                            }
+                            total_angle += da;
+                        }
+                        if (valid_circle && distinct_steps >= 12 &&
+                            max_step <= PI / 6. + 0.01 &&
+                            std::abs(std::abs(total_angle) - 2. * PI) < 0.05) {
+                            plane.surface_features.emplace_back(SurfaceFeature(SurfaceFeatureType::Circle, center, plane.normal, std::nullopt, radius));
+                            done = true;
+                        }
+                    }
                 }
             }
         }
@@ -392,7 +640,10 @@ void MeasuringImpl::extract_features(int plane_idx)
             // segments. Try to find them and then add all remaining edges as edges.
 
             auto are_angles_same  = [](double a, double b) { return Slic3r::is_approx(a,b,0.01); };
-            auto are_lengths_same = [](double a, double b) { return Slic3r::is_approx(a,b,0.01); };
+            auto are_lengths_same = [](double a, double b) {
+                const double m = std::max(a, b);
+                return m > 1e-9 && std::abs(a - b) <= std::max(1e-4, 0.05 * m);
+            };
 
 
             // Given an idx into border, return the index that is idx+offset position,
@@ -445,7 +696,8 @@ void MeasuringImpl::extract_features(int plane_idx)
             int first_pt_idx = offset_to_index(first_different_angle_idx, 1);
             int i = first_pt_idx;
             while (i != first_pt_idx || first_iter) {
-                if (are_angles_same(angles[i], angles[offset_to_index(i,-1)])
+                if (angles[i] < M_PI - 1e-3 && angles[offset_to_index(i, -1)] < M_PI - 1e-3
+                && are_angles_same(angles[i], angles[offset_to_index(i,-1)])
                 && i != offset_to_index(first_pt_idx, -1) // not the last point
                 && i != start_idx  ) {
                     // circle
@@ -480,12 +732,12 @@ void MeasuringImpl::extract_features(int plane_idx)
                         if (accept_circle) {
                             const auto& [center, radius, err] = get_center_and_radius(single_circle, trafo, trafo_inv);
 
-                            // Check that the fit went well. The tolerance is high, only to
-                            // reject complete failures.
-                            accept_circle &= err < 0.05;
+                            // Check that the fit went well relative to the fitted radius.
+                            const double err_tol = std::min(0.05, 0.05 * radius);
+                            accept_circle &= radius >= 0.02 && err < err_tol;
 
                             // If the segment subtends less than 90 degrees, throw it away.
-                            accept_circle &= single_circle_length / radius > 0.9*M_PI/2.;
+                            accept_circle &= radius > 1e-9 && single_circle_length / radius > 0.9*M_PI/2.;
 
                             if (accept_circle) {
                                 // Add the circle and remember indices into borders.
@@ -590,7 +842,8 @@ void MeasuringImpl::extract_features(int plane_idx)
         for (size_t i = 0; i < loop.size(); ++i) {
             const Vec3d a = loop[i] - loop[(i + loop.size() - 1) % loop.size()];
             const Vec3d b = loop[(i + 1) % loop.size()] - loop[i];
-            if (a.dot(b) <= 0. || a.cross(b).norm() > 2e-5 * (a + b).norm())
+            const double an = a.norm(), bn = b.norm();
+            if (a.dot(b) <= 0. || a.cross(b).norm() > 1e-4 * an * bn)
                 corners.push_back(loop[i]);
         }
         loop.swap(corners);
@@ -606,15 +859,596 @@ void MeasuringImpl::extract_features(int plane_idx)
 
 
 
+uint32_t MeasuringImpl::next_facet_gen()
+{
+    if (++m_facet_stamp_gen == 0) {
+        std::fill(m_facet_stamp.begin(), m_facet_stamp.end(), 0u);
+        m_facet_stamp_gen = 1;
+    }
+    return m_facet_stamp_gen;
+}
+
+uint32_t MeasuringImpl::next_plane_gen()
+{
+    if (++m_plane_stamp_gen == 0) {
+        std::fill(m_plane_stamp.begin(), m_plane_stamp.end(), 0u);
+        m_plane_stamp_gen = 1;
+    }
+    return m_plane_stamp_gen;
+}
+
+const MeasuringImpl::CylinderInfo* MeasuringImpl::try_cylinder_axis(size_t plane_id, const Vec3d& cand_ax)
+{
+    if (plane_id >= m_plane_to_cylinder.size())
+        return nullptr;
+    const auto& seed_plane = m_planes[plane_id];
+    if (seed_plane.facets.empty() || seed_plane.facets.size() > 256)
+        return nullptr;
+    const Vec3d& seed_n = seed_plane.normal;
+    if (std::abs(seed_n.dot(cand_ax)) > 0.025)
+        return nullptr;
+
+    auto vertex = [&](int idx) -> Vec3d { return m_its.vertices[idx].cast<double>(); };
+    auto face_area_normal = [&](int f, Vec3d& n_out) -> double {
+        const auto& t = m_its.indices[f];
+        const Vec3d cr = (vertex(t[1]) - vertex(t[0])).cross(vertex(t[2]) - vertex(t[0]));
+        const double len = cr.norm();
+        if (len > 1e-18) {
+            n_out = cr / len;
+            return 0.5 * len;
+        }
+        n_out = m_planes[m_face_to_plane[f]].normal;
+        return 0.0;
+    };
+
+    // Allow steps up to 20 deg so 24-seg cylinders (15 deg/step, even with uneven
+    // Boolean splits) are collected while stopping at sharp corners and <= 16-seg walls.
+    const double cos_step = std::cos(20.0 * PI / 180.);
+    const size_t max_facets = std::min<size_t>(m_its.indices.size(), 250000);
+    const uint32_t fgen = next_facet_gen();
+    const uint32_t pgen = next_plane_gen();
+    const Vec3d t_seed = cand_ax.cross(seed_n).normalized();
+    double min_dot_seed = 1.0;
+    double min_t = 0.0, max_t = 0.0;
+    auto& cyl_facets = m_cyl_facets_buf;
+    auto& cyl_planes = m_cyl_planes_buf;
+    cyl_facets.clear();
+    cyl_planes.clear();
+    m_plane_stamp[plane_id] = pgen;
+    cyl_planes.push_back(plane_id);
+    for (int f : seed_plane.facets) {
+        m_facet_stamp[f] = fgen;
+        cyl_facets.push_back(f);
+    }
+    for (size_t qi = 0; qi < cyl_facets.size(); ++qi) {
+        const int f = cyl_facets[qi];
+        const size_t pf = m_face_to_plane[f];
+        const Vec3d& nf = m_planes[pf].normal;
+        for (int k = 0; k < 3; ++k) {
+            const int other = m_face_neighbors[f][k];
+            if (other < 0 || m_facet_stamp[other] == fgen)
+                continue;
+            const size_t np = m_face_to_plane[other];
+            if (np != pf) {
+                const Vec3d& nn = m_planes[np].normal;
+                // Strict orthogonality to cand_ax blocks flat faces, cones, and all fillet bands.
+                if (std::abs(nn.dot(cand_ax)) > 0.025 || nf.dot(nn) < cos_step)
+                    continue;
+                if (m_plane_stamp[np] != pgen) {
+                    m_plane_stamp[np] = pgen;
+                    cyl_planes.push_back(np);
+                    const double ds = nn.dot(seed_n);
+                    if (ds < min_dot_seed) min_dot_seed = ds;
+                    const double ts = nn.dot(t_seed);
+                    if (ts < min_t) min_t = ts;
+                    if (ts > max_t) max_t = ts;
+                }
+            }
+            m_facet_stamp[other] = fgen;
+            cyl_facets.push_back(other);
+            if (cyl_facets.size() > max_facets)
+                return nullptr;
+        }
+    }
+
+    // Fast angular-span & plane-count bailout BEFORE pinhole healing, sorting, or SVD.
+    // Immediately rejects torus/fillet bands (which stall at <= 50 deg from seed) and 90 deg fillets.
+    const size_t min_planes = m_allow_open_boundaries ? 12u : 24u;
+    if (cyl_facets.size() < min_planes || cyl_planes.size() < min_planes)
+        return nullptr;
+    if (!m_allow_open_boundaries) {
+        if (min_dot_seed > -0.90 || min_t > -0.85 || max_t < 0.85)
+            return nullptr;
+    } else {
+        if (min_dot_seed > -0.85 && (min_dot_seed > 0.15 || (max_t - min_t) < 1.40))
+            return nullptr;
+    }
+
+    // Heal isolated single-triangle interior pinholes (e.g. a Boolean sliver on the bore wall).
+    bool healed = true;
+    while (healed) {
+        healed = false;
+        std::vector<int> to_add;
+        for (int f : cyl_facets) {
+            for (int k = 0; k < 3; ++k) {
+                const int other = m_face_neighbors[f][k];
+                if (other < 0 || m_facet_stamp[other] == fgen)
+                    continue;
+                int nbs = 0;
+                for (int j = 0; j < 3; ++j)
+                    if (m_face_neighbors[other][j] >= 0 && m_facet_stamp[m_face_neighbors[other][j]] == fgen)
+                        ++nbs;
+                if (nbs == 3) {
+                    to_add.push_back(other);
+                    m_facet_stamp[other] = fgen;
+                    const size_t np = m_face_to_plane[other];
+                    if (m_plane_stamp[np] != pgen) {
+                        m_plane_stamp[np] = pgen;
+                        cyl_planes.push_back(np);
+                    }
+                }
+            }
+        }
+        if (!to_add.empty()) {
+            cyl_facets.insert(cyl_facets.end(), to_add.begin(), to_add.end());
+            healed = true;
+        }
+    }
+
+    // Refine cylinder axis via area-weighted PCA of collected facet normals.
+    Eigen::Matrix3d cov_n = Eigen::Matrix3d::Zero();
+    double total_area = 0.;
+    for (int f : cyl_facets) {
+        Vec3d nf;
+        const double a = face_area_normal(f, nf);
+        if (a <= 0.)
+            continue;
+        total_area += a;
+        cov_n += a * (nf * nf.transpose());
+    }
+    if (total_area <= 1e-12)
+        return nullptr;
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(cov_n);
+    if (eig.info() != Eigen::Success)
+        return nullptr;
+    const Vec3d evals = eig.eigenvalues();
+    if (evals[0] / total_area > 4e-4 || evals[2] <= 1e-12 || evals[1] / evals[2] < 0.05)
+        return nullptr;
+    Vec3d axis = eig.eigenvectors().col(0).normalized();
+    int major = 0;
+    axis.cwiseAbs().maxCoeff(&major);
+    if (axis[major] < 0.)
+        axis = -axis;
+    if (std::abs(seed_n.dot(axis)) > 0.02)
+        return nullptr;
+
+    double ortho_area = 0.;
+    for (int f : cyl_facets) {
+        Vec3d nf;
+        const double a = face_area_normal(f, nf);
+        if (a > 0. && std::abs(nf.dot(axis)) <= 0.02)
+            ortho_area += a;
+    }
+    if (ortho_area < 0.98 * total_area)
+        return nullptr;
+
+    // Collect unique vertices and fit 2D circle perpendicular to axis via Kasa + Gauss-Newton.
+    std::vector<int> verts;
+    verts.reserve(cyl_facets.size() * 3);
+    for (int f : cyl_facets) {
+        const auto& t = m_its.indices[f];
+        verts.push_back(t[0]);
+        verts.push_back(t[1]);
+        verts.push_back(t[2]);
+    }
+    std::sort(verts.begin(), verts.end());
+    verts.erase(std::unique(verts.begin(), verts.end()), verts.end());
+    if (verts.size() < 12)
+        return nullptr;
+
+    Vec3d centroid = Vec3d::Zero();
+    for (int vi : verts)
+        centroid += vertex(vi);
+    centroid /= double(verts.size());
+
+    const auto basis = orthonormal_basis(axis);
+    const Vec3d& u = basis[0];
+    const Vec3d& v = basis[1];
+
+    std::vector<Vec2d> pts2;
+    pts2.reserve(verts.size());
+    Eigen::Matrix2d cov2 = Eigen::Matrix2d::Zero();
+    Vec2d rhs = Vec2d::Zero();
+    double h_min = std::numeric_limits<double>::infinity();
+    double h_max = -std::numeric_limits<double>::infinity();
+    for (int vi : verts) {
+        const Vec3d d = vertex(vi) - centroid;
+        const double h = d.dot(axis);
+        h_min = std::min(h_min, h);
+        h_max = std::max(h_max, h);
+        const Vec2d q(d.dot(u), d.dot(v));
+        pts2.push_back(q);
+        cov2 += q * q.transpose();
+        rhs += q.squaredNorm() * q;
+    }
+    if (!std::isfinite(h_min) || !std::isfinite(h_max) || (h_max - h_min) < 0.01)
+        return nullptr;
+    const double tr2 = cov2.trace();
+    if (tr2 <= 1e-12 || cov2.determinant() <= 1e-10 * tr2 * tr2)
+        return nullptr;
+
+    Vec2d c2 = 0.5 * cov2.inverse() * rhs;
+    double radius = 0.;
+    for (const Vec2d& q : pts2)
+        radius += (q - c2).norm();
+    radius /= double(pts2.size());
+    if (!c2.allFinite() || !std::isfinite(radius) || radius < 0.05)
+        return nullptr;
+
+    auto sse = [&](const Vec2d& ctr, double rad) {
+        double s = 0.;
+        for (const Vec2d& q : pts2) {
+            const double e = (q - ctr).norm() - rad;
+            s += e * e;
+        }
+        return s;
+    };
+    double cur_sse = sse(c2, radius);
+    for (int iter = 0; iter < 6; ++iter) {
+        Eigen::Matrix3d jtj = Eigen::Matrix3d::Zero();
+        Eigen::Vector3d jtr = Eigen::Vector3d::Zero();
+        bool valid = true;
+        for (const Vec2d& q : pts2) {
+            const Vec2d d = q - c2;
+            const double dist = d.norm();
+            if (dist < 1e-9) {
+                valid = false;
+                break;
+            }
+            const Eigen::Vector3d j(-d.x() / dist, -d.y() / dist, -1.);
+            const double r = dist - radius;
+            jtj += j * j.transpose();
+            jtr += j * r;
+        }
+        if (!valid || jtj.determinant() <= 1e-16)
+            break;
+        const Eigen::Vector3d step = jtj.ldlt().solve(-jtr);
+        if (!step.allFinite() || step.norm() > 0.5 * radius)
+            break;
+        const Vec2d next_c = c2 + step.head<2>();
+        const double next_r = radius + step.z();
+        if (next_r < 0.05)
+            break;
+        const double next_sse = sse(next_c, next_r);
+        if (next_sse < cur_sse) {
+            c2 = next_c;
+            radius = next_r;
+            cur_sse = next_sse;
+            if (step.norm() < 1e-11)
+                break;
+        } else {
+            break;
+        }
+    }
+
+    const double rad_tol = std::min(0.025, std::max(0.005, radius * 0.004));
+    std::vector<double> angles;
+    angles.reserve(pts2.size());
+    for (const Vec2d& q : pts2) {
+        const Vec2d d = q - c2;
+        if (std::abs(d.norm() - radius) > rad_tol)
+            return nullptr;
+        angles.push_back(std::atan2(d.y(), d.x()));
+    }
+    std::sort(angles.begin(), angles.end());
+    double max_gap = (angles.front() + 2. * PI) - angles.back();
+    double second_gap = 0.;
+    size_t distinct_ang = 0;
+    for (size_t i = 0; i < angles.size(); ++i) {
+        const double g = (i == 0) ? ((angles.front() + 2. * PI) - angles.back()) : (angles[i] - angles[i - 1]);
+        if (g > 5e-4)
+            ++distinct_ang;
+        if (i > 0) {
+            if (g > max_gap) {
+                second_gap = max_gap;
+                max_gap = g;
+            } else if (g > second_gap) {
+                second_gap = g;
+            }
+        }
+    }
+    const double sweep = 2. * PI - max_gap;
+    // Max circumferential step ~16.36 deg accepts 24-seg cylinders (15 deg/step) while
+    // rejecting coarse <24-seg holes (<=20-seg = >=18 deg) and D-holes / partial fillets.
+    const double max_step_allowed = PI / 11.0;
+    if (!m_allow_open_boundaries) {
+        if (distinct_ang < 24u || max_gap > max_step_allowed)
+            return nullptr;
+    } else {
+        if (distinct_ang < 12u || sweep < PI - 0.05 || second_gap > max_step_allowed)
+            return nullptr;
+    }
+
+    // Verify consistent radial normal alignment (all inward bore or all outward boss).
+    const Vec3d origin = centroid + c2.x() * u + c2.y() * v;
+    double area_in = 0., area_out = 0.;
+    for (int f : cyl_facets) {
+        Vec3d nf;
+        const double a = face_area_normal(f, nf);
+        if (a <= 0.)
+            continue;
+        const auto& t = m_its.indices[f];
+        const Vec3d fc = (vertex(t[0]) + vertex(t[1]) + vertex(t[2])) / 3.;
+        const Vec3d d = fc - origin;
+        const Vec3d r_vec = d - d.dot(axis) * axis;
+        const double r_len = r_vec.norm();
+        if (r_len <= 1e-6)
+            continue;
+        const double rn = nf.dot(r_vec / r_len);
+        if (rn <= -0.95)
+            area_in += a;
+        else if (rn >= 0.95)
+            area_out += a;
+    }
+    if (std::max(area_in, area_out) < 0.96 * total_area)
+        return nullptr;
+    const double expected_sign = (area_out >= area_in) ? 1. : -1.;
+    {
+        const auto& st = m_its.indices[seed_plane.facets.front()];
+        const Vec3d sc = (vertex(st[0]) + vertex(st[1]) + vertex(st[2])) / 3.;
+        const Vec3d d = sc - origin;
+        const Vec3d r_vec = d - d.dot(axis) * axis;
+        const double r_len = r_vec.norm();
+        if (r_len <= 1e-6 || expected_sign * seed_n.dot(r_vec / r_len) < 0.95)
+            return nullptr;
+    }
+
+    const int cyl_idx = int(m_cylinders.size());
+    m_cylinders.push_back(CylinderInfo{origin, axis, radius, h_min, h_max});
+    for (size_t pid : cyl_planes)
+        m_plane_to_cylinder[pid] = cyl_idx;
+    return &m_cylinders[size_t(cyl_idx)];
+}
+
+const MeasuringImpl::CylinderInfo* MeasuringImpl::get_cylinder(size_t plane_id)
+{
+    if (plane_id >= m_plane_to_cylinder.size())
+        return nullptr;
+    const int cached = m_plane_to_cylinder[plane_id];
+    if (cached >= 0)
+        return &m_cylinders[size_t(cached)];
+    if (cached == -1)
+        return nullptr;
+
+    m_plane_to_cylinder[plane_id] = -1;
+    const auto& seed_plane = m_planes[plane_id];
+    if (seed_plane.facets.empty() || seed_plane.facets.size() > 256)
+        return nullptr;
+
+    auto vertex = [&](int idx) -> Vec3d { return m_its.vertices[idx].cast<double>(); };
+    auto face_area_normal = [&](int f, Vec3d& n_out) -> double {
+        const auto& t = m_its.indices[f];
+        const Vec3d cr = (vertex(t[1]) - vertex(t[0])).cross(vertex(t[2]) - vertex(t[0]));
+        const double len = cr.norm();
+        if (len > 1e-18) {
+            n_out = cr / len;
+            return 0.5 * len;
+        }
+        n_out = m_planes[m_face_to_plane[f]].normal;
+        return 0.0;
+    };
+
+    const Vec3d seed_n = seed_plane.normal;
+    const double cos_step = std::cos(20.0 * PI / 180.);
+
+    // Seed candidate cylinder axes from the longest shared boundary edges with
+    // smooth neighbors (avoids 1/sin(0.5 deg) cross-product noise amplification on
+    // high-density 720+ seg bores).
+    std::vector<std::pair<double, Vec3d>> edge_cands;
+    bool has_smooth_neighbor = false;
+    for (int f : seed_plane.facets) {
+        const auto& t = m_its.indices[f];
+        for (int k = 0; k < 3; ++k) {
+            const int other = m_face_neighbors[f][k];
+            if (other < 0)
+                continue;
+            const size_t np = m_face_to_plane[other];
+            if (np == plane_id || m_planes[np].facets.empty())
+                continue;
+            const Vec3d& nn = m_planes[np].normal;
+            if (seed_n.dot(nn) < cos_step)
+                continue;
+            has_smooth_neighbor = true;
+            const Vec3d e = vertex(t[(k + 1) % 3]) - vertex(t[k]);
+            const double len2 = e.squaredNorm();
+            if (len2 > 1e-10) {
+                const Vec3d eu = e / std::sqrt(len2);
+                if (std::abs(eu.dot(seed_n)) <= 0.05 && std::abs(eu.dot(nn)) <= 0.05)
+                    edge_cands.emplace_back(len2, eu);
+            }
+        }
+    }
+
+    if (has_smooth_neighbor) {
+        std::sort(edge_cands.begin(), edge_cands.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::vector<Vec3d> axes;
+        axes.reserve(2);
+        for (const auto& [len2, eu] : edge_cands) {
+            if (std::any_of(axes.begin(), axes.end(), [&](const Vec3d& a) { return std::abs(a.dot(eu)) > 0.99; }))
+                continue;
+            axes.push_back(eu);
+            if (const CylinderInfo* cyl = try_cylinder_axis(plane_id, eu))
+                return cyl;
+            if (axes.size() >= 2)
+                break;
+        }
+
+        // Fallback for diagonally triangulated cylinders without longitudinal edges:
+        // estimate axis from local area-weighted normal PCA over <= 16 smooth neighbors
+        // using flat stamp array (zero heap allocations).
+        const uint32_t loc_gen = next_plane_gen();
+        std::array<size_t, 16> loc_planes{};
+        size_t loc_count = 0;
+        m_plane_stamp[plane_id] = loc_gen;
+        loc_planes[loc_count++] = plane_id;
+        for (size_t qi = 0; qi < loc_count && loc_count < 16; ++qi) {
+            const size_t cur = loc_planes[qi];
+            const Vec3d& nc = m_planes[cur].normal;
+            for (int f : m_planes[cur].facets) {
+                for (int k = 0; k < 3; ++k) {
+                    const int other = m_face_neighbors[f][k];
+                    if (other < 0)
+                        continue;
+                    const size_t np = m_face_to_plane[other];
+                    if (m_plane_stamp[np] == loc_gen || m_planes[np].facets.empty())
+                        continue;
+                    if (nc.dot(m_planes[np].normal) < cos_step)
+                        continue;
+                    m_plane_stamp[np] = loc_gen;
+                    loc_planes[loc_count++] = np;
+                    if (loc_count >= 16)
+                        break;
+                }
+                if (loc_count >= 16)
+                    break;
+            }
+        }
+        if (loc_count >= 6) {
+            Eigen::Matrix3d cov_n = Eigen::Matrix3d::Zero();
+            double loc_area = 0.;
+            for (size_t li = 0; li < loc_count; ++li)
+                for (int f : m_planes[loc_planes[li]].facets) {
+                    Vec3d nf;
+                    const double a = face_area_normal(f, nf);
+                    if (a > 0.) {
+                        loc_area += a;
+                        cov_n += a * (nf * nf.transpose());
+                    }
+                }
+            if (loc_area > 1e-12) {
+                Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(cov_n);
+                if (eig.info() == Eigen::Success) {
+                    const Vec3d ev = eig.eigenvalues();
+                    if (ev[0] / loc_area <= 4e-4 && ev[2] > 1e-12 && ev[1] / ev[2] >= 1e-4) {
+                        const Vec3d pca_ax = eig.eigenvectors().col(0).normalized();
+                        if (std::none_of(axes.begin(), axes.end(), [&](const Vec3d& a) { return std::abs(a.dot(pca_ax)) > 0.95; }))
+                            if (const CylinderInfo* cyl = try_cylinder_axis(plane_id, pca_ax))
+                                return cyl;
+                    }
+                }
+            }
+        }
+    }
+
+    // Microscopic sliver fallback on a cylinder wall (e.g. a <=4-facet Boolean sliver
+    // slightly tilted by float32 quantization): attach to an adjacent verified cylinder
+    // only if the sliver's normal is strictly near-cylindrical (< 2.86 deg tilt, well
+    // steeper than even a 10-seg R5 fillet band at 4.5 deg) and all vertices lie on it.
+    if (seed_plane.facets.size() <= 4) {
+        double seed_max_alt = 0.;
+        for (int f : seed_plane.facets) {
+            const auto& t = m_its.indices[f];
+            const Vec3d p0 = vertex(t[0]), p1 = vertex(t[1]), p2 = vertex(t[2]);
+            const double max_e = std::max({(p1 - p0).norm(), (p2 - p1).norm(), (p0 - p2).norm()});
+            if (max_e > 1e-12)
+                seed_max_alt = std::max(seed_max_alt, (p1 - p0).cross(p2 - p0).norm() / max_e);
+        }
+        if (seed_max_alt < 0.005) {
+            std::vector<std::pair<double, size_t>> nbs;
+            for (int f : seed_plane.facets) {
+                const auto& t = m_its.indices[f];
+                for (int k = 0; k < 3; ++k) {
+                    const int other = m_face_neighbors[f][k];
+                    if (other < 0)
+                        continue;
+                    const size_t np = m_face_to_plane[other];
+                    if (np == plane_id || m_planes[np].facets.empty())
+                        continue;
+                    if (m_planes[np].normal.dot(seed_n) < std::cos(5.0 * PI / 180.))
+                        continue;
+                    nbs.emplace_back((vertex(t[(k + 1) % 3]) - vertex(t[k])).squaredNorm(), np);
+                }
+            }
+            std::sort(nbs.begin(), nbs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            std::unordered_set<size_t> tried;
+            for (const auto& [len2, np] : nbs) {
+                if (!tried.insert(np).second)
+                    continue;
+                if (const CylinderInfo* cyl = get_cylinder(np)) {
+                    if (std::abs(seed_n.dot(cyl->axis)) > 0.05)
+                        continue;
+                    const double rad_tol = std::min(0.01, std::max(0.002, cyl->radius * 0.002));
+                    bool on_cyl = true;
+                    for (int f : seed_plane.facets) {
+                        for (int k = 0; k < 3; ++k) {
+                            const Vec3d d = vertex(m_its.indices[f][k]) - cyl->origin;
+                            const double h = d.dot(cyl->axis);
+                            const double r = (d - h * cyl->axis).norm();
+                            if (std::abs(r - cyl->radius) > rad_tol || h < cyl->h_min - 0.01 || h > cyl->h_max + 0.01) {
+                                on_cyl = false;
+                                break;
+                            }
+                        }
+                        if (!on_cyl)
+                            break;
+                    }
+                    if (on_cyl) {
+                        m_plane_to_cylinder[plane_id] = m_plane_to_cylinder[np];
+                        return cyl;
+                    }
+                }
+            }
+        }
+    }
+
+    return nullptr;
+}
+
 std::optional<SurfaceFeature> MeasuringImpl::get_feature(size_t face_idx, const Vec3d& point)
 {
     if (face_idx >= m_face_to_plane.size())
         return std::optional<SurfaceFeature>();
 
-    const PlaneData& plane = m_planes[m_face_to_plane[face_idx]];
+    // When analytical STEP topology identifies a full/majority cylinder (>= 180 deg), return the exact CAD circle.
+    if (m_step_topo) {
+        const uint32_t fid = m_step_topo->face_id_for_triangle(face_idx);
+        const OCCTFaceTopology* ft = (fid < m_step_topo->faces.size()) ? &m_step_topo->faces[fid] : nullptr;
+        if (ft && ft->kind == OCCTSurfaceKind::Cylinder && ft->radius > 0.) {
+            double sweep = 0., h_min = 0., h_max = 0.;
+            if (step_cylinder_span(fid, *ft, sweep, h_min, h_max) && sweep >= PI) {
+                const Vec3d orig(ft->origin[0], ft->origin[1], ft->origin[2]);
+                Vec3d ax = Vec3d(ft->axis[0], ft->axis[1], ft->axis[2]).normalized();
+                int major = 0;
+                ax.cwiseAbs().maxCoeff(&major);
+                if (ax[major] < 0.) {
+                    ax = -ax;
+                    const double tmp = h_min;
+                    h_min = -h_max;
+                    h_max = -tmp;
+                }
+                const double h = (point - orig).dot(ax);
+                const bool upper = (h >= 0.5 * (h_min + h_max));
+                const double h_snap = upper ? h_max : h_min;
+                return SurfaceFeature(SurfaceFeatureType::Circle, orig + h_snap * ax,
+                    upper ? ax : -ax, std::nullopt, ft->radius);
+            }
+        }
+    }
+
+    const size_t plane_id = m_face_to_plane[face_idx];
+    if (const CylinderInfo* cyl = get_cylinder(plane_id)) {
+        const double h = (point - cyl->origin).dot(cyl->axis);
+        const bool upper = (h >= 0.5 * (cyl->h_min + cyl->h_max));
+        const double h_snap = upper ? cyl->h_max : cyl->h_min;
+        return SurfaceFeature(SurfaceFeatureType::Circle, cyl->origin + h_snap * cyl->axis,
+            upper ? cyl->axis : -cyl->axis, std::nullopt, cyl->radius);
+    }
+
+    const PlaneData& plane = m_planes[plane_id];
 
     if (! plane.features_extracted)
-        extract_features(m_face_to_plane[face_idx]);
+        extract_features(int(plane_id));
     
     size_t closest_feature_idx = size_t(-1);
     double min_dist = std::numeric_limits<double>::max();
@@ -700,8 +1534,8 @@ const indexed_triangle_set& MeasuringImpl::get_its() const
 
 
 
-Measuring::Measuring(const indexed_triangle_set& its, bool allow_open_boundaries)
-: priv{std::make_unique<MeasuringImpl>(its, allow_open_boundaries)}
+Measuring::Measuring(const indexed_triangle_set& its, bool allow_open_boundaries, const StepTopology* step_topo)
+: priv{std::make_unique<MeasuringImpl>(its, allow_open_boundaries, step_topo)}
 {}
 
 Measuring::~Measuring() {}
@@ -718,9 +1552,9 @@ std::optional<SurfaceFeature> Measuring::get_fillet_arc(size_t face_idx, const V
     return priv->get_fillet_arc(face_idx, point);
 }
 
-std::optional<ChamferMeasurement> Measuring::get_chamfer(size_t face_idx, const Vec3d& point) const
+std::optional<ChamferMeasurement> Measuring::get_chamfer(size_t face_idx, const Vec3d& /*point*/) const
 {
-    return priv->get_chamfer(face_idx, point);
+    return priv->get_chamfer(face_idx);
 }
 
 // Fit the whole sampled profile in its best-fit PCA plane with coordinates
@@ -846,7 +1680,7 @@ static std::optional<SurfaceFeature> fit_arc(const std::vector<Vec3d>& points, d
 // separate. A closed strip is the circumference, not the fillet radius.
 std::optional<SurfaceFeature> MeasuringImpl::surface_fillet(size_t id, const Vec3d& point) const
 {
-    if (m_planes[id].facets.empty() || m_planes[id].facets.size() > 8)
+    if (m_planes[id].facets.empty())
         return {};
     struct Link { int from, to, neighbor; };
     auto boundary = [&](size_t plane) {
@@ -856,11 +1690,29 @@ std::optional<SurfaceFeature> MeasuringImpl::surface_fillet(size_t id, const Vec
                 int other = m_face_neighbors[f][i];
                 if (other < 0 || m_face_to_plane[other] != plane)
                     links.push_back({m_its.indices[f][i], m_its.indices[f][(i+1)%3], other});
+                // Bound the profile search by perimeter complexity, not internal tessellation.
+                if (links.size() > 32)
+                    return std::vector<Link>{};
             }
         return links;
     };
     const auto seed = boundary(id);
+    if (seed.empty())
+        return {};
+    const Vec3d seed_normal = m_planes[id].normal;
     auto vertex = [&](int i) -> Vec3d { return m_its.vertices[i].cast<double>(); };
+    // A true fillet profile lies in the normal plane (meridian), so its arc
+    // plane normal is orthogonal to every surface normal along the strip.
+    // Partial circumferential arcs around a hole rim fail this test.
+    auto is_meridional_arc = [&](const SurfaceFeature& feat, const std::vector<Vec3d>& strip_normals) {
+        const Vec3d arc_n = std::get<2>(feat.get_circle()).normalized();
+        if (std::abs(arc_n.dot(seed_normal)) > 0.06)
+            return false;
+        for (const Vec3d& sn : strip_normals)
+            if (std::abs(arc_n.dot(sn)) > 0.08)
+                return false;
+        return true;
+    };
     std::optional<SurfaceFeature> result;
     double closest = std::numeric_limits<double>::max();
     double best_error = std::numeric_limits<double>::max();
@@ -870,57 +1722,146 @@ std::optional<SurfaceFeature> MeasuringImpl::surface_fillet(size_t id, const Vec
         const double step = (b-a).norm();
         if (step < 1e-6)
             continue;
-        auto extend = [&](int start, int end) {
+        auto extend = [&](int start, int end, std::vector<Vec3d>& normals_out) {
             std::vector<Vec3d> path;
             size_t plane = id;
             auto links = seed;
-            for (int k = 0; k < 256; ++k) {
-                const auto crossing = std::find_if(links.begin(), links.end(), [&](const Link& e) {
-                    return (e.from == end && e.to != start) || (e.to == end && e.from != start);
-                });
-                if (crossing == links.end() || crossing->neighbor < 0)
+            // Allow >256 steps so high-density revolved circumferences (>= 512 segs)
+            // still wrap past 180 deg and get rejected if ever followed.
+            for (int k = 0; k < 1024; ++k) {
+                const Vec3d cur_dir = (vertex(end) - vertex(start));
+                const double cur_len = cur_dir.norm();
+                const Vec3d cur_u = (cur_len > 1e-9) ? Vec3d(cur_dir / cur_len) : Vec3d::Zero();
+                // Pick the boundary edge leaving `end` that actually crosses to a
+                // gently curving adjacent strip plane (skipping split collinear edges).
+                const Link* crossing = nullptr;
+                double best_cross_score = -2.;
+                for (const Link& e : links) {
+                    if (!((e.from == end && e.to != start) || (e.to == end && e.from != start)))
+                        continue;
+                    if (e.neighbor < 0)
+                        continue;
+                    const size_t cand_next = m_face_to_plane[e.neighbor];
+                    if (cand_next == id || cand_next == plane || m_planes[cand_next].facets.empty())
+                        continue;
+                    const double nd = m_planes[cand_next].normal.dot(m_planes[plane].normal);
+                    if (nd < 0.80)
+                        continue;
+                    const int other_v = (e.from == end) ? e.to : e.from;
+                    const Vec3d e_dir = vertex(other_v) - vertex(end);
+                    const double e_len = e_dir.norm();
+                    // Prefer the edge most transverse to the walking direction (the strip seam).
+                    const double perp = (cur_len > 1e-9 && e_len > 1e-9) ? (1. - std::abs(cur_u.dot(e_dir / e_len))) : 0.;
+                    if (perp > best_cross_score) {
+                        best_cross_score = perp;
+                        crossing = &e;
+                    }
+                }
+                if (!crossing)
                     break;
                 const size_t next = m_face_to_plane[crossing->neighbor];
-                if (next == id || m_planes[next].facets.empty() || m_planes[next].facets.size() > 8 ||
-                    m_planes[next].normal.dot(m_planes[plane].normal) < 0.80)
-                    break;
                 const int across = crossing->from == end ? crossing->to : crossing->from;
                 links = boundary(next);
-                const auto side = std::find_if(links.begin(), links.end(), [&](const Link& e) {
-                    return (e.from == end && e.to != across) || (e.to == end && e.from != across);
-                });
-                if (side == links.end())
+                if (links.empty())
+                    break;
+                // Pick the side edge leaving `end` most aligned with the walking direction.
+                const Link* side = nullptr;
+                double best_side_dot = -2.;
+                for (const Link& e : links) {
+                    if (!((e.from == end && e.to != across) || (e.to == end && e.from != across)))
+                        continue;
+                    const int other_v = (e.from == end) ? e.to : e.from;
+                    const Vec3d s_dir = vertex(other_v) - vertex(end);
+                    const double s_len = s_dir.norm();
+                    if (s_len < 1e-9)
+                        continue;
+                    const double align = (cur_len > 1e-9) ? cur_u.dot(s_dir / s_len) : 0.;
+                    if (align > best_side_dot) {
+                        best_side_dot = align;
+                        side = &e;
+                    }
+                }
+                if (!side)
                     break;
                 start = end;
                 end = side->from == start ? side->to : side->from;
                 const double length = (vertex(end)-vertex(start)).norm();
-                if (length > 2.5 * step || length < 0.4 * step)
+                if (length > 2.5 * step || length < 0.35 * step)
                     break;
                 path.push_back(vertex(end));
+                normals_out.push_back(m_planes[next].normal);
                 plane = next;
             }
             return path;
         };
-        auto path = extend(edge.to, edge.from);
+        std::vector<Vec3d> head_normals, tail_normals;
+        auto path = extend(edge.to, edge.from, head_normals);
         std::reverse(path.begin(), path.end());
+        std::reverse(head_normals.begin(), head_normals.end());
+        const size_t seed_seg = path.size();
         path.push_back(a);
         path.push_back(b);
-        const auto tail = extend(edge.from, edge.to);
+        const auto tail = extend(edge.from, edge.to, tail_normals);
         path.insert(path.end(), tail.begin(), tail.end());
+        std::vector<Vec3d> strip_normals;
+        strip_normals.reserve(head_normals.size() + tail_normals.size() + 1);
+        strip_normals.insert(strip_normals.end(), head_normals.begin(), head_normals.end());
+        strip_normals.push_back(seed_normal);
+        strip_normals.insert(strip_normals.end(), tail_normals.begin(), tail_normals.end());
         double error = std::numeric_limits<double>::max();
         auto fit = fit_arc(path, &error);
+        const bool raw_fit_ok = bool(fit);
+        if (fit && !is_meridional_arc(*fit, strip_normals))
+            fit.reset();
+        // If extend stepped 1 segment onto an adjacent tangent flat face or short bore wall,
+        // trim at most 1 endpoint segment while keeping the hovered seed segment inside the arc.
+        // Guard with !raw_fit_ok && path.size() <= 64 so high-density circumferential rings
+        // (720+ segments) never run redundant 720-point Gauss-Newton fits.
+        if (!raw_fit_ok && path.size() >= 5 && path.size() <= 64 && strip_normals.size() + 1 == path.size()) {
+            const size_t n_pts = path.size();
+            for (const auto [trim_l, trim_r] : std::array<std::pair<size_t, size_t>, 3>{{{1, 0}, {0, 1}, {1, 1}}}) {
+                if (trim_l + trim_r >= n_pts - 3)
+                    continue;
+                const size_t first = trim_l;
+                const size_t last = n_pts - 1 - trim_r;
+                if (first > seed_seg || last < seed_seg + 1 || last - first < 3)
+                    continue;
+                std::vector<Vec3d> sub_path(path.begin() + first, path.begin() + last + 1);
+                std::vector<Vec3d> sub_normals(strip_normals.begin() + first, strip_normals.begin() + last);
+                double sub_err = std::numeric_limits<double>::max();
+                auto sub_fit = fit_arc(sub_path, &sub_err);
+                if (sub_fit && is_meridional_arc(*sub_fit, sub_normals) && sub_err < error) {
+                    fit = std::move(sub_fit);
+                    error = sub_err;
+                }
+            }
+        }
         // Polygon offsets are defined perpendicular to each chord. In that
         // case the mid-strip profile is circular and the vertex profile isn't.
         for (const auto& [other, opposite] : profiles) {
             if (other.from == edge.from || other.from == edge.to || other.to == edge.from ||
                 other.to == edge.to || opposite.size() != path.size())
                 continue;
+            // Ensure `opposite` actually runs parallel along the same strip (not a
+            // transverse circumferential path, whose midpoint with `path` shrinks to R/2).
+            bool parallel_strip = true;
+            for (size_t i = 1; i < path.size(); ++i) {
+                const Vec3d dp = path[i] - path[i - 1];
+                const Vec3d do_ = opposite[path.size() - 1 - i] - opposite[path.size() - i];
+                const double lp = dp.norm(), lo = do_.norm();
+                if (lp < 1e-9 || lo < 1e-9 || (dp / lp).dot(do_ / lo) < 0.7) {
+                    parallel_strip = false;
+                    break;
+                }
+            }
+            if (!parallel_strip)
+                continue;
             std::vector<Vec3d> middle(path.size());
             for (size_t i = 0; i < path.size(); ++i)
                 middle[i] = 0.5 * (path[i] + opposite[path.size()-1-i]);
             double mid_error;
             auto mid = fit_arc(middle, &mid_error);
-            if (mid && mid_error < error * 0.5) {
+            if (mid && is_meridional_arc(*mid, strip_normals) && mid_error < error * 0.5) {
                 fit = mid;
                 error = mid_error;
                 if (mid_error < best_error * 0.5)
@@ -945,13 +1886,124 @@ std::optional<SurfaceFeature> MeasuringImpl::get_fillet_arc(size_t face_idx, con
 {
     if (face_idx >= m_face_to_plane.size())
         return {};
+    // When analytical STEP topology identifies a partial cylindrical fillet (< 180 deg), return its exact radius.
+    if (m_step_topo) {
+        const uint32_t fid = m_step_topo->face_id_for_triangle(face_idx);
+        const OCCTFaceTopology* ft = (fid < m_step_topo->faces.size()) ? &m_step_topo->faces[fid] : nullptr;
+        if (ft && ft->kind == OCCTSurfaceKind::Cylinder && ft->radius > 0.) {
+            double sweep = 0., h_min = 0., h_max = 0.;
+            if (step_cylinder_span(fid, *ft, sweep, h_min, h_max) && sweep < PI) {
+                const Vec3d orig(ft->origin[0], ft->origin[1], ft->origin[2]);
+                const Vec3d ax = Vec3d(ft->axis[0], ft->axis[1], ft->axis[2]).normalized();
+                const double h = (point - orig).dot(ax);
+                return SurfaceFeature(SurfaceFeatureType::Circle, orig + h * ax, ax, std::nullopt, ft->radius);
+            }
+        }
+    }
     const size_t id = m_face_to_plane[face_idx];
-    if (!m_planes[id].features_extracted)
-        extract_features(id);
+    // Fast O(1) rejection for already-cached cylindrical bore/boss planes.
+    if (id < m_plane_to_cylinder.size() && m_plane_to_cylinder[id] >= 0)
+        return {};
     const auto &plane = m_planes[id];
-    if (plane.facets.size() <= 8)
-        if (auto direct = surface_fillet(id, point))
-            return direct;
+    if (auto direct = surface_fillet(id, point)) {
+        // On a true cylinder, surface_fillet can only curve around the cylinder's own
+        // axis; verify only that single axis (<< 1 us on revolved fillets, caches the
+        // entire cylinder on the 1st bore face so all remaining bore faces reject in O(1)).
+        const Vec3d arc_ax = std::get<2>(direct->get_circle()).normalized();
+        if (id < m_plane_to_cylinder.size() && m_plane_to_cylinder[id] == -2 &&
+            try_cylinder_axis(id, arc_ax) != nullptr)
+            return {};
+        return direct;
+    }
+    // Tiny Boolean sliver triangles (1-4 facets) on a fillet band can have normals
+    // slightly outside is_same_normal (0.05-1.0 deg, or slightly more at large world
+    // coordinates where float32 ULP is coarser). Follow longest shared edges within
+    // 1.0 deg (same band only), or up to 12 deg for coplanar microscopic needle slivers.
+    if (plane.facets.size() <= 4) {
+        const Vec3d seed_n = plane.normal;
+        auto facet_altitude = [&](int f) -> double {
+            const auto &t = m_its.indices[f];
+            const Vec3d p0 = m_its.vertices[t[0]].cast<double>();
+            const Vec3d p1 = m_its.vertices[t[1]].cast<double>();
+            const Vec3d p2 = m_its.vertices[t[2]].cast<double>();
+            const double max_e = std::max({(p1 - p0).norm(), (p2 - p1).norm(), (p0 - p2).norm()});
+            return max_e > 1e-12 ? ((p1 - p0).cross(p2 - p0).norm() / max_e) : 0.;
+        };
+        double seed_max_alt = 0.;
+        double seed_max_coord = 1.;
+        for (int f : plane.facets) {
+            seed_max_alt = std::max(seed_max_alt, facet_altitude(f));
+            for (int k = 0; k < 3; ++k)
+                seed_max_coord = std::max(seed_max_coord, m_its.vertices[m_its.indices[f][k]].cast<double>().cwiseAbs().maxCoeff());
+        }
+        const bool micro_sliver = (seed_max_alt < 0.005);
+        const double cos_strict_band = std::cos(1.0 * PI / 180.);
+        const double cos_same_band = std::cos((micro_sliver ? 12.0 : 1.0) * PI / 180.);
+        const double sliver_plane_tol = std::max(5e-5, 2e-6 * seed_max_coord);
+        auto seed_coplanar_with = [&](size_t np) -> bool {
+            const Vec3d& nn = m_planes[np].normal;
+            const Vec3d ref_pt = m_its.vertices[m_its.indices[m_planes[np].facets.front()][0]].cast<double>();
+            for (int f : plane.facets)
+                for (int k = 0; k < 3; ++k)
+                    if (std::abs(nn.dot(m_its.vertices[m_its.indices[f][k]].cast<double>() - ref_pt)) > sliver_plane_tol)
+                        return false;
+            return true;
+        };
+        std::vector<size_t> queue{id};
+        std::unordered_set<size_t> seen{id};
+        for (size_t qi = 0; qi < queue.size() && seen.size() <= 8; ++qi) {
+            const size_t cur = queue[qi];
+            std::vector<std::pair<double, size_t>> nbs;
+            for (int f : m_planes[cur].facets) {
+                const auto &tri = m_its.indices[f];
+                for (int i = 0; i < 3; ++i) {
+                    const int other = m_face_neighbors[f][i];
+                    if (other < 0)
+                        continue;
+                    const size_t np = m_face_to_plane[other];
+                    if (np == cur || seen.count(np) || m_planes[np].facets.empty())
+                        continue;
+                    const double nd = m_planes[np].normal.dot(seed_n);
+                    if (nd < cos_same_band)
+                        continue;
+                    if (micro_sliver && nd < cos_strict_band && !seed_coplanar_with(np))
+                        continue;
+                    const Vec3d ea = m_its.vertices[tri[i]].cast<double>();
+                    const Vec3d eb = m_its.vertices[tri[(i + 1) % 3]].cast<double>();
+                    nbs.emplace_back((eb - ea).squaredNorm(), np);
+                }
+            }
+            std::sort(nbs.begin(), nbs.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+            for (const auto &[len2, np] : nbs) {
+                if (!seen.insert(np).second)
+                    continue;
+                if (auto arc = surface_fillet(np, point)) {
+                    const auto [center, radius, arc_n] = arc->get_circle();
+                    const Vec3d arc_nu = arc_n.normalized();
+                    if (np < m_plane_to_cylinder.size()) {
+                        if (m_plane_to_cylinder[np] >= 0)
+                            continue;
+                        if (m_plane_to_cylinder[np] == -2 && try_cylinder_axis(np, arc_nu) != nullptr)
+                            continue;
+                    }
+                    const Vec3d dp = point - center;
+                    const double axial_err = std::abs(arc_nu.dot(dp));
+                    const double radial_err = std::abs((dp - arc_nu.dot(dp) * arc_nu).norm() - radius);
+                    const double max_arc_ndot = micro_sliver ? 0.25 : 0.14;
+                    if (std::abs(arc_nu.dot(seed_n)) <= max_arc_ndot &&
+                        axial_err <= feature_hover_limit &&
+                        radial_err <= std::max(0.015, 0.03 * radius))
+                        return arc;
+                }
+                if (m_planes[np].facets.size() <= 4 && seen.size() < 8)
+                    queue.push_back(np);
+            }
+        }
+    }
+    if (get_cylinder(id) != nullptr)
+        return {};
+    if (!m_planes[id].features_extracted)
+        extract_features(int(id));
     const std::vector<Vec3d> *border = nullptr;
     int hit = 0;
     double best = feature_hover_limit * feature_hover_limit;
@@ -1026,7 +2078,7 @@ static std::optional<std::tuple<Vec3d, double, Vec3d>> fit_closed_circle(const s
     Vec2d rhs = Vec2d::Zero();
     for (const Vec3d& p : points) {
         const Vec3d d = p - centroid;
-        if (std::abs(d.dot(normal)) > 0.02)
+        if (std::abs(d.dot(normal)) > 0.05)
             return {};
         const Vec2d q(d.dot(u), d.dot(v));
         cov2 += q * q.transpose();
@@ -1054,173 +2106,258 @@ static std::optional<std::tuple<Vec3d, double, Vec3d>> fit_closed_circle(const s
 
 std::optional<ChamferMeasurement> MeasuringImpl::conical_chamfer(size_t id) const
 {
-    if (m_planes[id].facets.empty() || m_planes[id].facets.size() > 16)
+    if (m_planes[id].facets.empty() || m_planes[id].facets.size() > 256)
         return {};
     auto vertex = [&](int idx) -> Vec3d { return m_its.vertices[idx].cast<double>(); };
 
-    // Collect distinct neighbor planes around the cone sector that gently turn
-    // around the axis (similar tilt). Works for 1, 2, 4+ triangles per sector.
-    const double cos_min_step = std::cos(35. * PI / 180.);
-    const double cos_max_step = std::cos(0.3 * PI / 180.);
-    auto cone_neighbors = [&](size_t pid) {
-        std::vector<size_t> nbs;
-        for (int f : m_planes[pid].facets)
-            for (int i = 0; i < 3; ++i) {
-                const int other = m_face_neighbors[f][i];
-                if (other < 0)
-                    continue;
-                const size_t np = m_face_to_plane[other];
-                if (np == pid || m_planes[np].facets.empty() || m_planes[np].facets.size() > 16)
-                    continue;
-                const double d = m_planes[np].normal.dot(m_planes[pid].normal);
-                if (d > cos_min_step && d < cos_max_step &&
-                    std::find(nbs.begin(), nbs.end(), np) == nbs.end())
-                    nbs.push_back(np);
-            }
-        return nbs;
+    auto face_normal = [&](int f) -> Vec3d {
+        const auto& t = m_its.indices[f];
+        const Vec3d n = (vertex(t[1]) - vertex(t[0])).cross(vertex(t[2]) - vertex(t[0]));
+        const double len = n.norm();
+        return len > 1e-18 ? Vec3d(n / len) : m_planes[m_face_to_plane[f]].normal;
+    };
+    auto face_area = [&](int f) -> double {
+        const auto& t = m_its.indices[f];
+        return 0.5 * (vertex(t[1]) - vertex(t[0])).cross(vertex(t[2]) - vertex(t[0])).norm();
     };
 
-    const auto start_nbs = cone_neighbors(id);
-    if (start_nbs.size() != 2)
-        return {};
-
-    // Walk around the closed frustum ring of sector planes.
-    std::vector<size_t> ring_planes;
-    std::unordered_set<size_t> in_ring;
-    ring_planes.push_back(id);
-    in_ring.insert(id);
-    size_t prev = id;
-    size_t cur = start_nbs[0];
-    bool closed = false;
-    for (int step = 0; step < 512; ++step) {
-        if (cur == id) {
-            closed = (ring_planes.size() >= 8);
-            break;
-        }
-        if (in_ring.count(cur))
-            break;
-        const auto nbs = cone_neighbors(cur);
-        if (nbs.size() != 2)
-            break;
-        const size_t next = (nbs[0] == prev) ? nbs[1] : (nbs[1] == prev ? nbs[0] : size_t(-1));
-        if (next == size_t(-1))
-            break;
-        in_ring.insert(cur);
-        ring_planes.push_back(cur);
-        prev = cur;
-        cur = next;
-    }
-    if (!closed || ring_planes.size() < 8)
-        return {};
-
-    // Gather all triangles and all boundary half-edges exiting the ring.
-    struct BEdge { int u, v; size_t plane_id; int nb_face; };
-    std::vector<int> ring_facets;
-    std::vector<BEdge> rim_edges;
-    for (size_t pid : ring_planes) {
-        for (int f : m_planes[pid].facets) {
+    // Scale-invariant cone region collector operating directly on triangles so
+    // high-density (> 512 seg) and Boolean-split sectors with tiny turn angles
+    // or > 2 neighbor planes are preserved intact.
+    bool saw_coarse_edge = false;
+    bool closed_two_loops = false;
+    auto try_collect = [&](double max_step_deg) -> std::optional<ChamferMeasurement> {
+        const double cos_max_step = std::cos(max_step_deg * PI / 180.);
+        const double cos_coarse_hi = std::cos(6.0 * PI / 180.);
+        const double cos_coarse_lo = std::cos(35.0 * PI / 180.);
+        const size_t max_facets = std::min<size_t>(m_its.indices.size(), 250000);
+        std::vector<int> ring_facets;
+        std::unordered_set<int> in_ring;
+        ring_facets.reserve(std::max<size_t>(64, m_planes[id].facets.size() * 8));
+        for (int f : m_planes[id].facets) {
+            in_ring.insert(f);
             ring_facets.push_back(f);
+        }
+        const Vec3d seed_n = m_planes[id].normal;
+        double min_dot_seed = 1.;
+        for (size_t qi = 0; qi < ring_facets.size(); ++qi) {
+            const int f = ring_facets[qi];
+            const Vec3d nf = m_planes[m_face_to_plane[f]].normal;
+            for (int i = 0; i < 3; ++i) {
+                const int other = m_face_neighbors[f][i];
+                if (other < 0 || in_ring.count(other))
+                    continue;
+                const size_t np = m_face_to_plane[other];
+                const Vec3d& nn = m_planes[np].normal;
+                if (np != id) {
+                    const double d = nf.dot(nn);
+                    if (d < cos_max_step) {
+                        if (d >= cos_coarse_lo && d < cos_coarse_hi)
+                            saw_coarse_edge = true;
+                        continue;
+                    }
+                }
+                in_ring.insert(other);
+                ring_facets.push_back(other);
+                min_dot_seed = std::min(min_dot_seed, nn.dot(seed_n));
+                if (ring_facets.size() > max_facets)
+                    return {};
+            }
+        }
+        // Reject flat faces and tiny patches quickly.
+        if (ring_facets.size() < 16 || min_dot_seed > std::cos(8. * PI / 180.))
+            return {};
+
+        // Heal isolated single-triangle interior pinholes (e.g. a microscopic
+        // Boolean sliver triangle with perturbed normal surrounded by the cone).
+        bool healed = true;
+        while (healed) {
+            healed = false;
+            std::vector<int> to_add;
+            for (int f : ring_facets) {
+                for (int i = 0; i < 3; ++i) {
+                    const int other = m_face_neighbors[f][i];
+                    if (other < 0 || in_ring.count(other))
+                        continue;
+                    int ring_nbs = 0;
+                    for (int j = 0; j < 3; ++j)
+                        if (m_face_neighbors[other][j] >= 0 && in_ring.count(m_face_neighbors[other][j]))
+                            ++ring_nbs;
+                    if (ring_nbs == 3) {
+                        to_add.push_back(other);
+                        in_ring.insert(other);
+                    }
+                }
+            }
+            if (!to_add.empty()) {
+                ring_facets.insert(ring_facets.end(), to_add.begin(), to_add.end());
+                healed = true;
+            }
+        }
+
+        // Gather all boundary half-edges exiting the collected cone region.
+        struct BEdge { int u, v; int facet; int nb_face; };
+        std::vector<BEdge> rim_edges;
+        rim_edges.reserve(ring_facets.size());
+        for (int f : ring_facets) {
             const auto& tri = m_its.indices[f];
             for (int i = 0; i < 3; ++i) {
                 const int other = m_face_neighbors[f][i];
-                if (other >= 0 && in_ring.count(m_face_to_plane[other]))
+                if (other >= 0 && in_ring.count(other))
                     continue;
-                rim_edges.push_back({tri[i], tri[(i + 1) % 3], pid, other});
+                rim_edges.push_back({tri[i], tri[(i + 1) % 3], f, other});
             }
         }
-    }
-    if (rim_edges.size() < 16)
-        return {};
+        if (rim_edges.size() < 16)
+            return {};
 
-    // Trace exiting boundary half-edges into closed loops (must be exactly 2: inner and outer rim).
-    std::unordered_map<int, std::vector<size_t>> out_map;
-    for (size_t i = 0; i < rim_edges.size(); ++i)
-        out_map[rim_edges[i].u].push_back(i);
-    std::vector<uint8_t> used(rim_edges.size(), 0);
-    std::vector<std::vector<Vec3d>> loops;
-    std::vector<double> loop_max_bend;
-    for (size_t start = 0; start < rim_edges.size(); ++start) {
-        if (used[start])
-            continue;
-        std::vector<Vec3d> loop;
-        double max_bend = 0.;
-        size_t idx = start;
-        bool ok = true;
-        while (!used[idx]) {
-            used[idx] = 1;
-            const auto& e = rim_edges[idx];
-            loop.push_back(vertex(e.u));
-            if (e.nb_face >= 0) {
-                const double ang = std::acos(std::clamp(
-                    m_planes[e.plane_id].normal.dot(m_planes[m_face_to_plane[e.nb_face]].normal), -1., 1.));
-                max_bend = std::max(max_bend, ang);
+        // Trace exiting boundary half-edges into closed loops (must be exactly 2).
+        std::unordered_map<int, std::vector<size_t>> out_map;
+        out_map.reserve(rim_edges.size() * 2);
+        for (size_t i = 0; i < rim_edges.size(); ++i)
+            out_map[rim_edges[i].u].push_back(i);
+        std::vector<uint8_t> used(rim_edges.size(), 0);
+        std::vector<std::vector<Vec3d>> loops;
+        std::vector<std::vector<double>> loop_bends;
+        std::vector<std::vector<int>> loop_nb_faces;
+        for (size_t start = 0; start < rim_edges.size(); ++start) {
+            if (used[start])
+                continue;
+            std::vector<Vec3d> loop;
+            std::vector<double> bends;
+            std::vector<int> nbs;
+            size_t idx = start;
+            bool ok = true;
+            while (!used[idx]) {
+                used[idx] = 1;
+                const auto& e = rim_edges[idx];
+                loop.push_back(vertex(e.u));
+                if (e.nb_face >= 0) {
+                    const double ang = std::acos(std::clamp(
+                        m_planes[m_face_to_plane[e.facet]].normal.dot(m_planes[m_face_to_plane[e.nb_face]].normal), -1., 1.));
+                    bends.push_back(ang);
+                    nbs.push_back(e.nb_face);
+                }
+                const auto it = out_map.find(e.v);
+                if (it == out_map.end()) { ok = false; break; }
+                size_t next_idx = size_t(-1);
+                for (size_t cand : it->second)
+                    if (!used[cand]) { next_idx = cand; break; }
+                if (next_idx == size_t(-1)) {
+                    if (e.v != rim_edges[start].u) ok = false;
+                    break;
+                }
+                idx = next_idx;
             }
-            const auto it = out_map.find(e.v);
-            if (it == out_map.end()) { ok = false; break; }
-            size_t next_idx = size_t(-1);
-            for (size_t cand : it->second)
-                if (!used[cand]) { next_idx = cand; break; }
-            if (next_idx == size_t(-1)) {
-                if (e.v != rim_edges[start].u) ok = false;
-                break;
-            }
-            idx = next_idx;
+            if (!ok || loop.size() < 8)
+                return {};
+            loops.push_back(std::move(loop));
+            loop_bends.push_back(std::move(bends));
+            loop_nb_faces.push_back(std::move(nbs));
+            if (loops.size() > 2)
+                return {};
         }
-        if (!ok || loop.size() < 8)
+        if (loops.size() != 2 || loop_bends[0].empty() || loop_bends[1].empty())
             return {};
-        loops.push_back(std::move(loop));
-        loop_max_bend.push_back(max_bend);
-        if (loops.size() > 2)
+        closed_two_loops = true;
+
+        auto median_val = [](std::vector<double>& v) {
+            const size_t mid = v.size() / 2;
+            std::nth_element(v.begin(), v.begin() + mid, v.end());
+            return v[mid];
+        };
+        const double bend_0 = median_val(loop_bends[0]);
+        const double bend_1 = median_val(loop_bends[1]);
+        // Reject smooth curved fillet strips whose rim transitions are gentle (< 12 deg)
+        // or whose total corner turn is too small for a chamfer (e.g. 4-5 seg fillets).
+        if (bend_0 < 12. * PI / 180. || bend_1 < 12. * PI / 180.)
             return {};
-    }
-    if (loops.size() != 2)
-        return {};
-    // Reject smooth curved fillet strips whose rim transitions are gentle (< 12 deg).
-    if (loop_max_bend[0] < 12. * PI / 180. || loop_max_bend[1] < 12. * PI / 180.)
-        return {};
+        if (bend_0 + bend_1 < 55. * PI / 180.)
+            return {};
 
-    const auto fit_a = fit_closed_circle(loops[0]);
-    const auto fit_b = fit_closed_circle(loops[1]);
-    if (!fit_a || !fit_b)
-        return {};
-    const auto [c_a, r_a, n_a] = *fit_a;
-    const auto [c_b, r_b, n_b] = *fit_b;
-    if (std::abs(n_a.dot(n_b)) < std::cos(2. * PI / 180.))
-        return {};
-    const Vec3d axis = n_a.normalized();
-    const Vec3d dc = c_b - c_a;
-    const double coaxial_tol = std::max(0.01, 0.01 * std::max(r_a, r_b));
-    if (dc.cross(axis).norm() > coaxial_tol)
-        return {};
-    const double dr = std::abs(r_a - r_b);
-    const double dz = std::abs(dc.dot(axis));
-    if (dr < 0.01 || dz < 0.01)
-        return {};
-    const double angle_to_face = std::atan2(dz, dr);
-    if (angle_to_face < 10. * PI / 180. || angle_to_face > 80. * PI / 180.)
-        return {};
+        const auto fit_a = fit_closed_circle(loops[0]);
+        const auto fit_b = fit_closed_circle(loops[1]);
+        if (!fit_a || !fit_b)
+            return {};
+        const auto [c_a, r_a, n_a] = *fit_a;
+        const auto [c_b, r_b, n_b] = *fit_b;
+        if (std::abs(n_a.dot(n_b)) < std::cos(2. * PI / 180.))
+            return {};
+        const Vec3d axis = n_a.normalized();
+        const Vec3d dc = c_b - c_a;
+        const double coaxial_tol = std::max(0.01, 0.01 * std::max(r_a, r_b));
+        if (dc.cross(axis).norm() > coaxial_tol)
+            return {};
+        const double dr = std::abs(r_a - r_b);
+        const double dz = std::abs(dc.dot(axis));
+        if (dr < 0.01 || dz < 0.01)
+            return {};
+        const double angle_to_face = std::atan2(dz, dr);
+        if (angle_to_face < 10. * PI / 180. || angle_to_face > 80. * PI / 180.)
+            return {};
 
-    ChamferMeasurement out;
-    out.conical = true;
-    out.center = (r_a >= r_b) ? c_a : c_b;
-    out.axis = axis;
-    out.outer_radius = std::max(r_a, r_b);
-    out.inner_radius = std::min(r_a, r_b);
-    out.setback_a = dr;
-    out.setback_b = dz;
-    out.width = std::hypot(dr, dz);
-    out.angle_a = angle_to_face;
-    out.angle_b = 0.5 * PI - angle_to_face;
-    out.included_angle = 2.0 * out.angle_b;
-    out.corner_angle = 0.5 * PI;
-    out.plane_idx = int(id);
-    out.facets = std::move(ring_facets);
-    return out;
+        // Reject the middle band of a 3-segment fillet (e.g. 15°/45°/75° -> 30°+30°),
+        // where both adjacent bands are intermediate-tilt torus rings rather than a
+        // flat face (|n.axis|~1) or cylindrical wall (|n.axis|~0).
+        auto median_abs_ndot = [&](const std::vector<int>& nbs) {
+            std::vector<double> vals;
+            vals.reserve(nbs.size());
+            for (int nf : nbs)
+                vals.push_back(std::abs(m_planes[m_face_to_plane[nf]].normal.dot(axis)));
+            return vals.empty() ? 0. : median_val(vals);
+        };
+        if (bend_0 < 35. * PI / 180. && bend_1 < 35. * PI / 180. &&
+            std::abs(bend_0 - bend_1) < 8. * PI / 180.) {
+            const double t0 = median_abs_ndot(loop_nb_faces[0]);
+            const double t1 = median_abs_ndot(loop_nb_faces[1]);
+            if (t0 > 0.12 && t0 < 0.985 && t1 > 0.12 && t1 < 0.985)
+                return {};
+        }
+
+        // Verify area-weighted conicality: nearly all surface area must match the
+        // cone slope implied by the two fitted rim circles.
+        const double expected_abs_ndot = dr / std::hypot(dr, dz);
+        double total_area = 0., matching_area = 0.;
+        for (int f : ring_facets) {
+            const double a = face_area(f);
+            total_area += a;
+            const double nd = std::abs(face_normal(f).dot(axis));
+            if (std::abs(nd - expected_abs_ndot) <= 0.08)
+                matching_area += a;
+        }
+        if (total_area <= 0. || matching_area < 0.95 * total_area)
+            return {};
+
+        ChamferMeasurement out;
+        out.conical = true;
+        out.center = (r_a >= r_b) ? c_a : c_b;
+        out.axis = axis;
+        out.outer_radius = std::max(r_a, r_b);
+        out.inner_radius = std::min(r_a, r_b);
+        out.setback_a = dr;
+        out.setback_b = dz;
+        out.width = std::hypot(dr, dz);
+        out.angle_a = angle_to_face;
+        out.angle_b = 0.5 * PI - angle_to_face;
+        out.included_angle = 2.0 * out.angle_b;
+        out.corner_angle = 0.5 * PI;
+        out.plane_idx = int(id);
+        out.facets = std::move(ring_facets);
+        return out;
+    };
+
+    // Pass 1: tight step (6 deg) separates fine/medium cones from even 10-seg R5 fillets (9 deg/step).
+    if (auto res = try_collect(6.0))
+        return res;
+    // Pass 2: coarse step (35 deg) handles low-segment (12-48 seg) conical chamfers,
+    // but skip it if Pass 1 already isolated a closed 2-loop band (e.g. a fillet ring or cylinder wall).
+    if (!closed_two_loops && saw_coarse_edge)
+        return try_collect(35.0);
+    return {};
 }
 
-std::optional<ChamferMeasurement> MeasuringImpl::get_chamfer(size_t face_idx, const Vec3d& point) const
+std::optional<ChamferMeasurement> MeasuringImpl::get_chamfer(size_t face_idx) const
 {
-    (void)point;
     if (face_idx >= m_face_to_plane.size())
         return {};
     const size_t id = m_face_to_plane[face_idx];
@@ -1228,7 +2365,7 @@ std::optional<ChamferMeasurement> MeasuringImpl::get_chamfer(size_t face_idx, co
     const Vec3d& nc = plane.normal;
 
     // Try conical chamfer first when hovering a narrow frustum sector.
-    if (plane.facets.size() <= 16) {
+    if (plane.facets.size() <= 256) {
         if (auto conical = conical_chamfer(id))
             return conical;
     }
@@ -1260,7 +2397,6 @@ std::optional<ChamferMeasurement> MeasuringImpl::get_chamfer(size_t face_idx, co
         Vec3d start, end, dir;
         double length;
         double bend_angle;
-        double max_span;
     };
 
     auto plane_span_perp = [&](size_t pid, const Vec3d& axis_dir) -> double {
@@ -1320,7 +2456,7 @@ std::optional<ChamferMeasurement> MeasuringImpl::get_chamfer(size_t face_idx, co
         }
         if (!collinear || t_max - t_min < 0.05)
             continue;
-        candidates.push_back({np, nn, p0 + t_min * dir, p0 + t_max * dir, dir, t_max - t_min, bend, 0.});
+        candidates.push_back({np, nn, p0 + t_min * dir, p0 + t_max * dir, dir, t_max - t_min, bend});
     }
     if (candidates.size() < 2)
         return {};

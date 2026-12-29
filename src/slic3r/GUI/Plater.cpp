@@ -566,7 +566,7 @@ struct Plater::priv
 	}
     void export_gcode(fs::path output_path, bool output_path_on_removable_media, PrintHostJob upload_job);
     void reload_from_disk();
-    bool replace_volume_with_stl(int object_idx, int volume_idx, const fs::path& new_path, const wxString& snapshot = "");
+    bool replace_volume_with_stl(int object_idx, int volume_idx, const fs::path& new_path, const wxString& snapshot = "", bool auto_replay_recipe = false);
     void replace_with_stl();
     void reload_all_from_disk();
     void set_current_panel(wxPanel* panel);
@@ -2777,14 +2777,214 @@ public:
     }
 };
 
-bool Plater::priv::replace_volume_with_stl(int object_idx, int volume_idx, const fs::path& new_path, const wxString& snapshot)
+namespace {
+
+bool is_step_file_path(const fs::path &p)
+{
+    const std::string ext = p.extension().string();
+    return boost::algorithm::iequals(ext, ".step") || boost::algorithm::iequals(ext, ".stp");
+}
+
+std::optional<std::pair<double, double>> step_deflections_for_volume(const ModelVolume &v, const fs::path &path, const AppConfig *cfg)
+{
+    if (!is_step_file_path(path))
+        return std::nullopt;
+    if (v.source.has_step_deflections && v.source.step_linear_deflection > 0. && v.source.step_angle_deflection > 0.)
+        return std::make_pair(v.source.step_linear_deflection, v.source.step_angle_deflection);
+    if (cfg) {
+        try {
+            const double lin = string_to_double_decimal_point(cfg->get("linear_precision"));
+            const double ang = string_to_double_decimal_point(cfg->get("angle_precision"));
+            if (lin > 0. && ang > 0.)
+                return std::make_pair(lin, ang);
+        } catch (...) {}
+    }
+    return std::nullopt;
+}
+
+bool volume_has_surface_painting(const ModelVolume &v)
+{
+    return v.is_fdm_support_painted() || v.is_seam_painted() || v.is_mm_painted() || v.is_fuzzy_skin_painted();
+}
+
+void copy_source_into_recipe(
+    MeshEditRecipe::VolumeRecipe                  &recipe,
+    const ModelVolume                             &vol,
+    const std::shared_ptr<const indexed_triangle_set> &fresh_base_mesh = nullptr,
+    const std::shared_ptr<const StepTopology>     &fresh_base_topo = nullptr)
+{
+    recipe.source_input_file      = vol.source.input_file;
+    recipe.source_object_idx      = vol.source.object_idx;
+    recipe.source_volume_idx      = vol.source.volume_idx;
+    recipe.source_volume_name     = vol.name;
+    recipe.source_mesh_offset     = vol.source.mesh_offset;
+    recipe.source_in_inches       = vol.source.is_converted_from_inches;
+    recipe.source_in_meters       = vol.source.is_converted_from_meters;
+    recipe.has_step_deflections   = vol.source.has_step_deflections;
+    recipe.step_linear_deflection = vol.source.step_linear_deflection;
+    recipe.step_angle_deflection  = vol.source.step_angle_deflection;
+    recipe.source_mtime_sec       = MeshEditRecipe::query_file_mtime_sec(vol.source.input_file);
+    const auto &fp_mesh           = fresh_base_mesh ? *fresh_base_mesh : vol.mesh().its;
+    recipe.source_fingerprint     = MeshEditRecipe::compute_mesh_fingerprint(fp_mesh);
+    recipe.source_format          = MeshEditRecipe::detect_source_format(
+        vol.source.input_file, fresh_base_topo != nullptr || vol.has_valid_step_topology());
+    if (fresh_base_mesh) {
+        recipe.base_mesh          = fresh_base_mesh;
+        recipe.base_step_topology = fresh_base_topo;
+    }
+}
+
+bool is_stl_file_path(const fs::path &p)
+{
+    return boost::algorithm::iequals(p.extension().string(), ".stl");
+}
+
+bool maybe_confirm_and_align_stl(
+    wxWindow                                 *parent,
+    const std::string                        &vol_name,
+    const indexed_triangle_set               &old_ref_mesh,
+    ModelVolume                              *new_volume,
+    Busy                                     &busy)
+{
+    if (!new_volume || old_ref_mesh.empty() || new_volume->mesh().its.empty())
+        return false;
+    const MeshEditRecipe::AlignmentCandidate align =
+        MeshEditRecipe::detect_stl_alignment(old_ref_mesh, new_volume->mesh().its);
+    if (!align.needs_alignment)
+        return false;
+
+    busy.reset();
+    wxString detail = wxString::Format(_L("Coordinate orientation difference detected while replacing %s:"), from_u8(vol_name))
+        + "\n\n" + wxString::Format(_L("Original size: %.2f x %.2f x %.2f mm"), align.old_size.x(), align.old_size.y(), align.old_size.z())
+        + "\n" + wxString::Format(_L("Replacement size: %.2f x %.2f x %.2f mm"), align.new_size.x(), align.new_size.y(), align.new_size.z())
+        + "\n" + wxString::Format(_L("Suggested alignment: %s (match confidence %d%%)"), from_u8(align.rotation_label), int(std::round(align.confidence * 100.0)));
+    if (align.translation.norm() >= 0.25) {
+        detail += "\n" + wxString::Format(
+            _L("Translation offset: (%+.2f, %+.2f, %+.2f) mm"),
+            align.translation.x(), align.translation.y(), align.translation.z());
+    }
+    if (align.ambiguous)
+        detail += "\n" + _L("Note: symmetric geometry has multiple close alignment candidates; please check the result after replay.");
+    detail += "\n\n" + _L("Align the replacement STL to match the original coordinate frame before replaying the recipe (keeping current bed placement)?");
+
+    MessageDialog ask(parent, detail, _L("STL Alignment Confirmation"), wxYES_NO | wxYES_DEFAULT | wxICON_QUESTION);
+    const bool align_requested = ask.ShowModal() == wxID_YES;
+    busy.update(_L("Replaying model edits..."));
+    if (align_requested) {
+        indexed_triangle_set aligned = MeshEditRecipe::apply_rigid_alignment(
+            new_volume->mesh().its, align.rotation, align.translation);
+        new_volume->set_mesh(std::move(aligned));
+        // The caller builds the hull once, after replay has chosen the final mesh.
+        return true;
+    }
+    return false;
+}
+
+wxString format_replay_report_lines(const std::string &vol_name, const MeshEditRecipe::ReplayResult &rr)
+{
+    wxString txt;
+    txt += "[" + from_u8(vol_name) + "]\n";
+    for (const MeshEditRecipe::ReplayStepReport &rep : rr.reports) {
+        txt += "  - " + from_u8(rep.summary) + ": " + _L(MeshEditRecipe::target_status_label(rep.overall_status));
+        if (!rep.reason.empty())
+            txt += " — " + from_u8(rep.reason);
+        txt += "\n";
+        for (const MeshEditRecipe::ReplayTargetReport &tr : rep.targets) {
+            if (tr.status != MeshEditRecipe::TargetStatus::Applied && tr.status != MeshEditRecipe::TargetStatus::AlreadySatisfied) {
+                txt += "      * " + from_u8(tr.description) + ": " + _L(MeshEditRecipe::target_status_label(tr.status));
+                if (!tr.reason.empty())
+                    txt += " (" + from_u8(tr.reason) + ")";
+                txt += "\n";
+            }
+        }
+    }
+    return txt;
+}
+
+void rebind_pinned_before_replace(ModelObject *obj, uint64_t old_uid, const ModelVolume *new_volume)
+{
+    if (!obj || !new_volume || obj->pinned_measurements.empty())
+        return;
+    const uint64_t new_uid = new_volume->id().id;
+    PinnedMeasure::rebind_items_after_mesh_change(
+        obj->pinned_measurements, old_uid, new_volume->mesh().its, new_volume->get_matrix().linear());
+    for (PinnedMeasure::Item &item : obj->pinned_measurements) {
+        if (item.first.volume_uid == old_uid)
+            item.first.volume_uid = new_uid;
+        if (item.uses_second_anchor() && item.second.volume_uid == old_uid)
+            item.second.volume_uid = new_uid;
+    }
+}
+
+bool match_reloaded_volume_indices(const Model &new_model, const ModelVolume &old_volume, int &out_obj_idx, int &out_vol_idx)
+{
+    out_obj_idx = -1;
+    out_vol_idx = -1;
+    const std::string expected_name = !old_volume.edit_recipe.source_volume_name.empty()
+        ? old_volume.edit_recipe.source_volume_name
+        : old_volume.name;
+
+    if (old_volume.source.object_idx >= 0 && old_volume.source.object_idx < int(new_model.objects.size())) {
+        const ModelObject *obj = new_model.objects[size_t(old_volume.source.object_idx)];
+        if (old_volume.source.volume_idx >= 0 && old_volume.source.volume_idx < int(obj->volumes.size())) {
+            if (obj->volumes[size_t(old_volume.source.volume_idx)]->name == expected_name) {
+                out_obj_idx = old_volume.source.object_idx;
+                out_vol_idx = old_volume.source.volume_idx;
+                return true;
+            }
+        }
+    }
+    if (new_model.objects.size() == 1 && new_model.objects.front()->volumes.size() == 1 &&
+        old_volume.source.object_idx <= 0 && old_volume.source.volume_idx <= 0) {
+        out_obj_idx = 0;
+        out_vol_idx = 0;
+        return true;
+    }
+    int hits = 0;
+    for (size_t o = 0; o < new_model.objects.size(); ++o) {
+        const ModelObject *obj = new_model.objects[o];
+        for (size_t v = 0; v < obj->volumes.size(); ++v) {
+            if (obj->volumes[v]->name == expected_name) {
+                out_obj_idx = int(o);
+                out_vol_idx = int(v);
+                ++hits;
+            }
+        }
+    }
+    if (hits == 1)
+        return true;
+    out_obj_idx = -1;
+    out_vol_idx = -1;
+    return false;
+}
+
+} // namespace
+
+bool Plater::priv::replace_volume_with_stl(int object_idx, int volume_idx, const fs::path& new_path, const wxString& snapshot, bool auto_replay_recipe)
 {
     const std::string path = new_path.string();
+    ModelObject* old_model_object = model.objects[object_idx];
+    ModelVolume* old_volume = old_model_object->volumes[volume_idx];
+    const auto deflections = step_deflections_for_volume(*old_volume, new_path, wxGetApp().app_config);
+
+    bool do_replay = false;
+    if (!old_volume->edit_recipe.empty()) {
+        if (auto_replay_recipe) {
+            do_replay = true;
+        } else {
+            const wxString msg = wxString::Format(
+                _L("This part has %d recorded edit recipe step(s). Replay them on the replacement model?"),
+                int(old_volume->edit_recipe.steps.size()));
+            MessageDialog ask(q, msg, _L("Edit recipe replay"), wxYES_NO | wxYES_DEFAULT | wxICON_QUESTION);
+            do_replay = (ask.ShowModal() == wxID_YES);
+        }
+    }
+
     Busy busy(_L("Replace from:") + " " + from_u8(path), q->get_current_canvas3D()->get_wxglcanvas());
 
     Model new_model;
     try {
-        new_model = FileReader::load_model(path);
+        new_model = FileReader::load_model(path, FileReader::LoadAttributes{}, nullptr, deflections);
         for (ModelObject* model_object : new_model.objects) {
             model_object->center_around_origin();
             model_object->ensure_on_bed();
@@ -2803,11 +3003,25 @@ bool Plater::priv::replace_volume_with_stl(int object_idx, int volume_idx, const
         return false;
     }
 
+    if (!snapshot.empty() && volume_has_surface_painting(*old_volume)) {
+        const bool same_raw_mesh = (old_volume->mesh().its == new_model.objects.front()->volumes.front()->mesh().its);
+        if (!same_raw_mesh || do_replay) {
+            busy.reset();
+            wxString warn = _L("Applying this reload will clear surface painting on the following part(s):") + "\n\n" +
+                            from_u8(old_volume->name) + "\n\n" + _L("Continue?");
+            MessageDialog ask(q, warn, _L("Edit recipe replay"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING);
+            if (ask.ShowModal() != wxID_YES)
+                return false;
+        }
+    }
+
     if (!snapshot.empty())
         q->take_snapshot(snapshot);
 
-    ModelObject* old_model_object = model.objects[object_idx];
-    ModelVolume* old_volume = old_model_object->volumes[volume_idx];
+    old_model_object = model.objects[object_idx];
+    old_volume = old_model_object->volumes[volume_idx];
+    const uint64_t old_uid = old_volume->id().id;
+    const MeshEditRecipe::VolumeRecipe old_recipe = old_volume->edit_recipe;
 
     bool sinking = old_model_object->min_z() < SINKING_Z_THRESHOLD;
 
@@ -2826,14 +3040,46 @@ bool Plater::priv::replace_volume_with_stl(int object_idx, int volume_idx, const
     else if (old_volume->source.is_converted_from_meters)
         ModelProcessing::convert_from_meters(new_volume);
 
-    if (old_volume->mesh().its == new_volume->mesh().its) {
-        // This function is called both from reload_from_disk and replace_with_stl.
+    std::optional<MeshEditRecipe::ReplayResult> replay_res;
+    if (do_replay && !old_recipe.empty()) {
+        bool aligned = false;
+        if (is_stl_file_path(new_path)) {
+            const indexed_triangle_set &old_ref = old_recipe.has_base_snapshot() ? *old_recipe.base_mesh : old_volume->mesh().its;
+            aligned = maybe_confirm_and_align_stl(q, new_volume->name, old_ref, new_volume, busy);
+            if (aligned)
+                // Undo the cross-frame mesh_offset shift so the aligned part stays in the exact same bed position & orientation.
+                new_volume->set_transformation(old_volume->get_transformation());
+        }
+        auto fresh_base_mesh = std::make_shared<const indexed_triangle_set>(new_volume->mesh().its);
+        auto fresh_base_topo = new_volume->valid_step_topology();
+        const Transform3d world_pose = old_model_object->instances.empty()
+            ? new_volume->get_matrix()
+            : (old_model_object->instances.front()->get_matrix() * new_volume->get_matrix());
+        replay_res = MeshEditRecipe::replay(
+            *fresh_base_mesh,
+            fresh_base_topo.get(),
+            world_pose,
+            old_recipe.steps);
+        if (replay_res->any_mesh_modified) {
+            new_volume->set_mesh(std::move(replay_res->mesh));
+            new_volume->set_step_topology(replay_res->step_topology);
+        }
+        if (aligned || replay_res->any_mesh_modified)
+            new_volume->calculate_convex_hull();
+        new_volume->edit_recipe = old_recipe;
+        MeshEditRecipe::sync_step_statuses(new_volume->edit_recipe.steps, *replay_res);
+        copy_source_into_recipe(new_volume->edit_recipe, *new_volume, fresh_base_mesh, fresh_base_topo);
+    } else if (old_volume->mesh().its == new_volume->mesh().its) {
         // We need to make sure that the painted data point to existing triangles.
         new_volume->supported_facets.assign(old_volume->supported_facets);
         new_volume->seam_facets.assign(old_volume->seam_facets);
         new_volume->mm_segmentation_facets.assign(old_volume->mm_segmentation_facets);
         new_volume->fuzzy_skin_facets.assign(old_volume->fuzzy_skin_facets);
     }
+
+    // Rebind pinned measurements BEFORE replace_volume_with_last deletes old_volume (old_uid).
+    rebind_pinned_before_replace(old_model_object, old_uid, new_volume);
+
     old_model_object->replace_volume_with_last(volume_idx);
     if (!sinking)
         old_model_object->ensure_on_bed();
@@ -2846,8 +3092,30 @@ bool Plater::priv::replace_volume_with_stl(int object_idx, int volume_idx, const
     // update new name in ObjectList
     sidebar->obj_list()->update_name_in_list(object_idx, volume_idx);
     sidebar->obj_list()->update_item_error_icon(object_idx, volume_idx);
+    sidebar->update_feature_tree();
 
     sla::reproject_points_and_holes(old_model_object);
+
+    if (replay_res) {
+        busy.reset();
+        if (replay_res->has_issues) {
+            wxString msg = _L("Recipe replay summary (review required):") + "\n\n" +
+                           format_replay_report_lines(old_model_object->name, *replay_res);
+            MessageDialog dlg(q, msg, _L("Edit recipe replay"), wxOK | wxOK_DEFAULT | wxICON_WARNING);
+            dlg.ShowModal();
+        } else if (replay_res->satisfied_count > 0) {
+            notification_manager->push_notification(
+                NotificationType::CustomNotification,
+                NotificationManager::NotificationLevel::ImportantNotificationLevel,
+                wxString::Format(_L("Reloaded and replayed %d recipe step(s) (%d already satisfied)."),
+                                 int(replay_res->applied_count), int(replay_res->satisfied_count)).ToUTF8().data());
+        } else {
+            notification_manager->push_notification(
+                NotificationType::CustomNotification,
+                NotificationManager::NotificationLevel::ImportantNotificationLevel,
+                wxString::Format(_L("Reloaded and replayed %d recipe step(s)."), int(replay_res->applied_count)).ToUTF8().data());
+        }
+    }
 
     return true;
 }
@@ -2937,16 +3205,18 @@ void Plater::priv::reload_from_disk()
     selected_volumes.erase(std::unique(selected_volumes.begin(), selected_volumes.end(), [](const std::pair<int, int>& v1, const std::pair<int, int>& v2) {
         return (v1.first == v2.first) && (v1.second == v2.second); }), selected_volumes.end());
 
-    // collects paths of files to load
+    // Bind every volume to its exact resolved source path BEFORE loading (prevents same-filename cross-contamination).
+    std::map<std::pair<int, int>, fs::path> resolved_by_volume;
     std::vector<fs::path> input_paths;
     std::vector<fs::path> missing_input_paths;
     std::vector<std::pair<fs::path, fs::path>> replace_paths;
     for (auto [obj_idx, vol_idx] : selected_volumes) {
         const ModelObject* object = model.objects[obj_idx];
         const ModelVolume* volume = object->volumes[vol_idx];
-        if (fs::exists(volume->source.input_file))
+        if (fs::exists(volume->source.input_file)) {
+            resolved_by_volume[{obj_idx, vol_idx}] = volume->source.input_file;
             input_paths.push_back(volume->source.input_file);
-        else {
+        } else {
             // searches the source in the same folder containing the object
             bool found = false;
             if (!object->input_file.empty()) {
@@ -2954,6 +3224,7 @@ void Plater::priv::reload_from_disk()
                 if (!object_path.empty()) {
                     object_path /= fs::path(volume->source.input_file).filename();
                     if (fs::exists(object_path)) {
+                        resolved_by_volume[{obj_idx, vol_idx}] = object_path;
                         input_paths.push_back(object_path);
                         found = true;
                     }
@@ -2983,6 +3254,11 @@ void Plater::priv::reload_from_disk()
         std::string sel_filename = fs::path(sel_filename_path).filename().string();
         if (boost::algorithm::iequals(search.filename().string(), sel_filename)) {
             input_paths.push_back(sel_filename_path);
+            for (auto [obj_idx, vol_idx] : selected_volumes) {
+                if (!resolved_by_volume.count({obj_idx, vol_idx}) &&
+                    MeshEditRecipe::same_reload_source_path(model.objects[obj_idx]->volumes[vol_idx]->source.input_file, search.string()))
+                    resolved_by_volume[{obj_idx, vol_idx}] = sel_filename_path;
+            }
             missing_input_paths.pop_back();
 
             fs::path sel_path = fs::path(sel_filename_path).remove_filename().string();
@@ -2994,6 +3270,11 @@ void Plater::priv::reload_from_disk()
                 repathed_filename /= it->filename();
                 if (fs::exists(repathed_filename)) {
                     input_paths.push_back(repathed_filename.string());
+                    for (auto [obj_idx, vol_idx] : selected_volumes) {
+                        if (!resolved_by_volume.count({obj_idx, vol_idx}) &&
+                            MeshEditRecipe::same_reload_source_path(model.objects[obj_idx]->volumes[vol_idx]->source.input_file, it->string()))
+                            resolved_by_volume[{obj_idx, vol_idx}] = repathed_filename;
+                    }
                     it = missing_input_paths.erase(it);
                 }
                 else
@@ -3003,7 +3284,6 @@ void Plater::priv::reload_from_disk()
         else {
             wxString message = _L("The selected file") + " (" + from_u8(sel_filename) + ") " +
                 _L("differs from the original file") + " (" + from_u8(search.filename().string()) + ").\n" + _L("Do you want to replace it") + " ?";
-            //wxMessageDialog dlg(q, message, wxMessageBoxCaptionStr, wxYES_NO | wxYES_DEFAULT | wxICON_QUESTION);
             MessageDialog dlg(q, message, wxMessageBoxCaptionStr, wxYES_NO | wxYES_DEFAULT | wxICON_QUESTION);
             if (dlg.ShowModal() == wxID_YES)
                 replace_paths.emplace_back(search, sel_filename_path);
@@ -3018,117 +3298,168 @@ void Plater::priv::reload_from_disk()
     std::sort(replace_paths.begin(), replace_paths.end());
     replace_paths.erase(std::unique(replace_paths.begin(), replace_paths.end()), replace_paths.end());
 
+    // Pre-write painting-loss confirmation across all affected volumes before taking a snapshot.
+    std::vector<std::string> painted_vol_names;
+    for (auto [obj_idx, vol_idx] : selected_volumes) {
+        const ModelVolume *v = model.objects[obj_idx]->volumes[vol_idx];
+        const bool is_targeted = resolved_by_volume.count({obj_idx, vol_idx}) > 0 ||
+            std::any_of(replace_paths.begin(), replace_paths.end(), [&](const auto &rp) {
+                return MeshEditRecipe::same_reload_source_path(v->source.input_file, rp.first.string());
+            });
+        if (is_targeted && volume_has_surface_painting(*v))
+            painted_vol_names.push_back(v->name);
+    }
+    if (!painted_vol_names.empty()) {
+        wxString msg = _L("Applying this reload will clear surface painting on the following part(s):") + "\n\n";
+        for (const std::string &nm : painted_vol_names)
+            msg += from_u8(nm) + "\n";
+        msg += "\n" + _L("Continue?");
+        MessageDialog ask(q, msg, _L("Reload from disk"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING);
+        if (ask.ShowModal() != wxID_YES)
+            return;
+    }
+
     Plater::TakeSnapshot snapshot(q, _L("Reload from disk"));
 
     std::vector<wxString> fail_list;
+    wxString replay_issue_summary;
+    size_t total_applied_steps = 0;
+    size_t total_satisfied_steps = 0;
+    bool any_replay_ran = false;
 
     Busy busy(_L("Reload from:"), q->get_current_canvas3D()->get_wxglcanvas());
 
-    // load one file at a time
-    for (size_t i = 0; i < input_paths.size(); ++i) {
-        const auto& path = input_paths[i].string();
+    // Group mapped volumes by (exact resolved path, STEP deflections) so each unique source+deflection is loaded once.
+    struct ReloadLoadKey {
+        std::string path_key;
+        fs::path path;
+        std::optional<std::pair<double, double>> deflections;
+        bool operator<(const ReloadLoadKey &o) const
+        {
+            if (path_key != o.path_key) return path_key < o.path_key;
+            if (deflections.has_value() != o.deflections.has_value()) return deflections.has_value() < o.deflections.has_value();
+            if (!deflections.has_value()) return false;
+            return *deflections < *o.deflections;
+        }
+    };
+    std::map<ReloadLoadKey, std::vector<std::pair<int, int>>> grouped_loads;
+    for (const auto &[ov, rpath] : resolved_by_volume) {
+        const ModelVolume *old_vol = model.objects[ov.first]->volumes[ov.second];
+        ReloadLoadKey key;
+        key.path = rpath;
+        key.path_key = rpath.lexically_normal().generic_string();
+#ifdef _WIN32
+        boost::algorithm::to_lower(key.path_key);
+#endif
+        key.deflections = step_deflections_for_volume(*old_vol, rpath, wxGetApp().app_config);
+        grouped_loads[key].push_back(ov);
+    }
 
+    for (const auto &[key, targets] : grouped_loads) {
+        const std::string path = key.path.string();
         busy.update(_L("Reload from:") + " " + from_u8(path));
 
         Model new_model;
-        try
-        {
-            new_model = FileReader::load_model(path);
+        try {
+            new_model = FileReader::load_model(path, FileReader::LoadAttributes{}, nullptr, key.deflections);
             for (ModelObject* model_object : new_model.objects) {
                 model_object->center_around_origin();
                 model_object->ensure_on_bed();
             }
-        }
-        catch (std::exception& e)
-        {
-            // error while loading
+        } catch (std::exception& e) {
             busy.reset();
             GUI::show_error(q, e.what());
             return;
         }
 
-        // update the selected volumes whose source is the current file
-        for (auto [obj_idx, vol_idx] : selected_volumes) {
+        for (auto [obj_idx, vol_idx] : targets) {
             ModelObject* old_model_object = model.objects[obj_idx];
             ModelVolume* old_volume = old_model_object->volumes[vol_idx];
 
             bool sinking = old_model_object->min_z() < SINKING_Z_THRESHOLD;
-
-            bool has_source = !old_volume->source.input_file.empty() && boost::algorithm::iequals(fs::path(old_volume->source.input_file).filename().string(), fs::path(path).filename().string());
-            bool has_name = !old_volume->name.empty() && boost::algorithm::iequals(old_volume->name, fs::path(path).filename().string());
-            if (has_source || has_name) {
-                int new_volume_idx = -1;
-                int new_object_idx = -1;
-                bool match_found = false;
-                // take idxs from the matching volume
-                if (has_source && old_volume->source.object_idx < int(new_model.objects.size())) {
-                    const ModelObject* obj = new_model.objects[old_volume->source.object_idx];
-                    if (old_volume->source.volume_idx < int(obj->volumes.size())) {
-                        if (obj->volumes[old_volume->source.volume_idx]->name == old_volume->name) {
-                            new_volume_idx = old_volume->source.volume_idx;
-                            new_object_idx = old_volume->source.object_idx;
-                            match_found = true;
-                        }
-                    }
-                }
-
-                if (!match_found && has_name) {
-                    // take idxs from the 1st matching volume
-                    for (size_t o = 0; o < new_model.objects.size(); ++o) {
-                        ModelObject* obj = new_model.objects[o];
-                        bool found = false;
-                        for (size_t v = 0; v < obj->volumes.size(); ++v) {
-                            if (obj->volumes[v]->name == old_volume->name) {
-                                new_volume_idx = (int)v;
-                                new_object_idx = (int)o;
-                                found = true;
-                                break;
-                            }
-                        }
-                        if (found)
-                            break;
-                    }
-                }
-
-                if (new_object_idx < 0 || int(new_model.objects.size()) <= new_object_idx) {
-                    fail_list.push_back(from_u8(has_source ? old_volume->source.input_file : old_volume->name));
-                    continue;
-                }
-                ModelObject* new_model_object = new_model.objects[new_object_idx];
-                if (new_volume_idx < 0 || int(new_model_object->volumes.size()) <= new_volume_idx) {
-                    fail_list.push_back(from_u8(has_source ? old_volume->source.input_file : old_volume->name));
-                    continue;
-                }
-
-                old_model_object->add_volume(*new_model_object->volumes[new_volume_idx]);
-                ModelVolume* new_volume = old_model_object->volumes.back();
-                new_volume->set_new_unique_id();
-                new_volume->config.apply(old_volume->config);
-                new_volume->set_type(old_volume->type());
-                new_volume->set_material_id(old_volume->material_id());
-                new_volume->set_transformation(
-                    old_volume->get_transformation().get_matrix() *
-                    old_volume->source.transform.get_matrix_no_offset() *
-                    Geometry::translation_transform(new_volume->source.mesh_offset - old_volume->source.mesh_offset) *
-                    new_volume->source.transform.get_matrix_no_offset().inverse()
-                    );
-                new_volume->source.object_idx = old_volume->source.object_idx;
-                new_volume->source.volume_idx = old_volume->source.volume_idx;
-                assert(!old_volume->source.is_converted_from_inches || !old_volume->source.is_converted_from_meters);
-                if (old_volume->source.is_converted_from_inches)
-                    ModelProcessing::convert_from_imperial_units(new_volume);
-                else if (old_volume->source.is_converted_from_meters)
-                    ModelProcessing::convert_from_meters(new_volume);
-                old_model_object->replace_volume_with_last(vol_idx);
-                if (!sinking)
-                    old_model_object->ensure_on_bed();
-                old_model_object->sort_volumes(get_config_bool("order_volumes"));
-
-                sla::reproject_points_and_holes(old_model_object);
-
-                // Fix warning icon in object list
-                wxGetApp().obj_list()->update_item_error_icon(obj_idx, vol_idx);
+            int new_object_idx = -1;
+            int new_volume_idx = -1;
+            if (!match_reloaded_volume_indices(new_model, *old_volume, new_object_idx, new_volume_idx)) {
+                fail_list.push_back(from_u8(old_volume->source.input_file));
+                continue;
             }
+
+            const uint64_t old_uid = old_volume->id().id;
+            const MeshEditRecipe::VolumeRecipe old_recipe = old_volume->edit_recipe;
+
+            ModelObject* new_model_object = new_model.objects[new_object_idx];
+            old_model_object->add_volume(*new_model_object->volumes[new_volume_idx]);
+            ModelVolume* new_volume = old_model_object->volumes.back();
+            new_volume->set_new_unique_id();
+            new_volume->config.apply(old_volume->config);
+            new_volume->set_type(old_volume->type());
+            new_volume->set_material_id(old_volume->material_id());
+            new_volume->set_transformation(
+                old_volume->get_transformation().get_matrix() *
+                old_volume->source.transform.get_matrix_no_offset() *
+                Geometry::translation_transform(new_volume->source.mesh_offset - old_volume->source.mesh_offset) *
+                new_volume->source.transform.get_matrix_no_offset().inverse()
+                );
+            new_volume->source.object_idx = old_volume->source.object_idx;
+            new_volume->source.volume_idx = old_volume->source.volume_idx;
+            assert(!old_volume->source.is_converted_from_inches || !old_volume->source.is_converted_from_meters);
+            if (old_volume->source.is_converted_from_inches)
+                ModelProcessing::convert_from_imperial_units(new_volume);
+            else if (old_volume->source.is_converted_from_meters)
+                ModelProcessing::convert_from_meters(new_volume);
+
+            if (!old_recipe.empty()) {
+                bool aligned = false;
+                if (is_stl_file_path(key.path)) {
+                    const indexed_triangle_set &old_ref = old_recipe.has_base_snapshot() ? *old_recipe.base_mesh : old_volume->mesh().its;
+                    aligned = maybe_confirm_and_align_stl(q, new_volume->name, old_ref, new_volume, busy);
+                    if (aligned)
+                        new_volume->set_transformation(old_volume->get_transformation());
+                }
+                auto fresh_base_mesh = std::make_shared<const indexed_triangle_set>(new_volume->mesh().its);
+                auto fresh_base_topo = new_volume->valid_step_topology();
+                const Transform3d world_pose = old_model_object->instances.empty()
+                    ? new_volume->get_matrix()
+                    : (old_model_object->instances.front()->get_matrix() * new_volume->get_matrix());
+                MeshEditRecipe::ReplayResult rr = MeshEditRecipe::replay(
+                    *fresh_base_mesh,
+                    fresh_base_topo.get(),
+                    world_pose,
+                    old_recipe.steps);
+                if (rr.any_mesh_modified) {
+                    new_volume->set_mesh(std::move(rr.mesh));
+                    new_volume->set_step_topology(rr.step_topology);
+                }
+                if (aligned || rr.any_mesh_modified)
+                    new_volume->calculate_convex_hull();
+                new_volume->edit_recipe = old_recipe;
+                MeshEditRecipe::sync_step_statuses(new_volume->edit_recipe.steps, rr);
+                copy_source_into_recipe(new_volume->edit_recipe, *new_volume, fresh_base_mesh, fresh_base_topo);
+                any_replay_ran = true;
+                total_applied_steps += rr.applied_count;
+                total_satisfied_steps += rr.satisfied_count;
+                if (rr.has_issues)
+                    replay_issue_summary += format_replay_report_lines(old_volume->name, rr) + "\n";
+            } else if (old_volume->mesh().its == new_volume->mesh().its) {
+                new_volume->supported_facets.assign(old_volume->supported_facets);
+                new_volume->seam_facets.assign(old_volume->seam_facets);
+                new_volume->mm_segmentation_facets.assign(old_volume->mm_segmentation_facets);
+                new_volume->fuzzy_skin_facets.assign(old_volume->fuzzy_skin_facets);
+            }
+
+            // Rebind pinned measurements BEFORE replace_volume_with_last deletes old_volume (old_uid).
+            rebind_pinned_before_replace(old_model_object, old_uid, new_volume);
+
+            old_model_object->replace_volume_with_last(vol_idx);
+            if (!sinking)
+                old_model_object->ensure_on_bed();
+            old_model_object->sort_volumes(get_config_bool("order_volumes"));
+
+            sla::reproject_points_and_holes(old_model_object);
+
+            // Fix warning icon in object list
+            wxGetApp().obj_list()->update_item_error_icon(obj_idx, vol_idx);
+            sidebar->update_feature_tree();
         }
     }
 
@@ -3136,8 +3467,8 @@ void Plater::priv::reload_from_disk()
 
     for (auto [src, dest] : replace_paths) {
         for (auto [obj_idx, vol_idx] : selected_volumes) {
-            if (boost::algorithm::iequals(model.objects[obj_idx]->volumes[vol_idx]->source.input_file, src.string()))
-                replace_volume_with_stl(obj_idx, vol_idx, dest, "");
+            if (MeshEditRecipe::same_reload_source_path(model.objects[obj_idx]->volumes[vol_idx]->source.input_file, src.string()))
+                replace_volume_with_stl(obj_idx, vol_idx, dest, "", true);
         }
     }
 
@@ -3146,9 +3477,27 @@ void Plater::priv::reload_from_disk()
         for (const wxString& s : fail_list) {
             message += s + "\n";
         }
-        //wxMessageDialog dlg(q, message, _L("Error during reload"), wxOK | wxOK_DEFAULT | wxICON_WARNING);
         MessageDialog dlg(q, message, _L("Error during reload"), wxOK | wxOK_DEFAULT | wxICON_WARNING);
         dlg.ShowModal();
+    }
+
+    if (!replay_issue_summary.empty()) {
+        wxString msg = _L("Recipe replay summary (review required):") + "\n\n" + replay_issue_summary;
+        MessageDialog dlg(q, msg, _L("Edit recipe replay"), wxOK | wxOK_DEFAULT | wxICON_WARNING);
+        dlg.ShowModal();
+    } else if (any_replay_ran) {
+        if (total_satisfied_steps > 0) {
+            notification_manager->push_notification(
+                NotificationType::CustomNotification,
+                NotificationManager::NotificationLevel::ImportantNotificationLevel,
+                wxString::Format(_L("Reloaded and replayed %d recipe step(s) (%d already satisfied)."),
+                                 int(total_applied_steps), int(total_satisfied_steps)).ToUTF8().data());
+        } else {
+            notification_manager->push_notification(
+                NotificationType::CustomNotification,
+                NotificationManager::NotificationLevel::ImportantNotificationLevel,
+                wxString::Format(_L("Reloaded and replayed %d recipe step(s)."), int(total_applied_steps)).ToUTF8().data());
+        }
     }
 
     // update 3D scene

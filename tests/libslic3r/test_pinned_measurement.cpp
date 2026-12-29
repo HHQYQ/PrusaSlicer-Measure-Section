@@ -494,6 +494,197 @@ int main()
             require(enc_v1.rfind("v1 ", 0) == 0, "encode_3mf stays v1 when only Center3D used");
         }
 
+        // Test scale-invariant Tier-2 circle rebind on a large 200x200x6 plate with a fine 360-seg Ø2.5 mm hole.
+        {
+            constexpr int n = 360;
+            indexed_triangle_set fine;
+            for (int ring = 0; ring < 4; ++ring) {
+                for (int i = 0; i < n; ++i) {
+                    const double t = 2. * 3.14159265358979323846 * i / n;
+                    const double x = std::cos(t), y = std::sin(t);
+                    const double r = (ring < 2) ? 100. / std::max(std::abs(x), std::abs(y)) : 1.25;
+                    fine.vertices.emplace_back(float(r * x), float(r * y), (ring == 0 || ring == 3) ? 0.f : 6.f);
+                }
+            }
+            auto add_q = [&](int a, int b, int c, int d) {
+                fine.indices.emplace_back(a, b, c);
+                fine.indices.emplace_back(a, c, d);
+            };
+            for (int i = 0; i < n; ++i) {
+                const int j = (i + 1) % n;
+                add_q(i, j, n + j, n + i);
+                add_q(n + i, n + j, 2 * n + j, 2 * n + i);
+                add_q(2 * n + i, 2 * n + j, 3 * n + j, 3 * n + i);
+                add_q(j, i, 3 * n + i, 3 * n + j);
+            }
+            auto anc = PM::classify_recognized_hole_circle_on_mesh(
+                vol_uid, fine, Vec3d(0., 0., 6.), Vec3d(0., 0., 1.), 1.25);
+            require(anc.has_value() && anc->source_kind == PM::AnchorSourceKind::RecognizedHole,
+                    "classify fine 360-seg Ø2.5 mm hole on 200x200 plate");
+            PM::Item fine_item;
+            fine_item.id = 90;
+            fine_item.kind = PM::Kind::CircleDiameter;
+            fine_item.unit = PM::ValueUnit::Millimeters;
+            fine_item.first = *anc;
+            fine_item.committed_value = 2.5;
+            std::vector<PM::Item> fine_items{fine_item};
+            PM::rebind_items_after_mesh_change(fine_items, vol_uid, fine);
+            require(!fine_items.front().invalidated_permanently && near(fine_items.front().committed_value, 2.5, 1e-2),
+                    "Tier-2 rebind preserves fine 360-seg Ø2.5 mm hole on 200x200 plate");
+        }
+
+        // 11. Filleted-end hole (like V4.STL Ø35): direct cylindrical bore classification + opposite-end fillet arc
+        //     must stay valid after chamfering the sharp top rim (Tier-1 and Tier-2), while the chamfered top rim
+        //     invalidates with kReasonOpeningChamfered (never kReasonThreePointModified).
+        {
+            auto ef_base = EF::analyze(plate, Eigen::Matrix3d::Identity(), never_cancel);
+            require(bool(ef_base), "analyze plate for bottom R0.5 fillet");
+            std::vector<size_t> bot_rim_a;
+            for (size_t i = 0; i < ef_base->edges.size(); ++i) {
+                const auto &e = ef_base->edges[i];
+                const Vec3d lc = ef_base->local_origin + ef_base->from_work * e.center;
+                if (e.kind == EF::Kind::Rim && !e.outer_rim && e.normal.z() < -0.99 &&
+                    std::hypot(lc.x() - 12., lc.y() - 12.) < 1.0)
+                    bot_rim_a.push_back(i);
+            }
+            require(bot_rim_a.size() == 1, "find unique bottom rim A");
+            auto fil_res = EF::finish(*ef_base, bot_rim_a, EF::Operation::Fillet, 0.5, 0.45, never_cancel);
+            require(fil_res.error == EF::Error::None, "fillet bottom rim A R0.5");
+            const indexed_triangle_set &fil_mesh = fil_res.mesh;
+            const uint64_t fil_sig = ViewTransparency::topology_signature(fil_mesh);
+
+            // Classify bore wall (mid-bore & fillet tangent seam) and sharp top rim on filleted-end hole A:
+            auto bore_mid_anc = PM::classify_recognized_hole_circle_on_mesh(vol_uid, fil_mesh, Vec3d(12., 12., 4.), Vec3d::UnitZ(), 3.);
+            auto bore_seam_anc = PM::classify_recognized_hole_circle_on_mesh(vol_uid, fil_mesh, Vec3d(12., 12., 0.5), Vec3d::UnitZ(), 3.);
+            auto top_rim_anc = PM::classify_recognized_hole_circle_on_mesh(vol_uid, fil_mesh, Vec3d(12., 12., 8.), Vec3d::UnitZ(), 3.);
+            require(bore_mid_anc && bore_mid_anc->source_kind == PM::AnchorSourceKind::RecognizedHole &&
+                    bore_mid_anc->hole_role == PM::HoleAnchorRole::BoreStage,
+                    "filleted-end hole bore mid classifies as BoreStage");
+            require(bore_seam_anc && bore_seam_anc->source_kind == PM::AnchorSourceKind::RecognizedHole &&
+                    bore_seam_anc->hole_role == PM::HoleAnchorRole::BoreStage,
+                    "filleted-end hole fillet seam classifies as BoreStage");
+            require(top_rim_anc && top_rim_anc->source_kind == PM::AnchorSourceKind::RecognizedHole &&
+                    top_rim_anc->hole_role == PM::HoleAnchorRole::OpeningRim,
+                    "filleted-end hole sharp top rim classifies as OpeningRim");
+
+            // Measure the bottom R0.5 fillet arc and build an arc-sampled anchor on actual fillet vertex angles:
+            Measure::Measuring meas_fil(fil_mesh);
+            std::optional<Measure::SurfaceFeature> fillet_arc;
+            Vec3d fillet_pick = Vec3d::Zero();
+            for (size_t f = 0; f < fil_res.cut_faces.size(); ++f) {
+                if (!fil_res.cut_faces[f]) continue;
+                const auto &t = fil_mesh.indices[f];
+                const Vec3d cen = (fil_mesh.vertices[t[0]] + fil_mesh.vertices[t[1]] + fil_mesh.vertices[t[2]]).cast<double>() / 3.;
+                if (auto fa = meas_fil.get_fillet_arc(f, cen)) {
+                    if (std::abs(std::get<1>(fa->get_circle()) - 0.5) < 0.02) {
+                        fillet_arc = fa;
+                        fillet_pick = cen;
+                        break;
+                    }
+                }
+            }
+            require(fillet_arc.has_value(), "measure bottom R0.5 fillet arc");
+            const auto [fc, fr, fn] = fillet_arc->get_circle();
+            const Vec3d rel_p = fillet_pick - fc;
+            const Vec3d e0 = (rel_p - rel_p.dot(fn) * fn).normalized();
+            const Vec3d e1 = fn.cross(e0).normalized();
+            std::vector<double> angs;
+            auto try_pt = [&](const Vec3d &q) {
+                const Vec3d rad = q - fc;
+                if (std::abs(rad.norm() - fr) > 0.025) return;
+                const double ang = std::atan2(rad.dot(e1), rad.dot(e0));
+                if (std::abs(ang) <= 80. * M_PI / 180.)
+                    angs.push_back(ang);
+            };
+            for (const Vec3i &tri : fil_mesh.indices) {
+                const Vec3d v[3] = {
+                    fil_mesh.vertices[tri[0]].cast<double>(),
+                    fil_mesh.vertices[tri[1]].cast<double>(),
+                    fil_mesh.vertices[tri[2]].cast<double>()
+                };
+                const double h[3] = { (v[0] - fc).dot(fn), (v[1] - fc).dot(fn), (v[2] - fc).dot(fn) };
+                if ((h[0] > 1e-6 && h[1] > 1e-6 && h[2] > 1e-6) || (h[0] < -1e-6 && h[1] < -1e-6 && h[2] < -1e-6))
+                    continue;
+                for (int e = 0; e < 3; ++e) {
+                    const int en = (e + 1) % 3;
+                    if (std::abs(h[e]) <= 1e-6)
+                        try_pt(v[e] - h[e] * fn);
+                    else if ((h[e] < 0. && h[en] > 0.) || (h[e] > 0. && h[en] < 0.))
+                        try_pt(v[e] + (-h[e] / (h[en] - h[e])) * (v[en] - v[e]));
+                }
+            }
+            std::sort(angs.begin(), angs.end());
+            std::vector<double> uniq;
+            for (double a : angs)
+                if (uniq.empty() || a - uniq.back() >= 5. * M_PI / 180.)
+                    uniq.push_back(a);
+            require(uniq.size() >= 3, "find >=3 fillet arc cross-section angles");
+            auto pt_at = [&](double a) -> Vec3d { return fc + fr * (std::cos(a) * e0 + std::sin(a) * e1); };
+            auto fil_anc = PM::make_three_point_circle_anchor(
+                vol_uid, fil_sig, {pt_at(uniq.front()), pt_at(uniq[uniq.size() / 2]), pt_at(uniq.back())}, false);
+            require(fil_anc.has_value(), "build fillet arc anchor");
+
+            // Now chamfer the TOP sharp rim of hole A by 1.0 mm:
+            auto ef_fil = EF::analyze(fil_mesh, Eigen::Matrix3d::Identity(), never_cancel);
+            require(bool(ef_fil), "analyze filleted plate for top chamfer");
+            std::vector<size_t> top_rim_a;
+            for (size_t i = 0; i < ef_fil->edges.size(); ++i) {
+                const auto &e = ef_fil->edges[i];
+                const Vec3d lc = ef_fil->local_origin + ef_fil->from_work * e.center;
+                if (e.kind == EF::Kind::Rim && !e.outer_rim && e.normal.z() > 0.99 &&
+                    std::hypot(lc.x() - 12., lc.y() - 12.) < 1.0)
+                    top_rim_a.push_back(i);
+            }
+            require(top_rim_a.size() == 1, "find unique top rim A on filleted plate");
+            auto ch_res = EF::finish(*ef_fil, top_rim_a, EF::Operation::Chamfer, 1.0, 0.45, never_cancel);
+            require(ch_res.error == EF::Error::None, "chamfer top rim A C1.0 on filleted plate");
+            PM::EditCorrespondence ch_corr = PM::EditCorrespondence::from_edge_finish(*ef_fil, top_rim_a, ch_res, 1.0);
+
+            PM::Item it_bore_mid;
+            it_bore_mid.id = 100; it_bore_mid.kind = PM::Kind::CircleDiameter; it_bore_mid.unit = PM::ValueUnit::Millimeters;
+            it_bore_mid.first = *bore_mid_anc; it_bore_mid.committed_value = 6.0;
+
+            PM::Item it_bore_seam = it_bore_mid;
+            it_bore_seam.id = 101; it_bore_seam.first = *bore_seam_anc;
+
+            PM::Item it_fillet;
+            it_fillet.id = 102; it_fillet.kind = PM::Kind::CircleDiameter; it_fillet.unit = PM::ValueUnit::Millimeters;
+            it_fillet.prefer_strict_distance = true;
+            it_fillet.first = *fil_anc; it_fillet.committed_value = 2.0 * fr;
+
+            PM::Item it_top_rim = it_bore_mid;
+            it_top_rim.id = 103; it_top_rim.first = *top_rim_anc;
+
+            // Tier-1 rebind:
+            std::vector<PM::Item> t1_items{it_bore_mid, it_bore_seam, it_fillet, it_top_rim};
+            PM::commit_edit_rebind(t1_items, vol_uid, ch_res.mesh, ch_corr, &fil_mesh);
+            PM::VolumeEvalInput ch_in{vol_uid, &ch_res.mesh, Transform3d::Identity(), nullptr, 0., nullptr};
+            auto t1_evals = PM::evaluate_items(t1_items, {ch_in});
+            require(t1_evals[0].status == PM::EvalStatus::Valid && near(t1_evals[0].value, 6.0, 0.02),
+                    "Tier-1: bore mid stays valid after top chamfer");
+            require(t1_evals[1].status == PM::EvalStatus::Valid && near(t1_evals[1].value, 6.0, 0.02),
+                    "Tier-1: bore seam stays valid after top chamfer");
+            require(t1_evals[2].status == PM::EvalStatus::Valid && near(t1_evals[2].value, 1.0, 0.02),
+                    "Tier-1: untouched bottom R0.5 fillet stays valid after top chamfer");
+            require(t1_evals[3].status == PM::EvalStatus::InvalidatedGeometry &&
+                    t1_items[3].invalid_reason == "原孔口棱边已倒角变更",
+                    "Tier-1: chamfered top sharp rim invalidated with OpeningChamfered reason");
+
+            // Tier-2 rebind (Feature Tree suppress/unsuppress & reload):
+            std::vector<PM::Item> t2_items{it_bore_mid, it_bore_seam, it_fillet, it_top_rim};
+            PM::rebind_items_after_mesh_change(t2_items, vol_uid, ch_res.mesh);
+            auto t2_evals = PM::evaluate_items(t2_items, {ch_in});
+            require(t2_evals[0].status == PM::EvalStatus::Valid && near(t2_evals[0].value, 6.0, 0.02),
+                    "Tier-2: bore mid stays valid after top chamfer");
+            require(t2_evals[1].status == PM::EvalStatus::Valid && near(t2_evals[1].value, 6.0, 0.02),
+                    "Tier-2: bore seam stays valid after top chamfer");
+            require(t2_evals[2].status == PM::EvalStatus::Valid && near(t2_evals[2].value, 1.0, 0.02),
+                    "Tier-2: untouched bottom R0.5 fillet stays valid after top chamfer");
+            require(t2_evals[3].status == PM::EvalStatus::InvalidatedGeometry &&
+                    t2_items[3].invalid_reason == "原孔口棱边已倒角变更",
+                    "Tier-2: chamfered top sharp rim invalidated with OpeningChamfered reason");
+        }
+
         std::cout << "Pinned measurement Step 2 tests passed\n";
         return 0;
     } catch (const std::exception &e) {
