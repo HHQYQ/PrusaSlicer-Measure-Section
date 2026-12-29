@@ -4,19 +4,20 @@
 
 ## Windows x64 下载
 
-**当前正式版为 1.0.1（基于 PrusaSlicer 2.9.7，PE 文件版本 1.0.1.0）**。覆盖安装可保留打印机预设。使用便携版时，解压后运行 `prusa-slicer.exe`。已移除启动自动检查应用更新，可按需手动检查本项目 GitHub Releases。
+**当前正式版为 1.0.2（基于 PrusaSlicer 2.9.7，PE 文件版本 1.0.2.0）**。覆盖安装可保留打印机预设。使用便携版时，解压后运行 `prusa-slicer.exe`。已移除启动自动检查应用更新，可按需手动检查本项目 GitHub Releases。
 
-- [Windows x64 安装包](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v1.0.1.0/PrusaSlicer-1.0.1.0-Three-Point-Circle-x64-Setup.exe)
-- [便携版 ZIP](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v1.0.1.0/PrusaSlicer-1.0.1.0-Portable.zip)
-- [正式发布说明、对应源码和 SHA-256 校验](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/tag/v1.0.1.0)
+- [Windows x64 安装包](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v1.0.2.0/PrusaSlicer-1.0.2.0-Three-Point-Circle-x64-Setup.exe)
+- [便携版 ZIP](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v1.0.2.0/PrusaSlicer-1.0.2.0-Portable.zip)
+- [正式发布说明、对应源码和 SHA-256 校验](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/tag/v1.0.2.0)
 - [最近一次已发布的正式版](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/latest)
 
-## 1.0.1 更新内容
+## 1.0.2 更新内容
 
-- **常驻测量标注与预览联动**：5 种测量模式均支持钉住为视口常驻标注（单次撤销、退出测量后常驻显示、3MF `v1`/`v2` 兼容保存）；在「面编辑」「孔编辑」「倒角/圆角」预览期间以琥珀色实时显示 `旧值 → 新值 (Δ)`。
-- **3D 悬浮胶囊、悬停预览与连续测量**：统一暗色圆角尺寸胶囊；锁定未钉住时持续橙色悬停预览并去重；钉住后自动解锁连续测量（`圆心距` 保留第一圆、`垂直距离` 保留基准面）；已钉住直径改为整圈圆环 + 圆心点显示；圆心距支持勾选钉住 `3D / ΔX / ΔY / ΔZ / α`，以红/绿/蓝正交分线段显示并避让标签重叠。
-- **「圆/圆角测量」更名与 `R0.5` 识别优化**：「圆测量」更名为「圆/圆角测量」，支持 `R0.5`、3 段 90°、噪点与拆分条带圆角，引入 PCA 平面与 Gauss-Newton 几何精修。
-- **孔口识别与翻译完善**：修复大尺寸零件高细分小孔（如 720 段 Ø2.5 mm）在倒角/圆角工具中的漏识；补齐全部新增简体中文提示并通过 6 组原生回归测试。
+- **STEP 解析拓扑直通（`StepTopology`）**：导入 STEP 时保留精确圆柱、圆锥与平面解析信息，随变换、3MF 与面/边编辑自动传递，在测量、面编辑、孔编辑与倒角/圆角工具中直接消费精确半径与法向。
+- **侧栏特征状态树与配方重放（`MeshEditRecipe`）**：对象列表下方新增特征状态树，支持单步抑制/恢复、双击参数回改、失效步骤替换修复、增量缓存取消与 3D 悬停高亮，随 3MF / Undo 持久化；替换 STL 时支持 90° 自动对齐与安全重放。
+- **高密度圆孔倒角/圆角修复与缓存提速**：修复 STL 内部对角线误判导致的孔壁深度与上限偏小问题并新增限制来源提示与批量限制边高亮；修复 720+ 段圆孔布尔失败与端盖翻折；新增持久缓存、后台预识别与并行扫描。
+- **高密度圆孔测量、三目标捕捉与测量驱动改孔**：倒圆角后可分别捕捉**圆角外边缘**、**圆角弧半径（`R`）**与**内孔圆柱（`Ø`）**，新增来源精度提示及自动识圆后直达「编辑孔径」；修复带圆角孔倒角后常驻内孔/圆角标注重绑定误失效问题。
+- **工程清理与全套回归**：清理冗余自动下载器与 8 处潜在缺陷，补齐全部简体中文翻译（MO `5,158` 条，零漏译），7 组原生 CTest、几何门禁与实模验收全通过。
 
 ## 主要功能
 
