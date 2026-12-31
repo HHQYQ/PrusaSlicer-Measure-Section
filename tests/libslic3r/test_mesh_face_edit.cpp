@@ -1,5 +1,6 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
 #include "libslic3r/MeshFaceEdit.hpp"
+#include "libslic3r/HoleDimensions.hpp"
 #include "libslic3r/ChamferOffsetLimits.hpp"
 #include "libslic3r/FaceEditLimits.hpp"
 #include "libslic3r/TriangleMesh.hpp"
@@ -1122,6 +1123,144 @@ void check_wall_breach_skipped_and_provenance()
         check(sf < b_mesh.indices.size(), "valid source_facet index");
 }
 
+void check_hole_table_dimensions(const std::filesystem::path &directory)
+{
+    namespace HT = Slic3r::HoleTable;
+    using Type = HT::HoleTypeKind;
+    std::vector<indexed_triangle_set> tiles;
+    auto inspect = [&](const indexed_triangle_set &mesh, Type expected) {
+        if (tiles.size() < 6)
+            tiles.push_back(mesh);
+        const auto holes = HT::extract_hole_entries(mesh, Eigen::Matrix3d::Identity(), {});
+        check(holes.size() == 1, "one physical hole per row");
+        check(holes.front().type == expected, std::string("wrong hole type: ") + HT::hole_type_label(holes.front().type));
+        return HT::format_csv_utf8(holes);
+    };
+    const auto cb = inspect(plate({{10,5.5f},{9.5f,5},{7,5},{7,2.5f},{0,2.5f}}, true), Type::Counterbore);
+    check(cb.find("CounterboreDiameter_mm,CounterboreDepth_mm") != std::string::npos &&
+          cb.find(",10.000,3.000,") != std::string::npos, "counterbore depth includes the rim break");
+    check(cb.find("Chamfer") != std::string::npos, "separate chamfer");
+    check(cb.find("Chamfer,Entrance,0.000,0.500,11.000,10.000,0.500,45.000,90.000,") != std::string::npos,
+          "chamfer radii and angles");
+    const auto both = inspect(plate({{10,3.5f},{9,2.5f},{0.5f,2.5f},{0,3}}, true), Type::Through);
+    check(both.find(",2,0,Chamfer,Entrance") != std::string::npos && both.find("Chamfer,Exit") != std::string::npos,
+          "20% inclusive and both rims");
+    const auto blind = inspect(plate({{10,3},{9.5f,2.5f},{2,2.5f}}, false), Type::Blind);
+    check(blind.find(",Blind,7.500,") != std::string::npos && blind.find("FlatBottom,Interior,8.000") != std::string::npos,
+          "blind floor and straight bore");
+    {
+        // 118-deg conical drill-tip blind hole (Ø2.5, straight bore 7.5 mm, drill tip ~0.751 mm, total depth ~8.251 mm)
+        indexed_triangle_set drilled = plate({{10.f, 1.25f}, {2.5f, 1.25f}}, false);
+        const double tip_len = 1.25 / std::tan(59. * PI / 180.);
+        const float z_apex = float(2.5 - tip_len);
+        const int last = int(drilled.vertices.size()) - 1 - n; // last ring before bottom center vertex
+        drilled.indices.erase(drilled.indices.end() - (n - 2), drilled.indices.end());
+        const int apex = int(drilled.vertices.size());
+        drilled.vertices.emplace_back(0.f, 0.f, z_apex);
+        for (int i = 0; i < n; ++i)
+            drilled.indices.emplace_back(apex, last + i, last + (i + 1) % n);
+        const auto drill_holes = HT::extract_hole_entries(drilled, Eigen::Matrix3d::Identity(), {});
+        check(drill_holes.size() == 1 && drill_holes.front().type == Type::Blind, "conical drill-tip blind hole recognized");
+        const std::string dcsv = HT::format_csv_utf8(drill_holes);
+        check(dcsv.find(",Blind,2.500,8.251,2,") != std::string::npos &&
+              dcsv.find(",Blind,7.500,,,0,0,Cylinder,Entrance,0.000,7.500,2.500,2.500,,,,,ConicalBottom,Interior,7.500,0.751,2.500,0.000,1.250,59.000,118.000,") != std::string::npos,
+              "conical drill-tip CSV dimensions: " + dcsv);
+        // Verify Hole Edit Diameter & MoveHole work cleanly on a conical drill-tip blind hole
+        auto da = prepare(drilled);
+        auto dh = find_all_holes(*da, run);
+        check(dh.size() == 1 && dh.front()->diameters.size() == 1, "conical drill-tip FE::find_all_holes");
+        Request req_d;
+        req_d.operation = Operation::Diameter;
+        req_d.hole = dh.front();
+        req_d.value = 3.0;
+        const auto rd = edit(*da, req_d, run);
+        check(rd.error == Error::None, "conical drill-tip Diameter edit");
+        Request req_m;
+        req_m.operation = Operation::MoveHole;
+        req_m.hole = dh.front();
+        req_m.direction = Vec3(1., 0., 0.);
+        req_m.value = 1.0;
+        const auto rm = edit(*da, req_m, run);
+        check(rm.error == Error::None, "conical drill-tip MoveHole edit");
+        // Verify datum plane switch + idempotent reconcile preserves hole ID
+        HT::VolumeHoleMap dmap;
+        const auto r1 = HT::reconcile_hole_map(dmap, drill_holes, 42);
+        Slic3r::EngineeringDatum::VolumeDatum side_datum;
+        side_datum.is_custom = true;
+        side_datum.z_axis = Vec3(1., 0., 0.);
+        side_datum.x_axis = Vec3(0., 1., 0.);
+        side_datum.orthonormalize();
+        const auto det_side = HT::extract_hole_entries(drilled, Eigen::Matrix3d::Identity(), side_datum);
+        const auto r2 = HT::reconcile_hole_map(dmap, det_side, 42);
+        check(r2.size() == 1 && r2.front().id == r1.front().id && r2.front().is_tilted,
+              "datum switch + reconcile preserves hole ID");
+        // Verify multi-face distinct prefixes (H for datum, A/B for distinct non-datum faces) & bilingual CSV with UTF-8 BOM
+        HT::HoleEntry h_z = drill_holes.front();
+        h_z.is_tilted = false; h_z.tilt_deg = 0.; h_z.local_axis = Vec3(0., 0., 1.); h_z.local_center = Vec3(10., 10., 0.);
+        HT::HoleEntry h_x = drill_holes.front();
+        h_x.is_tilted = true;  h_x.tilt_deg = 90.; h_x.local_axis = Vec3(-1., 0., 0.); h_x.local_center = Vec3(0., 20., 5.);
+        HT::HoleEntry h_y1 = drill_holes.front();
+        h_y1.is_tilted = true; h_y1.tilt_deg = 90.; h_y1.local_axis = Vec3(0., 1., 0.); h_y1.local_center = Vec3(30., 7., 5.);
+        HT::HoleEntry h_y2 = drill_holes.front();
+        h_y2.is_tilted = true; h_y2.tilt_deg = 90.; h_y2.local_axis = Vec3(0., 1., 0.); h_y2.local_center = Vec3(40., 7., 5.);
+        HT::VolumeHoleMap mf_map;
+        const auto mf_rows = HT::reconcile_hole_map(mf_map, {h_z, h_y1, h_y2, h_x}, 99);
+        check(mf_rows.size() == 4 && mf_rows[0].id == "H1" && mf_rows[1].id == "A1" &&
+              mf_rows[2].id == "A2" && mf_rows[3].id == "B1",
+              "distinct faces get distinct prefixes (H, A, B)");
+        std::string enc_mf = mf_map.encode_3mf();
+        HT::VolumeHoleMap dec_mf;
+        check(HT::VolumeHoleMap::decode_3mf(enc_mf, dec_mf) && dec_mf.records.size() == 4,
+              "multi-face A/B prefixes round-trip in 3MF v1");
+        const auto faces = HT::classify_hole_faces(mf_rows, Eigen::Matrix3d::Identity(), {});
+        check(faces.size() == 4 && faces[0].key == "Datum_Z" && faces[1].key == "Side_+Y" && faces[3].key == "Side_-X",
+              "classify_hole_faces assigns distinct face keys");
+        const std::string bi_csv = HT::format_csv_bilingual_utf8(mf_rows, faces);
+        check(bi_csv.rfind("\xEF\xBB\xBF", 0) == 0 &&
+              bi_csv.find("(ID)") != std::string::npos &&
+              bi_csv.find("(Face)") != std::string::npos &&
+              bi_csv.find("(Blind)") != std::string::npos &&
+              bi_csv.find("(ConicalBottom)") != std::string::npos &&
+              bi_csv.find("Side (-X)") != std::string::npos,
+              "bilingual CSV has UTF-8 BOM, headers, face labels, and ConicalBottom");
+    }
+    const auto sink = inspect(plate({{10,5},{7.5f,2.5f},{0,2.5f}}, true), Type::Countersink);
+    check(sink.find("Countersink,Entrance,0.000,2.500,10.000,5.000,2.500,45.000,90.000,") != std::string::npos,
+          "countersink diameter, depth and included angle");
+    const auto stepped = inspect(plate({{10,6},{8,6},{8,4},{5,4},{5,2},{0,2}}, true), Type::Stepped);
+    check(stepped.find("Cylinder,Interior,2.000,3.000,8.000,8.000") != std::string::npos &&
+          stepped.find("Cylinder,Exit,5.000,5.000,4.000,4.000") != std::string::npos, "all step depths");
+    for (int count : {3, 4, 12, 24}) {
+        std::vector<std::pair<float, float>> profile;
+        for (int i = 0; i <= count; ++i) {
+            const double angle = i * PI / (2 * count);
+            profile.emplace_back(float(9.5 + 0.5 * std::cos(angle)), float(5.5 - 0.5 * std::sin(angle)));
+        }
+        profile.insert(profile.end(), {{7,5},{7,2.5f},{0,2.5f}});
+        std::cout << "R0.5 counterbore: " << count << " segments\n";
+        const auto rounded = inspect(custom_tile(count == 12 ? 720 : n, 16, 10, profile, true), Type::Counterbore);
+        check(rounded.find(",10.000,3.000,0,1,Fillet,Entrance,0.000,0.500,11.000,10.000,0.500,,,0.500,") != std::string::npos,
+              "fillet must not consume counterbore diameter or depth: " + rounded);
+    }
+    const auto mixed = weld_tiles_x(tiles, 16, 32);
+    const auto holes = HT::extract_hole_entries(mixed, Eigen::Matrix3d::Identity(), {});
+    check(holes.size() == tiles.size(), "mixed plate preserves all holes");
+    HT::VolumeHoleMap map;
+    const auto rows = HT::reconcile_hole_map(map, holes, 1);
+    const std::string csv = HT::format_csv_utf8(rows);
+    const auto columns = std::count(csv.begin(), csv.begin() + csv.find('\n'), ',');
+    for (size_t pos = csv.find('\n') + 1; pos < csv.size();) {
+        const auto end = csv.find('\n', pos);
+        check(end != std::string::npos && std::count(csv.begin() + pos, csv.begin() + end, ',') == columns,
+              "every CSV row has the full set of columns");
+        pos = end + 1;
+    }
+    if (!directory.empty()) {
+        fixtures(directory, "hole-dimensions", mixed);
+        check(HT::export_csv_utf8((directory / "hole-dimensions.csv").string(), rows), "export mixed hole table");
+    }
+}
+
 void benchmark()
 {
     using Clock = std::chrono::steady_clock;
@@ -1187,6 +1326,7 @@ try {
     }
     planar_cases(directory);
     hole_cases(directory);
+    check_hole_table_dimensions(directory);
     cached_validation_cases();
     check_multiple_holes(directory);
     check_bidirectional_chamfer_and_resize();

@@ -91,6 +91,7 @@ public:
         Transparency,
         FaceEdit,
         HoleEdit,
+        HoleManager,
         Undefined
     };
 

@@ -614,11 +614,13 @@ class FeatureTreePanel : public wxStaticBoxSizer
         });
 
         m_rebuild_label->SetLabel(_L("Rebuilding Feature Tree..."));
+        m_cancel_btn->Enable();
         m_steps_scroll->Disable();
         m_clear_btn->Disable();
         m_rebuild_bar->Show(true);
         m_parent_panel->Layout();
-        m_poll_timer.Start(40);
+        m_parent_panel->Refresh();
+        m_poll_timer.Start(20);
     }
 
     void on_poll_timer(wxTimerEvent &)
@@ -643,6 +645,7 @@ class FeatureTreePanel : public wxStaticBoxSizer
         m_poll_timer.Stop();
         RebuildOutput out = m_worker.get();
         m_steps_scroll->Enable();
+        m_clear_btn->Enable();
         const bool user_cancelled = m_cancel_flag && m_cancel_flag->load();
         const bool was_cancelled = out.cancelled || user_cancelled;
         m_cancel_flag.reset();
@@ -673,6 +676,7 @@ class FeatureTreePanel : public wxStaticBoxSizer
                     obj = m_plater->model().objects[m_job.obj_idx];
                     ModelVolume *vol = obj->volumes[m_job.vol_idx];
                     const uint64_t old_uid = vol->id().id;
+                    const std::vector<MeshEditRecipe::Step> old_steps = vol->edit_recipe.steps;
                     vol->set_mesh_and_convex_hull(std::move(out.mesh), std::move(out.hull));
                     vol->set_step_topology(std::move(out.step_topology));
                     if (out.updated_steps.empty())
@@ -681,6 +685,44 @@ class FeatureTreePanel : public wxStaticBoxSizer
                         vol->edit_recipe.steps = std::move(out.updated_steps);
                     vol->discard_splittable();
                     vol->set_new_unique_id();
+                    if (!vol->hole_map.empty()) {
+                        std::vector<MeshFaceEdit::EditedHoleMap> edited_hints;
+                        for (auto it = old_steps.rbegin(); it != old_steps.rend(); ++it) {
+                            const MeshEditRecipe::Step &old_s = *it;
+                            if (old_s.kind == MeshEditRecipe::StepKind::MoveHoles &&
+                                !old_s.suppressed &&
+                                old_s.last_status == MeshEditRecipe::TargetStatus::Applied) {
+                                for (auto ht_it = old_s.hole_targets.rbegin(); ht_it != old_s.hole_targets.rend(); ++ht_it) {
+                                    const MeshEditRecipe::HoleTargetSpec &ht = *ht_it;
+                                    if ((ht.expected_after_center - ht.local_center).norm() > 1e-4) {
+                                        MeshFaceEdit::EditedHoleMap rev;
+                                        rev.old_center    = ht.expected_after_center;
+                                        rev.new_center    = ht.local_center;
+                                        rev.old_axis      = ht.local_axis;
+                                        rev.new_axis      = ht.local_axis;
+                                        rev.old_diameters = ht.after_diameters;
+                                        rev.new_diameters = ht.before_diameters;
+                                        edited_hints.push_back(std::move(rev));
+                                    }
+                                }
+                            }
+                        }
+                        edited_hints.insert(edited_hints.end(),
+                            out.replay_res.edited_holes.begin(), out.replay_res.edited_holes.end());
+                        Eigen::Matrix3d effective_linear = vol->get_matrix_no_offset().linear();
+                        if (m_job.inst_idx >= 0 && m_job.inst_idx < int(obj->instances.size()))
+                            effective_linear = (obj->instances[m_job.inst_idx]->get_matrix_no_offset() * vol->get_matrix_no_offset()).linear();
+                        const auto cur_topo = vol->valid_step_topology();
+                        const EngineeringDatum::VolumeDatum eff_datum =
+                            EngineeringDatum::effective_datum(vol->engineering_datum, vol->mesh().its);
+                        const std::vector<HoleTable::HoleEntry> detected = HoleTable::extract_hole_entries(
+                            vol->mesh().its, effective_linear, eff_datum, cur_topo.get());
+                        const uint64_t mesh_sig = ViewTransparency::mesh_signature(vol->mesh().its);
+                        const uint64_t step_sig = (cur_topo && cur_topo->matches_mesh(vol->mesh().its))
+                            ? cur_topo->mesh_topology_sig : 0;
+                        HoleTable::reconcile_hole_map(
+                            vol->hole_map, detected, mesh_sig ^ step_sig, edited_hints, /*force=*/true);
+                    }
                     if (!obj->pinned_measurements.empty()) {
                         PinnedMeasure::rebind_items_after_mesh_change(
                             obj->pinned_measurements, old_uid, vol->mesh().its, vol->get_matrix().linear());
@@ -739,6 +781,9 @@ public:
         m_cancel_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
             if (m_cancel_flag)
                 m_cancel_flag->store(true);
+            m_cancel_btn->Disable();
+            m_rebuild_label->SetLabel(_L("Cancelling..."));
+            m_rebuild_bar->Layout();
         });
         rb_sizer->Add(m_rebuild_label, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 4);
         rb_sizer->Add(m_cancel_btn, 0, wxALIGN_CENTER_VERTICAL);
@@ -942,26 +987,6 @@ public:
                     cb->SetToolTip(_L("Base mesh snapshot is missing; reload the source file to enable toggle."));
                 else
                     cb->SetToolTip(step.suppressed ? _L("Unsuppress step") : _L("Suppress step"));
-                cb->Bind(wxEVT_CHECKBOX, [this, obj_idx, vol_idx, inst_idx, step_id](wxCommandEvent &evt) {
-                    const bool checked = evt.IsChecked();
-                    wxGetApp().CallAfter([this, obj_idx, vol_idx, inst_idx, step_id, checked]() {
-                        if (!m_plater || m_worker.valid())
-                            return;
-                        const auto &objs = m_plater->model().objects;
-                        if (obj_idx < 0 || obj_idx >= int(objs.size()) || vol_idx >= int(objs[obj_idx]->volumes.size()))
-                            return;
-                        auto steps = objs[obj_idx]->volumes[vol_idx]->edit_recipe.steps;
-                        for (auto &s : steps) {
-                            if (s.step_id == step_id) {
-                                s.suppressed = !checked;
-                                break;
-                            }
-                        }
-                        start_rebuild(obj_idx, vol_idx, inst_idx, step_id, std::move(steps),
-                            checked ? _L("Unsuppress feature step") : _L("Suppress feature step"));
-                    });
-                });
-
                 const wxString lbl_str = wxString::Format("%d. %s", int(i + 1), step_label(step));
                 auto *lbl = new wxStaticText(row, wxID_ANY, lbl_str, wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
                 lbl->SetFont(wxGetApp().small_font());
@@ -976,6 +1001,31 @@ public:
                 auto *st_lbl = new wxStaticText(row, wxID_ANY, st_text);
                 st_lbl->SetFont(wxGetApp().small_font());
                 st_lbl->SetForegroundColour(status_color(disp_st));
+
+                cb->Bind(wxEVT_CHECKBOX, [this, obj_idx, vol_idx, inst_idx, step_id, row, lbl, st_lbl](wxCommandEvent &evt) {
+                    if (!m_plater || m_worker.valid())
+                        return;
+                    const auto &objs = m_plater->model().objects;
+                    if (obj_idx < 0 || obj_idx >= int(objs.size()) || vol_idx < 0 || vol_idx >= int(objs[obj_idx]->volumes.size()))
+                        return;
+                    const ModelVolume *vol = objs[obj_idx]->volumes[vol_idx];
+                    if (!vol->edit_recipe.has_base_snapshot())
+                        return;
+                    const bool checked = evt.IsChecked();
+                    lbl->SetForegroundColour(checked ? wxGetApp().get_label_clr_default() : wxColour(136, 142, 152));
+                    st_lbl->SetLabel("[" + _L("Pending...") + "]");
+                    st_lbl->SetForegroundColour(wxColour(230, 158, 36));
+                    row->Layout();
+                    auto steps = vol->edit_recipe.steps;
+                    for (auto &s : steps) {
+                        if (s.step_id == step_id) {
+                            s.suppressed = !checked;
+                            break;
+                        }
+                    }
+                    start_rebuild(obj_idx, vol_idx, inst_idx, step_id, std::move(steps),
+                        checked ? _L("Unsuppress feature step") : _L("Suppress feature step"));
+                });
 
                 wxString tip = lbl_str + "\n" + _L(MeshEditRecipe::target_status_label(disp_st));
                 if (!step.last_reason.empty())
@@ -1061,18 +1111,22 @@ public:
                 del_btn->SetToolTip(recipe.has_base_snapshot()
                     ? _L("Delete step")
                     : _L("Base mesh snapshot is missing; reload the source file to delete individual steps."));
-                del_btn->Bind(wxEVT_BUTTON, [this, obj_idx, vol_idx, inst_idx, step_id](wxCommandEvent &) {
-                    wxGetApp().CallAfter([this, obj_idx, vol_idx, inst_idx, step_id]() {
-                        if (!m_plater || m_worker.valid())
-                            return;
-                        const auto &objs = m_plater->model().objects;
-                        if (obj_idx < 0 || obj_idx >= int(objs.size()) || vol_idx >= int(objs[obj_idx]->volumes.size()))
-                            return;
-                        auto steps = objs[obj_idx]->volumes[vol_idx]->edit_recipe.steps;
-                        steps.erase(std::remove_if(steps.begin(), steps.end(),
-                            [step_id](const MeshEditRecipe::Step &s) { return s.step_id == step_id; }), steps.end());
-                        start_rebuild(obj_idx, vol_idx, inst_idx, step_id, std::move(steps), _L("Delete feature step"));
-                    });
+                del_btn->Bind(wxEVT_BUTTON, [this, obj_idx, vol_idx, inst_idx, step_id, row, st_lbl](wxCommandEvent &) {
+                    if (!m_plater || m_worker.valid())
+                        return;
+                    const auto &objs = m_plater->model().objects;
+                    if (obj_idx < 0 || obj_idx >= int(objs.size()) || vol_idx < 0 || vol_idx >= int(objs[obj_idx]->volumes.size()))
+                        return;
+                    const ModelVolume *vol = objs[obj_idx]->volumes[vol_idx];
+                    if (!vol->edit_recipe.has_base_snapshot())
+                        return;
+                    st_lbl->SetLabel("[" + _L("Pending...") + "]");
+                    st_lbl->SetForegroundColour(wxColour(230, 158, 36));
+                    row->Layout();
+                    auto steps = vol->edit_recipe.steps;
+                    steps.erase(std::remove_if(steps.begin(), steps.end(),
+                        [step_id](const MeshEditRecipe::Step &s) { return s.step_id == step_id; }), steps.end());
+                    start_rebuild(obj_idx, vol_idx, inst_idx, step_id, std::move(steps), _L("Delete feature step"));
                 });
                 row_sizer->Add(del_btn, 0, wxALIGN_CENTER_VERTICAL);
 

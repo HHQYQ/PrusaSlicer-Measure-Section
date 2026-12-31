@@ -11,7 +11,12 @@
 #include "slic3r/GUI/MsgDialog.hpp"
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/GUI/Sidebar.hpp"
+#include "libslic3r/EngineeringDatum.hpp"
+#include "libslic3r/GeometryRecognition.hpp"
+#include "libslic3r/HoleTable.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/StepTopology.hpp"
+#include "libslic3r/ViewTransparency.hpp"
 #include "libslic3r/ChamferOffsetLimits.hpp"
 #include "libslic3r/FaceEditLimits.hpp"
 #include "libslic3r/AppConfig.hpp"
@@ -24,11 +29,63 @@
 #include <chrono>
 #include <cstdio>
 #include <limits>
+#include <mutex>
 #include <set>
 
 namespace Slic3r::GUI {
 namespace FE = Slic3r::MeshFaceEdit;
 namespace {
+
+GeometryRecognition::SharedAnalysisCache<FE::Analysis> &shared_fe_cache()
+{
+    static GeometryRecognition::SharedAnalysisCache<FE::Analysis> cache;
+    return cache;
+}
+
+struct PreviewEditedHolesEntry {
+    uint64_t volume_uid = 0;
+    uint64_t topo_sig   = 0;
+    uint64_t generation = 0;
+    std::vector<FE::EditedHoleMap> edited_holes;
+};
+
+std::mutex &preview_edited_holes_mutex()
+{
+    static std::mutex m;
+    return m;
+}
+
+std::vector<PreviewEditedHolesEntry> &preview_edited_holes_store()
+{
+    static std::vector<PreviewEditedHolesEntry> store;
+    return store;
+}
+
+void store_preview_edited_holes(uint64_t uid, uint64_t sig, uint64_t gen, std::vector<FE::EditedHoleMap> holes)
+{
+    std::lock_guard<std::mutex> lock(preview_edited_holes_mutex());
+    auto &store = preview_edited_holes_store();
+    store.erase(std::remove_if(store.begin(), store.end(), [&](const PreviewEditedHolesEntry &e) {
+        return e.volume_uid == uid && e.topo_sig == sig && e.generation == gen;
+    }), store.end());
+    if (store.size() >= 8)
+        store.erase(store.begin());
+    store.push_back(PreviewEditedHolesEntry{uid, sig, gen, std::move(holes)});
+}
+
+std::vector<FE::EditedHoleMap> take_preview_edited_holes(uint64_t uid, uint64_t sig, uint64_t gen)
+{
+    std::lock_guard<std::mutex> lock(preview_edited_holes_mutex());
+    auto &store = preview_edited_holes_store();
+    for (auto it = store.begin(); it != store.end(); ++it) {
+        if (it->volume_uid == uid && it->topo_sig == sig && it->generation == gen) {
+            auto out = std::move(it->edited_holes);
+            store.erase(it);
+            return out;
+        }
+    }
+    return {};
+}
 
 FE::Vec3 in_hole_plane(const FE::Vec3 &direction, const FE::Vec3 &normal)
 {
@@ -184,6 +241,12 @@ void GLGizmoFaceEdit::sync_target()
     m_target_topo_sig = m_target && m_target->mesh ? ViewTransparency::topology_signature(m_target->mesh->its) : 0;
     m_analysis.reset();
     m_analysis_failed = false;
+    if (m_target && m_target->mesh) {
+        const uint64_t mesh_sig = ViewTransparency::mesh_signature(m_target->mesh->its);
+        const auto key = GeometryRecognition::make_analysis_cache_key(
+            mesh_sig, m_target->mesh->its, m_target->pose.linear(), m_target->step_topology.get());
+        m_analysis = shared_fe_cache().lookup(key);
+    }
 }
 
 void GLGizmoFaceEdit::data_changed(bool)
@@ -253,6 +316,7 @@ void GLGizmoFaceEdit::start(Job job, int face)
                         work.source_facets = result.source_facets;
                         work.pending_step = MeshEditRecipe::make_face_edit_step(0, *analysis, request, result);
                         work.sync_token = {target.volume_uid, topo_sig, generation, target.pose, 0.};
+                        store_preview_edited_holes(target.volume_uid, topo_sig, generation, std::move(result.edited_holes));
                         work.shape = std::make_shared<const indexed_triangle_set>(std::move(result.mesh));
                     }
                 }
@@ -277,6 +341,12 @@ void GLGizmoFaceEdit::poll()
             if (m_job == Job::Analyze) {
                 m_analysis = std::move(work.analysis);
                 m_analysis_failed = !m_analysis;
+                if (m_analysis && m_target && m_target->mesh) {
+                    const uint64_t mesh_sig = ViewTransparency::mesh_signature(m_target->mesh->its);
+                    const auto key = GeometryRecognition::make_analysis_cache_key(
+                        mesh_sig, m_target->mesh->its, m_target->pose.linear(), m_target->step_topology.get());
+                    shared_fe_cache().store(key, m_analysis);
+                }
             } else if (m_job == Job::FindHole) {
                 m_opening_limits.reset();
                 m_request.hole = std::move(work.hole);
@@ -307,8 +377,16 @@ void GLGizmoFaceEdit::poll()
             m_parent.request_extra_frame();
         }
     }
-    if (m_target && !m_analysis && !m_analysis_failed && !m_worker.valid())
-        start(Job::Analyze);
+    if (m_target && !m_analysis && !m_analysis_failed && !m_worker.valid()) {
+        if (m_target->mesh) {
+            const uint64_t mesh_sig = ViewTransparency::mesh_signature(m_target->mesh->its);
+            const auto key = GeometryRecognition::make_analysis_cache_key(
+                mesh_sig, m_target->mesh->its, m_target->pose.linear(), m_target->step_topology.get());
+            m_analysis = shared_fe_cache().lookup(key);
+        }
+        if (!m_analysis)
+            start(Job::Analyze);
+    }
     if (m_target && m_analysis && m_measured_rim && !m_worker.valid()) {
         const auto &a = *m_analysis->geometry;
         const Matrix3d rot = m_target->pose.linear() * a.from_work;
@@ -548,6 +626,8 @@ void GLGizmoFaceEdit::apply()
             return;
         delete_suppressed = (ans == wxID_YES);
     }
+    const std::vector<FE::EditedHoleMap> edited_holes =
+        take_preview_edited_holes(target->volume_uid, m_target_topo_sig, m_preview_generation);
     Work result = std::move(m_preview);
     Plater::TakeSnapshot snapshot(plater, on_get_name());
     auto *object = plater->model().objects[index];
@@ -630,6 +710,14 @@ void GLGizmoFaceEdit::apply()
     }
     volume->discard_splittable();
     volume->set_new_unique_id();
+    if (!volume->hole_map.empty()) {
+        const auto new_topo = volume->valid_step_topology();
+        const uint64_t new_topo_sig = ViewTransparency::mesh_signature(volume->mesh().its) ^
+            (new_topo ? new_topo->mesh_topology_sig : 0ull);
+        const EngineeringDatum::VolumeDatum eff_datum = EngineeringDatum::effective_datum(volume->engineering_datum, volume->mesh().its);
+        auto detected = HoleTable::extract_hole_entries(volume->mesh().its, target->pose.linear(), eff_datum, new_topo.get());
+        HoleTable::reconcile_hole_map(volume->hole_map, detected, new_topo_sig, edited_holes, /*force=*/true);
+    }
     if (!object->pinned_measurements.empty()) {
         if (result.correspondence)
             PinnedMeasure::commit_edit_rebind(object->pinned_measurements, old_uid, volume->mesh().its, *result.correspondence, &old_mesh);

@@ -278,8 +278,15 @@ set(SLIC3R_SOURCES
     PinnedMeasurement.hpp
     StepTopology.cpp
     StepTopology.hpp
+    GeometryRecognition.cpp
+    GeometryRecognition.hpp
+    EngineeringDatum.cpp
+    EngineeringDatum.hpp
+    HoleTable.cpp
+    HoleTable.hpp
     MeshEditRecipe.cpp
     MeshEditRecipe.hpp
+    FeatureTreeReplay.hpp
     ModelProcessing.cpp
     ModelProcessing.hpp
     FileReader.cpp

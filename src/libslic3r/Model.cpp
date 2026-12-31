@@ -1466,6 +1466,9 @@ void ModelVolume::center_geometry_after_creation(bool update_source_offset)
 			const_cast<TriangleMesh*>(m_convex_hull.get())->translate(-(float)shift(0), -(float)shift(1), -(float)shift(2));
         if (m_step_topology && m_mesh)
             m_step_topology = m_step_topology->transformed(Geometry::translation_transform(-shift), false, m_mesh->its);
+        const Transform3d shift_t = Geometry::translation_transform(-shift);
+        engineering_datum.transform_local(shift_t, false);
+        hole_map.transform_local(shift_t);
         translate(shift);
     }
 
@@ -1596,6 +1599,9 @@ void ModelVolume::scale_geometry_after_creation(const Vec3f& versor)
 	const_cast<TriangleMesh*>(m_convex_hull.get())->scale(versor);
     if (m_step_topology && m_mesh)
         m_step_topology = m_step_topology->transformed(Geometry::scale_transform(versor.cast<double>()), true, m_mesh->its);
+    const Transform3d scale_t = Geometry::scale_transform(versor.cast<double>());
+    engineering_datum.transform_local(scale_t, false);
+    hole_map.transform_local(scale_t);
 }
 
 void ModelVolume::transform_this_mesh(const Transform3d &mesh_trafo, bool fix_left_handed)
@@ -1606,6 +1612,8 @@ void ModelVolume::transform_this_mesh(const Transform3d &mesh_trafo, bool fix_le
 	this->set_mesh(std::move(mesh));
     if (old_topo && m_mesh)
         m_step_topology = old_topo->transformed(mesh_trafo, fix_left_handed, m_mesh->its);
+    engineering_datum.transform_local(mesh_trafo, fix_left_handed);
+    hole_map.transform_local(mesh_trafo);
     TriangleMesh convex_hull = this->get_convex_hull();
     convex_hull.transform(mesh_trafo, fix_left_handed);
     m_convex_hull = std::make_shared<TriangleMesh>(std::move(convex_hull));
@@ -1619,11 +1627,12 @@ void ModelVolume::transform_this_mesh(const Matrix3d &matrix, bool fix_left_hand
 	TriangleMesh mesh = this->mesh();
 	mesh.transform(matrix, fix_left_handed);
 	this->set_mesh(std::move(mesh));
-    if (old_topo && m_mesh) {
-        Transform3d t = Transform3d::Identity();
-        t.linear() = matrix;
+    Transform3d t = Transform3d::Identity();
+    t.linear() = matrix;
+    if (old_topo && m_mesh)
         m_step_topology = old_topo->transformed(t, fix_left_handed, m_mesh->its);
-    }
+    engineering_datum.transform_local(t, fix_left_handed);
+    hole_map.transform_local(t);
     TriangleMesh convex_hull = this->get_convex_hull();
     convex_hull.transform(matrix, fix_left_handed);
     m_convex_hull = std::make_shared<TriangleMesh>(std::move(convex_hull));

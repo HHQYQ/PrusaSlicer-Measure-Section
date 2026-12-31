@@ -2,7 +2,9 @@
 #include "libslic3r/ProjectRelease.hpp"
 #include "libslic3r/Measure.hpp"
 #include "libslic3r/MeshEdgeFinish.hpp"
+#include "libslic3r/StepTopology.hpp"
 #include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/ViewTransparency.hpp"
 
 #include <array>
 #include <cmath>
@@ -976,6 +978,138 @@ int main(int argc, char **argv)
         require(!parse_version("2.9.7") && !parse_version("v2.9.7.14-alpha") &&
             !parse_version("v2.9.7.14.") && !parse_version("2.9.7.99999999999999999"),
             "reject upstream, prerelease and malformed versions");
+
+        // Provenance checks: MeshFit, SectionCut, StepAnalytical + get_fillet_arc_with_provenance + get_chamfer_provenance + diagnose_pick_miss
+        {
+            namespace GR = Slic3r::GeometryRecognition;
+            constexpr int nseg = 36;
+            const double r_in = 4.0, r_out = 10.0, h = 6.0;
+            indexed_triangle_set ring;
+            for (int z_i = 0; z_i < 2; ++z_i) {
+                const float z = z_i == 0 ? 0.f : float(h);
+                for (int i = 0; i < nseg; ++i) {
+                    const double ang = 2.0 * PI * i / nseg;
+                    ring.vertices.emplace_back(float(r_in * std::cos(ang)), float(r_in * std::sin(ang)), z);
+                }
+                for (int i = 0; i < nseg; ++i) {
+                    const double ang = 2.0 * PI * i / nseg;
+                    ring.vertices.emplace_back(float(r_out * std::cos(ang)), float(r_out * std::sin(ang)), z);
+                }
+            }
+            std::vector<uint32_t> tri_fids;
+            auto add_q = [&](int a, int b, int c, int d, uint32_t fid) {
+                ring.indices.emplace_back(a, b, c);
+                ring.indices.emplace_back(a, c, d);
+                tri_fids.push_back(fid);
+                tri_fids.push_back(fid);
+            };
+            const int b_in = 0, b_out = nseg, t_in = 2 * nseg, t_out = 3 * nseg;
+            for (int i = 0; i < nseg; ++i) {
+                const int j = (i + 1) % nseg;
+                add_q(t_in + i, t_out + i, t_out + j, t_in + j, 0);
+                add_q(b_in + i, b_in + j, b_out + j, b_out + i, 1);
+                add_q(b_in + i, t_in + i, t_in + j, b_in + j, 2);
+                add_q(b_out + i, b_out + j, t_out + j, t_out + i, 3);
+            }
+
+            size_t bore_fi = size_t(-1);
+            for (size_t fi = 0; fi < tri_fids.size(); ++fi)
+                if (tri_fids[fi] == 2) { bore_fi = fi; break; }
+            require(bore_fi != size_t(-1), "locate bore facet for provenance");
+            const auto &bt = ring.indices[bore_fi];
+            const Vec3d bore_pt = (ring.vertices[bt[0]] + ring.vertices[bt[1]] + ring.vertices[bt[2]]).cast<double>() / 3.0;
+
+            Measuring meas_mesh(ring);
+            const auto fp_mesh = meas_mesh.get_feature_with_provenance(bore_fi, bore_pt);
+            require(fp_mesh && fp_mesh->feature.get_type() == SurfaceFeatureType::Circle &&
+                    fp_mesh->provenance.kind == GR::ProvenanceKind::MeshFit &&
+                    fp_mesh->provenance.max_residual >= 0. && fp_mesh->provenance.max_residual < 1e-4 &&
+                    fp_mesh->provenance.segment_count == nseg,
+                    "MeshFit provenance on tessellated bore");
+
+            StepTopology topo;
+            topo.mesh_topology_sig = ViewTransparency::topology_signature(ring);
+            topo.facet_count = uint32_t(ring.indices.size());
+            topo.local_bbox = StepTopology::compute_local_bbox(ring);
+            topo.triangle_face_ids = tri_fids;
+            OCCTFaceTopology f_top{OCCTSurfaceKind::Plane, false, {0., 0., h}, {0., 0., 1.}, 0., 0.};
+            OCCTFaceTopology f_bot{OCCTSurfaceKind::Plane, false, {0., 0., 0.}, {0., 0., -1.}, 0., 0.};
+            OCCTFaceTopology f_in{OCCTSurfaceKind::Cylinder, true, {0., 0., 0.}, {0., 0., 1.}, r_in, 0.};
+            OCCTFaceTopology f_out{OCCTSurfaceKind::Cylinder, false, {0., 0., 0.}, {0., 0., 1.}, r_out, 0.};
+            topo.faces = {f_top, f_bot, f_in, f_out};
+            Measuring meas_step(ring, false, &topo);
+            const auto fp_step = meas_step.get_feature_with_provenance(bore_fi, bore_pt);
+            require(fp_step && fp_step->feature.get_type() == SurfaceFeatureType::Circle &&
+                    fp_step->provenance.kind == GR::ProvenanceKind::StepAnalytical &&
+                    fp_step->provenance.max_residual == 0.,
+                    "StepAnalytical provenance on STEP bore");
+
+            indexed_triangle_set open_disk;
+            open_disk.vertices.emplace_back(0.f, 0.f, 0.f);
+            for (int i = 0; i < 36; ++i) {
+                const double ang = 2.0 * PI * i / 36;
+                open_disk.vertices.emplace_back(float(5.0 * std::cos(ang)), float(5.0 * std::sin(ang)), 0.f);
+            }
+            for (int i = 0; i < 36; ++i)
+                open_disk.indices.emplace_back(0, 1 + i, 1 + ((i + 1) % 36));
+            Measuring meas_sec(open_disk, true);
+            const auto fp_sec = meas_sec.get_feature_with_provenance(0, Vec3d(4.9, 0.0, 0.0));
+            require(fp_sec && fp_sec->feature.get_type() == SurfaceFeatureType::Circle &&
+                    fp_sec->provenance.kind == GR::ProvenanceKind::SectionCut,
+                    "SectionCut provenance on open-boundary section cap");
+
+            indexed_triangle_set ch_box;
+            const std::vector<Vec2f> cprof{{0.f, 0.f}, {20.f, 0.f}, {20.f, 9.f}, {19.f, 10.f}, {0.f, 10.f}};
+            for (float y : {0.f, 20.f})
+                for (const auto &p : cprof)
+                    ch_box.vertices.emplace_back(p.x(), y, p.y());
+            for (int i = 0; i < 5; ++i) {
+                const int j = (i + 1) % 5;
+                ch_box.indices.emplace_back(i, 5 + j, j);
+                ch_box.indices.emplace_back(i, 5 + i, 5 + j);
+            }
+            ch_box.indices.emplace_back(0, 1, 2); ch_box.indices.emplace_back(0, 2, 3); ch_box.indices.emplace_back(0, 3, 4);
+            ch_box.indices.emplace_back(5, 7, 6); ch_box.indices.emplace_back(5, 8, 7); ch_box.indices.emplace_back(5, 9, 8);
+            Measuring meas_ch(ch_box);
+            const auto ch_opt = meas_ch.get_chamfer(4, Vec3d(19.5, 10.0, 9.5));
+            require(ch_opt.has_value(), "detect straight chamfer for provenance");
+            const auto ch_prov = meas_ch.get_chamfer_provenance(*ch_opt);
+            require(ch_prov.kind == GR::ProvenanceKind::MeshFit && ch_prov.max_residual >= 0. && ch_prov.max_residual < 1e-4,
+                    "straight chamfer MeshFit provenance");
+
+            indexed_triangle_set fillet_blk;
+            const std::vector<Vec2f> fprof{
+                {0.f, 0.f}, {20.f, 0.f}, {20.f, 9.f},
+                {float(19. + std::cos(PI / 8.)), float(9. + std::sin(PI / 8.))},
+                {float(19. + std::cos(PI / 4.)), float(9. + std::sin(PI / 4.))},
+                {float(19. + std::cos(3. * PI / 8.)), float(9. + std::sin(3. * PI / 8.))},
+                {19.f, 10.f}, {0.f, 10.f}
+            };
+            const int fn = int(fprof.size());
+            for (float y : {0.f, 20.f})
+                for (const auto &p : fprof)
+                    fillet_blk.vertices.emplace_back(p.x(), y, p.y());
+            for (int i = 0; i < fn; ++i) {
+                const int j = (i + 1) % fn;
+                fillet_blk.indices.emplace_back(i, fn + j, j);
+                fillet_blk.indices.emplace_back(i, fn + i, fn + j);
+            }
+            for (int i = 1; i + 1 < fn; ++i) {
+                fillet_blk.indices.emplace_back(0, i, i + 1);
+                fillet_blk.indices.emplace_back(fn, fn + i + 1, fn + i);
+            }
+            Measuring meas_fil(fillet_blk);
+            const auto fil_pt = (fillet_blk.vertices[3].cast<double>() + fillet_blk.vertices[4].cast<double>() + fillet_blk.vertices[fn + 4].cast<double>()) / 3.0;
+            const auto fil_prov = meas_fil.get_fillet_arc_with_provenance(6, fil_pt);
+            require(fil_prov && fil_prov->feature.get_type() == SurfaceFeatureType::Circle &&
+                    fil_prov->provenance.kind == GR::ProvenanceKind::MeshFit &&
+                    fil_prov->provenance.max_residual >= 0.,
+                    "get_fillet_arc_with_provenance returns MeshFit residual");
+
+            const auto miss = meas_ch.diagnose_pick_miss(0, Vec3d(10.0, 10.0, 0.0), true);
+            require(miss.reason == GR::PickMissReason::UnsupportedGeometry,
+                    "diagnose_pick_miss returns UnsupportedGeometry on flat interior");
+        }
 
         std::cout << "Measurement reference and slope checks passed\n";
         return 0;

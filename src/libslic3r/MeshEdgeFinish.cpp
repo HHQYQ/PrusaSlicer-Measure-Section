@@ -1,5 +1,6 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
 #include "MeshEdgeFinishCutter.hpp"
+#include "GeometryRecognition.hpp"
 #include "StepTopology.hpp"
 
 #include <Eigen/LU>
@@ -33,198 +34,25 @@ double signed_volume(const Surface &mesh)
 
 bool topology(const Surface &mesh, Neighbors &neighbors, FlatAdjacency &incident, int64_t &euler, bool &all_vertices_used)
 {
-    const int num_faces = int(mesh.indices.size());
-    const int num_verts = int(mesh.vertices.size());
-    incident.offsets.assign(size_t(num_verts) + 1, 0);
-    std::vector<int> bucket_offsets(size_t(num_verts) + 1, 0);
-    for (int f = 0; f < num_faces; ++f) {
-        const auto &v = mesh.indices[f];
-        if (v[0] < 0 || v[1] < 0 || v[2] < 0 || v[0] >= num_verts || v[1] >= num_verts || v[2] >= num_verts ||
-            v[0] == v[1] || v[1] == v[2] || v[2] == v[0])
-            return false;
-        ++incident.offsets[v[0] + 1];
-        ++incident.offsets[v[1] + 1];
-        ++incident.offsets[v[2] + 1];
-        ++bucket_offsets[std::min(v[0], v[1]) + 1];
-        ++bucket_offsets[std::min(v[1], v[2]) + 1];
-        ++bucket_offsets[std::min(v[2], v[0]) + 1];
-    }
-    int64_t used_vertices = 0;
-    for (int i = 1; i <= num_verts; ++i) {
-        if (incident.offsets[i] > 0)
-            ++used_vertices;
-        incident.offsets[i] += incident.offsets[i - 1];
-        bucket_offsets[i] += bucket_offsets[i - 1];
-    }
-    all_vertices_used = (used_vertices == num_verts);
-
-    struct HalfEdgeEntry {
-        int hi;
-        int face;
-        uint8_t slot;
-        uint8_t forward;
-    };
-    incident.data.resize(size_t(num_faces) * 3);
-    std::vector<HalfEdgeEntry> buckets(size_t(num_faces) * 3);
-    std::vector<int> inc_cursor = incident.offsets;
-    std::vector<int> bkt_cursor = bucket_offsets;
-    for (int f = 0; f < num_faces; ++f) {
-        const auto &v = mesh.indices[f];
-        for (int i = 0; i < 3; ++i) {
-            const int a = v[i], b = v[(i + 1) % 3];
-            incident.data[inc_cursor[a]++] = f;
-            const int lo = std::min(a, b), hi = std::max(a, b);
-            buckets[bkt_cursor[lo]++] = {hi, f, uint8_t(i), uint8_t(a == lo)};
-        }
-    }
-
-    neighbors.assign(num_faces, {{-1, -1, -1}});
-    int64_t num_edges = 0;
-    for (int u = 0; u < num_verts; ++u) {
-        const int begin = bucket_offsets[u], end = bucket_offsets[u + 1];
-        const int count = end - begin;
-        if (count == 0)
-            continue;
-        if ((count & 1) != 0)
-            return false;
-        HalfEdgeEntry *span = buckets.data() + begin;
-        if (count <= 24) {
-            for (int i = 0; i < count; ++i) {
-                if (span[i].hi < 0)
-                    continue;
-                int match = -1;
-                for (int j = i + 1; j < count; ++j) {
-                    if (span[j].hi == span[i].hi) {
-                        if (match >= 0 || span[j].forward == span[i].forward)
-                            return false;
-                        match = j;
-                    }
-                }
-                if (match < 0)
-                    return false;
-                neighbors[span[i].face][span[i].slot] = span[match].face;
-                neighbors[span[match].face][span[match].slot] = span[i].face;
-                span[match].hi = -1;
-                ++num_edges;
-            }
-        } else {
-            std::sort(span, span + count, [](const HalfEdgeEntry &x, const HalfEdgeEntry &y) { return x.hi < y.hi; });
-            for (int i = 0; i < count; i += 2) {
-                if (span[i].hi != span[i + 1].hi || span[i].forward == span[i + 1].forward ||
-                    (i + 2 < count && span[i + 2].hi == span[i].hi))
-                    return false;
-                neighbors[span[i].face][span[i].slot] = span[i + 1].face;
-                neighbors[span[i + 1].face][span[i + 1].slot] = span[i].face;
-                ++num_edges;
-            }
-        }
-    }
-
-    std::vector<int> queue;
-    queue.reserve(num_faces);
-    queue.push_back(0);
-    std::vector<uint8_t> seen(num_faces, 0);
-    seen[0] = 1;
-    for (size_t i = 0; i < queue.size(); ++i)
-        for (int next : neighbors[queue[i]])
-            if (!seen[next]) {
-                seen[next] = 1;
-                queue.push_back(next);
-            }
-    if (int(queue.size()) != num_faces)
-        return false;
-
-    // On a closed edge-manifold surface, the link of every vertex decomposes into
-    // disjoint cycles. Walking the unique successor around vertex visits the full
-    // incident fan iff the vertex is manifold.
-    for (int vertex = 0; vertex < num_verts; ++vertex) {
-        const auto fan = incident[vertex];
-        if (fan.empty())
-            continue;
-        const int start_face = fan.front();
-        int cur = start_face;
-        size_t steps = 0;
-        do {
-            const auto &f = mesh.indices[cur];
-            const int slot = f[0] == vertex ? 2 : (f[1] == vertex ? 0 : 1);
-            cur = neighbors[cur][slot];
-            ++steps;
-        } while (cur != start_face && steps <= fan.size());
-        if (cur != start_face || steps != fan.size())
-            return false; // disconnected fans sharing a vertex
-    }
-    euler = used_vertices - num_edges + int64_t(num_faces);
-    return true;
+    return GeometryRecognition::build_manifold_topology(
+        mesh.vertices, mesh.indices, neighbors, &incident.offsets, &incident.data, &euler, &all_vertices_used);
 }
 
 bool planar_patches(Analysis &out, const Neighbors &neighbors, Borders *borders, const Cancelled &cancelled)
 {
-    const auto &mesh = out.mesh;
-    std::vector<Vec3> normals;
-    normals.reserve(mesh.indices.size());
-    for (const auto &f : mesh.indices) {
-        const Vec3 cross = (mesh.vertices[f[1]] - mesh.vertices[f[0]]).cross(mesh.vertices[f[2]] - mesh.vertices[f[0]]);
-        if (!cross.allFinite() || cross.squaredNorm() == 0.)
-            return false;
-        normals.push_back(cross.normalized());
-    }
-    out.face_patch.assign(mesh.indices.size(), -1);
-    std::vector<int> queue;
-    for (int f = 0; f < int(mesh.indices.size()); ++f) {
-        if (out.face_patch[f] != -1)
-            continue;
-        if (cancelled())
-            return false;
-        const int patch = int(out.patch_normals.size());
-        const Vec3 &normal = normals[f];
-        const Vec3 &origin = mesh.vertices[mesh.indices[f][0]];
-        const uint32_t seed_fid = out.step_topology ? out.step_topology->face_id_for_triangle(size_t(f)) : kInvalidStepFaceId;
-        const OCCTFaceTopology *seed_ft = out.step_topology ? out.step_topology->face_for_triangle(size_t(f)) : nullptr;
-        Vec3 patch_normal = normal;
-        if (seed_ft && seed_ft->kind == OCCTSurfaceKind::Plane) {
-            const Vec3 cad_n(seed_ft->axis[0], seed_ft->axis[1], seed_ft->axis[2]);
-            if (cad_n.norm() > 1e-12 && cad_n.normalized().dot(normal) > 0.99)
-                patch_normal = cad_n.normalized();
-        }
-        out.patch_normals.push_back(patch_normal);
-        queue.assign(1, f);
-        out.face_patch[f] = patch;
-        for (size_t i = 0; i < queue.size(); ++i)
-            for (int n : neighbors[queue[i]]) {
-                if (out.face_patch[n] != -1 || normals[n].dot(normal) < plane_angle)
-                    continue;
-                if (out.step_topology) {
-                    const uint32_t nb_fid = out.step_topology->face_id_for_triangle(size_t(n));
-                    const OCCTFaceTopology *nb_ft = out.step_topology->face_for_triangle(size_t(n));
-                    const bool seed_is_plane = seed_ft && seed_ft->kind == OCCTSurfaceKind::Plane;
-                    const bool nb_is_plane   = nb_ft && nb_ft->kind == OCCTSurfaceKind::Plane;
-                    if (seed_is_plane != nb_is_plane)
-                        continue;
-                    if (seed_is_plane && nb_is_plane && seed_fid != nb_fid)
-                        continue;
-                    const bool seed_is_curved = seed_ft && (seed_ft->kind == OCCTSurfaceKind::Cylinder || seed_ft->kind == OCCTSurfaceKind::Cone);
-                    const bool nb_is_curved   = nb_ft && (nb_ft->kind == OCCTSurfaceKind::Cylinder || nb_ft->kind == OCCTSurfaceKind::Cone);
-                    if (seed_is_plane && nb_is_curved)
-                        continue;
-                    if (seed_is_curved && nb_is_plane)
-                        continue;
-                }
-                const auto &ids = mesh.indices[n];
-                if (std::abs(normal.dot(mesh.vertices[ids[0]] - origin)) <= out.tolerance &&
-                    std::abs(normal.dot(mesh.vertices[ids[1]] - origin)) <= out.tolerance &&
-                    std::abs(normal.dot(mesh.vertices[ids[2]] - origin)) <= out.tolerance) {
-                    out.face_patch[n] = patch;
-                    queue.push_back(n);
-                }
-            }
-    }
+    GeometryRecognition::PlanarPatchGroup group;
+    if (!GeometryRecognition::group_planar_patches(
+            out.mesh.vertices, out.mesh.indices, neighbors, out.tolerance, out.step_topology.get(), group, cancelled))
+        return false;
+    out.patch_normals = std::move(group.patch_normals);
+    out.face_patch    = std::move(group.face_patch);
     if (borders) {
         borders->resize(out.patch_normals.size());
-        for (int face = 0; face < int(mesh.indices.size()); ++face)
+        for (int face = 0; face < int(out.mesh.indices.size()); ++face)
             for (int slot = 0; slot < 3; ++slot) {
                 const int other = neighbors[face][slot], patch = out.face_patch[face];
                 if (out.face_patch[other] != patch)
-                    (*borders)[patch].push_back({mesh.indices[face][slot], mesh.indices[face][(slot + 1) % 3], face, other});
+                    (*borders)[patch].push_back({out.mesh.indices[face][slot], out.mesh.indices[face][(slot + 1) % 3], face, other});
             }
     }
     return true;
@@ -357,18 +185,16 @@ void recognize_rim(Analysis &a, const Borders &borders, int patch, const std::ve
     if (loop.size() < min_sides)
         return;
 
-    std::vector<int> corners;
+    std::vector<int> loop_verts;
+    loop_verts.reserve(loop.size());
     Vec3 area = Vec3::Zero();
     for (size_t i = 0; i < loop.size(); ++i) {
         const Vec3 p = a.mesh.vertices[loop[i].from];
-        const Vec3 u = p - a.mesh.vertices[loop[(i + loop.size() - 1) % loop.size()].from];
-        const Vec3 v = a.mesh.vertices[loop[i].to] - p;
-        const double u_len = u.norm(), v_len = v.norm();
-        // Use turn angle instead of distance scaled by part tolerance so fine CAD holes stay intact.
-        if (u_len > 0. && v_len > 0. && (u.dot(v) <= 0. || u.cross(v).norm() > 1e-4 * u_len * v_len))
-            corners.push_back(loop[i].from);
+        loop_verts.push_back(loop[i].from);
         area += (p - origin).cross(a.mesh.vertices[loop[i].to] - origin);
     }
+    // Use turn angle instead of distance scaled by part tolerance so fine CAD holes stay intact.
+    std::vector<int> corners = GeometryRecognition::extract_loop_corner_indices(loop_verts, a.mesh.vertices, 1e-4);
     if (corners.size() < min_sides || std::abs(area.dot(normal)) <= a.tolerance * a.tolerance)
         return;
     const bool inner = area.dot(normal) < 0.;
@@ -665,42 +491,27 @@ std::shared_ptr<Analysis> analyze(const indexed_triangle_set &mesh, const Eigen:
 {
     if (mesh.indices.size() < 4 || mesh.vertices.size() < 4 || !linear.allFinite() || linear.determinant() == 0.)
         return {};
+    GeometryRecognition::MetricFrame frame;
+    if (!GeometryRecognition::build_metric_frame(mesh, linear, frame))
+        return {};
     auto out = std::make_shared<Analysis>();
-    out->local_origin = mesh.vertices.front().cast<double>();
-    // Strip the rigid part of the transform before building exact planes.
-    // Transforming a coplanar STL into world space first can introduce slivers.
-    const Eigen::Matrix3d gram = linear.transpose() * linear;
-    if (!gram.allFinite())
-        return {};
-    Eigen::Matrix3d metric = gram.diagonal().cwiseSqrt().asDiagonal();
-    const Eigen::Matrix3d diagonal = gram.diagonal().asDiagonal();
-    if ((gram - diagonal).norm() > 32. * std::numeric_limits<double>::epsilon() * diagonal.norm()) {
-        const Eigen::JacobiSVD<Eigen::Matrix3d> svd(linear, Eigen::ComputeFullV);
-        metric = svd.matrixV() * svd.singularValues().asDiagonal() * svd.matrixV().transpose();
-    }
-    out->from_work = metric.inverse();
-    if (!out->from_work.allFinite())
-        return {};
-    out->mirrored = linear.determinant() < 0.;
+    out->local_origin = frame.local_origin;
+    out->from_work = frame.from_work;
+    out->mirrored = frame.mirrored;
+    out->tolerance = frame.tolerance;
     out->original_vertices = mesh.vertices;
     out->mesh.indices = mesh.indices;
     out->mesh.vertices.reserve(mesh.vertices.size());
-    Vec3 lower = Vec3::Zero(), upper = Vec3::Zero();
     for (const stl_vertex &v : mesh.vertices) {
-        const Vec3 p = metric * (v.cast<double>() - out->local_origin);
+        const Vec3 p = frame.to_work * (v.cast<double>() - frame.local_origin);
         if (!p.allFinite())
             return {};
-        lower = lower.cwiseMin(p);
-        upper = upper.cwiseMax(p);
         out->mesh.vertices.push_back(p);
     }
-    out->tolerance = std::max(1e-5, (upper - lower).norm() * 8. * std::numeric_limits<float>::epsilon());
-    if (!std::isfinite(out->tolerance))
-        return {};
     if (step_topo && step_topo->matches_mesh(mesh)) {
         Eigen::Transform<double, 3, Eigen::Affine> to_work = Eigen::Transform<double, 3, Eigen::Affine>::Identity();
-        to_work.linear() = metric;
-        to_work.translation() = -metric * out->local_origin;
+        to_work.linear() = frame.to_work;
+        to_work.translation() = -frame.to_work * out->local_origin;
         out->step_topology = step_topo->clone_with_transformed_faces(to_work, false);
     }
     Neighbors neighbors;
@@ -1090,16 +901,11 @@ bool is_inner_polygonal_circle(const Analysis &a, int patch, const std::vector<P
     if (loop.size() < 8)
         return false;
     const Vec3 &normal = a.patch_normals[patch];
-    std::vector<int> corners;
-    corners.reserve(loop.size());
-    for (size_t i = 0; i < loop.size(); ++i) {
-        const Vec3 &p = a.mesh.vertices[loop[i].from];
-        const Vec3 u = p - a.mesh.vertices[loop[(i + loop.size() - 1) % loop.size()].from];
-        const Vec3 v = a.mesh.vertices[loop[i].to] - p;
-        const double un = u.norm(), vn = v.norm();
-        if (u.dot(v) <= 0. || u.cross(v).norm() > 1e-4 * un * vn)
-            corners.push_back(loop[i].from);
-    }
+    std::vector<int> loop_verts;
+    loop_verts.reserve(loop.size());
+    for (const auto &s : loop)
+        loop_verts.push_back(s.from);
+    const std::vector<int> corners = GeometryRecognition::extract_loop_corner_indices(loop_verts, a.mesh.vertices, 1e-4);
     const size_t min_corners = strict_24_gon ? 24 : 8;
     if (corners.size() < min_corners)
         return false;

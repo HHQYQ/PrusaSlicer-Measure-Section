@@ -3,6 +3,7 @@
 #define slic3r_GLGizmoEdgeFinish_hpp_
 
 #include "GLGizmoBase.hpp"
+#include "libslic3r/GeometryRecognition.hpp"
 #include "libslic3r/MeshEdgeFinish.hpp"
 #include "libslic3r/MeshEditRecipe.hpp"
 #include "libslic3r/PinnedMeasurement.hpp"
@@ -47,6 +48,10 @@ private:
         MeshEdgeFinish::Vec3 point;
         double pixels;
     };
+    struct PickResult {
+        std::vector<Pick> picks;
+        GeometryRecognition::PickDiagnostic diag;
+    };
     struct Work {
         std::shared_ptr<const MeshEdgeFinish::Analysis> analysis;
         std::shared_ptr<const indexed_triangle_set> shape;
@@ -71,27 +76,10 @@ private:
     void on_render() override;
     void on_render_input_window(float x, float y, float bottom_limit) override;
 
-    struct AnalysisCacheKey {
-        uint64_t topo_sig = 0;
-        size_t vertex_count = 0;
-        size_t facet_count = 0;
-        std::array<double, 9> linear{};
-        std::shared_ptr<const StepTopology> step_topo;
-        bool operator==(const AnalysisCacheKey &other) const
-        {
-            return topo_sig == other.topo_sig && vertex_count == other.vertex_count &&
-                facet_count == other.facet_count && linear == other.linear && step_topo == other.step_topo;
-        }
-    };
-    struct AnalysisCacheEntry {
-        AnalysisCacheKey key;
-        std::shared_ptr<const MeshEdgeFinish::Analysis> analysis;
-    };
-
     std::optional<Target> selected_target() const;
-    AnalysisCacheKey make_cache_key(const Target &target, uint64_t topo_sig) const;
-    std::shared_ptr<const MeshEdgeFinish::Analysis> lookup_cached_analysis(const AnalysisCacheKey &key);
-    void store_cached_analysis(const AnalysisCacheKey &key, std::shared_ptr<const MeshEdgeFinish::Analysis> analysis);
+    GeometryRecognition::AnalysisCacheKey make_cache_key(const Target &target, uint64_t topo_sig) const;
+    std::shared_ptr<const MeshEdgeFinish::Analysis> lookup_cached_analysis(const GeometryRecognition::AnalysisCacheKey &key);
+    void store_cached_analysis(const GeometryRecognition::AnalysisCacheKey &key, std::shared_ptr<const MeshEdgeFinish::Analysis> analysis);
     void invalidate_preview();
     void start_analysis(const Target &target, uint64_t signature, bool want_rims);
     void sync_target();
@@ -99,8 +87,8 @@ private:
     void start_preview();
     void apply();
     void close();
-    std::vector<Pick> pick(const Vec2d &mouse) const;
-    void accept_pick(std::vector<Pick> picks);
+    PickResult pick(const Vec2d &mouse) const;
+    void accept_pick(PickResult result);
     void update_lines(GLModel &model, const std::vector<size_t> &ids);
 
     PickMode m_mode = PickMode::Direct;
@@ -108,8 +96,7 @@ private:
     double m_size = 1.;
     std::optional<Target> m_target;
     std::shared_ptr<const MeshEdgeFinish::Analysis> m_analysis;
-    std::vector<AnalysisCacheEntry> m_analysis_cache;
-    std::optional<AnalysisCacheKey> m_pending_analysis;
+    std::optional<GeometryRecognition::AnalysisCacheKey> m_pending_analysis;
     std::shared_ptr<std::atomic_bool> m_cancel;
     std::future<Work> m_worker;
     Work m_preview;

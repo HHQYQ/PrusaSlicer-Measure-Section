@@ -12,19 +12,181 @@
 #include "slic3r/GUI/MsgDialog.hpp"
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/GUI/Sidebar.hpp"
+#include "libslic3r/EngineeringDatum.hpp"
 #include "libslic3r/Flow.hpp"
+#include "libslic3r/HoleTable.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/StepTopology.hpp"
+#include "libslic3r/ViewTransparency.hpp"
 
 #include <GL/glew.h>
 #include <wx/glcanvas.h>
 #include <wx/settings.h>
 #include <algorithm>
+#include <limits>
 #include <set>
+#include <unordered_map>
 
 namespace Slic3r::GUI {
 namespace EF = Slic3r::MeshEdgeFinish;
+namespace GR = Slic3r::GeometryRecognition;
 namespace {
+
+GR::SharedAnalysisCache<EF::Analysis> &shared_ef_analysis_cache()
+{
+    static GR::SharedAnalysisCache<EF::Analysis> cache;
+    return cache;
+}
+
+bool edge_is_step_analytical(const EF::Analysis &analysis, const EF::Edge &edge)
+{
+    if (!analysis.step_topology || edge.segments.empty())
+        return false;
+    if (edge.kind == EF::Kind::Rim) {
+        for (const EF::Segment &s : edge.segments) {
+            const OCCTFaceTopology *ft_a = s.face >= 0 ? analysis.step_topology->face_for_triangle(size_t(s.face)) : nullptr;
+            const OCCTFaceTopology *ft_b = s.other_face >= 0 ? analysis.step_topology->face_for_triangle(size_t(s.other_face)) : nullptr;
+            const bool cyl_a = ft_a && ft_a->kind == OCCTSurfaceKind::Cylinder && ft_a->radius > 0.;
+            const bool cyl_b = ft_b && ft_b->kind == OCCTSurfaceKind::Cylinder && ft_b->radius > 0.;
+            if (!cyl_a && !cyl_b)
+                return false;
+        }
+        return true;
+    }
+    for (const EF::Segment &s : edge.segments) {
+        const OCCTFaceTopology *ft_a = s.face >= 0 ? analysis.step_topology->face_for_triangle(size_t(s.face)) : nullptr;
+        const OCCTFaceTopology *ft_b = s.other_face >= 0 ? analysis.step_topology->face_for_triangle(size_t(s.other_face)) : nullptr;
+        if (!ft_a || !ft_b || ft_a->kind != OCCTSurfaceKind::Plane || ft_b->kind != OCCTSurfaceKind::Plane)
+            return false;
+    }
+    return true;
+}
+
+uint16_t find_coarse_circular_loop(const EF::Analysis &analysis, const std::set<size_t> &hit_facets)
+{
+    if (analysis.step_topology || hit_facets.empty())
+        return 0;
+
+    std::unordered_map<int, size_t> patch_seed;
+    for (size_t f : hit_facets) {
+        if (f < analysis.face_patch.size() && analysis.face_patch[f] >= 0)
+            patch_seed.emplace(analysis.face_patch[f], f);
+        if (f < analysis.face_neighbors.size()) {
+            for (int nb : analysis.face_neighbors[f])
+                if (nb >= 0 && size_t(nb) < analysis.face_patch.size() && analysis.face_patch[size_t(nb)] >= 0)
+                    patch_seed.emplace(analysis.face_patch[size_t(nb)], size_t(nb));
+        }
+    }
+    if (patch_seed.empty())
+        return 0;
+
+    uint16_t min_corners = 0;
+    const size_t num_faces = analysis.mesh.indices.size();
+    std::vector<size_t> bfs_queue;
+    std::set<size_t> visited_faces;
+
+    for (const auto &[patch, seed_face] : patch_seed) {
+        if (patch < 0 || size_t(patch) >= analysis.patch_normals.size())
+            continue;
+        const EF::Vec3 &normal = analysis.patch_normals[size_t(patch)];
+        bfs_queue.assign(1, seed_face);
+        visited_faces.clear();
+        visited_faces.insert(seed_face);
+
+        struct HE { int from, to; };
+        std::vector<HE> hes;
+        for (size_t qi = 0; qi < bfs_queue.size() && bfs_queue.size() <= 8192; ++qi) {
+            const size_t f = bfs_queue[qi];
+            const auto &tri = analysis.mesh.indices[f];
+            for (int slot = 0; slot < 3; ++slot) {
+                const int nb = (f < analysis.face_neighbors.size()) ? analysis.face_neighbors[f][slot] : -1;
+                if (nb >= 0 && size_t(nb) < num_faces && analysis.face_patch[size_t(nb)] == patch) {
+                    if (visited_faces.insert(size_t(nb)).second)
+                        bfs_queue.push_back(size_t(nb));
+                } else {
+                    hes.push_back({tri[slot], tri[(slot + 1) % 3]});
+                }
+            }
+        }
+        if (hes.size() < 3)
+            continue;
+
+        std::unordered_map<int, std::vector<size_t>> adj;
+        adj.reserve(hes.size());
+        for (size_t i = 0; i < hes.size(); ++i)
+            adj[hes[i].from].push_back(i);
+
+        std::vector<char> used(hes.size(), 0);
+        for (size_t start = 0; start < hes.size(); ++start) {
+            if (used[start])
+                continue;
+            std::vector<int> loop_verts;
+            size_t cur = start;
+            bool closed = false;
+            while (!used[cur]) {
+                used[cur] = 1;
+                loop_verts.push_back(hes[cur].from);
+                const int next_v = hes[cur].to;
+                if (next_v == hes[start].from) {
+                    closed = true;
+                    break;
+                }
+                auto it = adj.find(next_v);
+                if (it == adj.end())
+                    break;
+                size_t next_idx = hes.size();
+                for (size_t cand : it->second)
+                    if (!used[cand]) {
+                        next_idx = cand;
+                        break;
+                    }
+                if (next_idx >= hes.size())
+                    break;
+                cur = next_idx;
+            }
+            if (!closed || loop_verts.size() < 3)
+                continue;
+
+            const std::vector<int> corners = GR::extract_loop_corner_indices(
+                loop_verts, analysis.mesh.vertices, 1e-4);
+            if (corners.size() < 3 || corners.size() >= 24)
+                continue;
+
+            EF::Vec3 area = EF::Vec3::Zero();
+            const EF::Vec3 &orig = analysis.mesh.vertices[size_t(corners.front())];
+            std::vector<Vec3d> corner_pts;
+            corner_pts.reserve(corners.size());
+            for (size_t i = 0; i < corners.size(); ++i) {
+                const EF::Vec3 &p = analysis.mesh.vertices[size_t(corners[i])];
+                const EF::Vec3 &q = analysis.mesh.vertices[size_t(corners[(i + 1) % corners.size()])];
+                area += (p - orig).cross(q - orig);
+                corner_pts.push_back(p);
+            }
+            const bool is_inner = area.dot(normal) < -analysis.tolerance * analysis.tolerance;
+            bool regular_small = false;
+            if (is_inner && (corners.size() == 3 || corners.size() == 4)) {
+                const double len0 = (corner_pts.front() - corner_pts.back()).norm();
+                regular_small = len0 > analysis.tolerance;
+                for (size_t i = 1; i < corner_pts.size() && regular_small; ++i) {
+                    const double leni = (corner_pts[i] - corner_pts[i - 1]).norm();
+                    const double m = std::max(len0, leni);
+                    if (m <= 1e-9 || std::abs(leni - len0) > std::max(1e-4, 0.05 * m))
+                        regular_small = false;
+                }
+            }
+            if ((is_inner && (corners.size() >= 5 || regular_small)) || (!is_inner && corners.size() >= 5)) {
+                if (auto fit = GR::fit_circle_pca_2d(corner_pts, &normal)) {
+                    if (fit->radius >= 0.02 && fit->max_residual <= std::max(0.05, 0.05 * fit->radius)) {
+                        const uint16_t c_cnt = static_cast<uint16_t>(corners.size());
+                        min_corners = (min_corners == 0) ? c_cnt : std::min(min_corners, c_cnt);
+                    }
+                }
+            }
+        }
+    }
+    return min_corners;
+}
 
 std::string error_text(EF::Error error)
 {
@@ -97,54 +259,21 @@ std::optional<GLGizmoEdgeFinish::Target> GLGizmoEdgeFinish::selected_target() co
     return Target{scene.geometry_id, volume.mesh_ptr(), volume.valid_step_topology(), scene.world_matrix(), volume.id().id};
 }
 
-GLGizmoEdgeFinish::AnalysisCacheKey GLGizmoEdgeFinish::make_cache_key(const Target &target, uint64_t topo_sig) const
+GR::AnalysisCacheKey GLGizmoEdgeFinish::make_cache_key(const Target &target, uint64_t topo_sig) const
 {
-    AnalysisCacheKey key;
-    key.topo_sig = topo_sig;
-    if (target.mesh) {
-        key.vertex_count = target.mesh->its.vertices.size();
-        key.facet_count  = target.mesh->its.indices.size();
-    }
-    const Eigen::Matrix3d lin = target.pose.linear();
-    const Eigen::Matrix3d gram = lin.transpose() * lin;
-    auto q = [](double v) { return std::round(v * 1e9) * 1e-9; };
-    key.linear = {
-        q(gram(0, 0)), q(gram(0, 1)), q(gram(0, 2)),
-        q(gram(1, 1)), q(gram(1, 2)), q(gram(2, 2)),
-        lin.determinant() < 0. ? -1. : 1., 0., 0.
-    };
-    key.step_topo = target.step_topology;
-    return key;
+    static const indexed_triangle_set empty_its;
+    const indexed_triangle_set &its = target.mesh ? target.mesh->its : empty_its;
+    return GR::make_analysis_cache_key(topo_sig, its, target.pose.linear(), target.step_topology.get());
 }
 
-std::shared_ptr<const EF::Analysis> GLGizmoEdgeFinish::lookup_cached_analysis(const AnalysisCacheKey &key)
+std::shared_ptr<const EF::Analysis> GLGizmoEdgeFinish::lookup_cached_analysis(const GR::AnalysisCacheKey &key)
 {
-    for (auto it = m_analysis_cache.begin(); it != m_analysis_cache.end(); ++it) {
-        if (it->key == key) {
-            auto found = it->analysis;
-            if (it != m_analysis_cache.begin())
-                std::rotate(m_analysis_cache.begin(), it, it + 1);
-            return found;
-        }
-    }
-    return {};
+    return shared_ef_analysis_cache().lookup(key);
 }
 
-void GLGizmoEdgeFinish::store_cached_analysis(const AnalysisCacheKey &key, std::shared_ptr<const EF::Analysis> analysis)
+void GLGizmoEdgeFinish::store_cached_analysis(const GR::AnalysisCacheKey &key, std::shared_ptr<const EF::Analysis> analysis)
 {
-    if (!analysis)
-        return;
-    for (auto it = m_analysis_cache.begin(); it != m_analysis_cache.end(); ++it) {
-        if (it->key == key) {
-            it->analysis = std::move(analysis);
-            if (it != m_analysis_cache.begin())
-                std::rotate(m_analysis_cache.begin(), it, it + 1);
-            return;
-        }
-    }
-    if (m_analysis_cache.size() >= 8)
-        m_analysis_cache.pop_back();
-    m_analysis_cache.insert(m_analysis_cache.begin(), AnalysisCacheEntry{key, std::move(analysis)});
+    shared_ef_analysis_cache().store(key, std::move(analysis));
 }
 
 void GLGizmoEdgeFinish::invalidate_preview()
@@ -529,6 +658,14 @@ void GLGizmoEdgeFinish::apply()
         volume->set_step_topology(old_topo->remapped_after_edit(volume->mesh().its, result.source_facets));
     volume->discard_splittable();
     volume->set_new_unique_id();
+    if (!volume->hole_map.empty()) {
+        const auto new_topo = volume->valid_step_topology();
+        const uint64_t new_topo_sig = ViewTransparency::mesh_signature(volume->mesh().its) ^
+            (new_topo ? new_topo->mesh_topology_sig : 0ull);
+        const EngineeringDatum::VolumeDatum eff_datum = EngineeringDatum::effective_datum(volume->engineering_datum, volume->mesh().its);
+        auto detected = HoleTable::extract_hole_entries(volume->mesh().its, target->pose.linear(), eff_datum, new_topo.get());
+        HoleTable::reconcile_hole_map(volume->hole_map, detected, new_topo_sig, {}, /*force=*/true);
+    }
     if (!object->pinned_measurements.empty()) {
         if (result.correspondence)
             PinnedMeasure::commit_edit_rebind(object->pinned_measurements, old_uid, volume->mesh().its, *result.correspondence, &old_mesh);
@@ -560,22 +697,38 @@ void GLGizmoEdgeFinish::apply()
     plater->sidebar().update_feature_tree();
 }
 
-std::vector<GLGizmoEdgeFinish::Pick> GLGizmoEdgeFinish::pick(const Vec2d &mouse) const
+GLGizmoEdgeFinish::PickResult GLGizmoEdgeFinish::pick(const Vec2d &mouse) const
 {
-    std::vector<Pick> picks;
+    PickResult result;
+    if (m_worker.valid() && (m_recognizing_rims || !m_analysis)) {
+        result.diag.reason = GR::PickMissReason::Recognizing;
+        return result;
+    }
     if (!m_analysis || !m_target || m_show_preview || !(selected_target() == m_target))
-        return picks;
+        return result;
     const Selection &selection = m_parent.get_selection();
     const GLVolume &volume = *selection.get_first_volume();
     if (!volume.mesh_raycaster)
-        return picks;
+        return result;
     const Camera &camera = wxGetApp().plater()->get_camera();
     const auto &viewport = camera.get_viewport();
     const Matrix4d projection = camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix();
     const Vec3d origin = m_target->pose * m_analysis->local_origin;
     const Matrix3d to_world = m_target->pose.linear() * m_analysis->from_work;
     const double radius = 8. * m_imgui->get_style_scaling();
+    const auto sec_planes = m_parent.section_planes();
+    const bool sec_active = sec_planes[0].is_active();
+    const auto is_clipped = [&](const Vec3d &world_pt) {
+        return sec_active && sec_planes[0].distance(world_pt) < -EPSILON &&
+            (!sec_planes[1].is_active() || sec_planes[1].distance(world_pt) < -EPSILON);
+    };
+
     std::set<std::pair<size_t, size_t>> candidates;
+    std::set<size_t> hit_facets;
+    bool any_mesh_hit = false;
+    bool any_section_clipped = false;
+    bool any_depth_occluded = false;
+
     for (int y = -1; y <= 1; ++y)
         for (int x = -1; x <= 1; ++x) {
             Vec3f hit, normal;
@@ -583,6 +736,13 @@ std::vector<GLGizmoEdgeFinish::Pick> GLGizmoEdgeFinish::pick(const Vec2d &mouse)
             const Vec2d probe = mouse + Vec2d(x, y) * (radius * 0.75);
             if (volume.mesh_raycaster->closest_hit(probe, m_target->pose, camera, hit, normal, nullptr, &facet) &&
                 facet < m_analysis->facet_segments.size()) {
+                const Vec3d world_hit = m_target->pose * hit.cast<double>();
+                if (is_clipped(world_hit)) {
+                    any_section_clipped = true;
+                    continue;
+                }
+                any_mesh_hit = true;
+                hit_facets.insert(facet);
                 const auto &found = m_analysis->facet_segments[facet];
                 candidates.insert(found.begin(), found.end());
                 // A split strip may put the rim one triangle beyond every probe.
@@ -624,30 +784,81 @@ std::vector<GLGizmoEdgeFinish::Pick> GLGizmoEdgeFinish::pick(const Vec2d &mouse)
         if (std::abs(clip.z()) > clip.w())
             continue;
         const Vec3d at = u + w * (v - u);
+        const Vec3d world_at = origin + to_world * at;
+        if (is_clipped(world_at)) {
+            any_section_clipped = true;
+            continue;
+        }
         const auto hit = m_parent.get_scene_raycaster().hit(nearest, camera);
         const double epsilon = std::max(m_analysis->tolerance, 0.20 * camera.get_inv_zoom());
-        if (hit.is_valid() && camera.get_dir_forward().dot(hit.position.cast<double>() - (origin + to_world * at)) < -epsilon)
+        if (hit.is_valid() && camera.get_dir_forward().dot(hit.position.cast<double>() - world_at) < -epsilon) {
+            any_depth_occluded = true;
             continue;
-        auto existing = std::find_if(picks.begin(), picks.end(), [edge_id](const Pick &p) { return p.edge == edge_id; });
-        if (existing == picks.end())
-            picks.push_back({edge_id, at, distance});
+        }
+        auto existing = std::find_if(result.picks.begin(), result.picks.end(), [edge_id](const Pick &pk) { return pk.edge == edge_id; });
+        if (existing == result.picks.end())
+            result.picks.push_back({edge_id, at, distance});
         else if (distance < existing->pixels)
             *existing = {edge_id, at, distance};
     }
-    std::sort(picks.begin(), picks.end(), [](const Pick &a, const Pick &b) { return a.pixels < b.pixels; });
-    return picks;
+    std::sort(result.picks.begin(), result.picks.end(), [](const Pick &a, const Pick &b) { return a.pixels < b.pixels; });
+
+    const double ambiguity = 2. * m_imgui->get_style_scaling();
+    if (result.picks.size() > 1 && result.picks[1].pixels - result.picks[0].pixels < ambiguity) {
+        result.diag.reason = GR::PickMissReason::AmbiguousCandidates;
+        result.diag.candidate_count = result.picks.size();
+    } else if (result.picks.empty()) {
+        if (any_section_clipped || any_depth_occluded) {
+            result.diag.reason = GR::PickMissReason::Occluded;
+        } else if (any_mesh_hit) {
+            const uint16_t min_segs = find_coarse_circular_loop(*m_analysis, hit_facets);
+            if (min_segs >= 3 && min_segs < 24) {
+                result.diag.reason = GR::PickMissReason::InsufficientTessellation;
+                result.diag.min_segment_count = min_segs;
+            } else {
+                result.diag.reason = GR::PickMissReason::UnsupportedGeometry;
+            }
+        } else {
+            result.diag.reason = GR::PickMissReason::UnsupportedGeometry;
+        }
+    }
+    return result;
 }
 
-void GLGizmoEdgeFinish::accept_pick(std::vector<Pick> picks)
+void GLGizmoEdgeFinish::accept_pick(PickResult result)
 {
+    if (result.diag.reason == GR::PickMissReason::Recognizing) {
+        m_status = _u8L("Recognizing circular rims... wait or retry in a moment.");
+        return;
+    }
+    std::vector<Pick> &picks = result.picks;
     if (picks.empty()) {
-        m_status = _u8L("No eligible edge here. Move closer to a visible edge.");
+        switch (result.diag.reason) {
+        case GR::PickMissReason::Occluded:
+            m_status = _u8L("Target is occluded or clipped. Rotate view or adjust section plane.");
+            break;
+        case GR::PickMissReason::InsufficientTessellation:
+            m_status = _u8L("Mesh edge has too few segments (<24) for direct circle pick. Switch to Three-point selection or import STEP.");
+            break;
+        case GR::PickMissReason::AmbiguousCandidates:
+            m_status = _u8L("Multiple edges nearby. Rotate/zoom view or switch to Two-point / Three-point selection.");
+            break;
+        case GR::PickMissReason::Recognizing:
+            m_status = _u8L("Recognizing circular rims... wait or retry in a moment.");
+            break;
+        case GR::PickMissReason::UnsupportedGeometry:
+        case GR::PickMissReason::None:
+        default:
+            m_status = _u8L("No machinable straight or circular edge here. Click a sharp edge or switch to Three-point.");
+            break;
+        }
         return;
     }
     const double ambiguity = 2. * m_imgui->get_style_scaling();
     const bool single_click = m_mode == PickMode::Direct || m_mode == PickMode::AutoCircle;
-    if (single_click && picks.size() > 1 && picks[1].pixels - picks[0].pixels < ambiguity) {
-        m_status = _u8L("More than one edge is nearby. Rotate the view or use point selection.");
+    if (single_click && (result.diag.reason == GR::PickMissReason::AmbiguousCandidates ||
+        (picks.size() > 1 && picks[1].pixels - picks[0].pixels < ambiguity))) {
+        m_status = _u8L("Multiple edges nearby. Rotate/zoom view or switch to Two-point / Three-point selection.");
         return;
     }
     size_t edge = picks.front().edge;
@@ -669,7 +880,7 @@ void GLGizmoEdgeFinish::accept_pick(std::vector<Pick> picks)
             return;
         }
         if (matches.size() != 1) {
-            m_status = _u8L("More than one edge is nearby. Rotate the view or use point selection.");
+            m_status = _u8L("Multiple edges nearby. Rotate/zoom view or switch to Two-point / Three-point selection.");
             return;
         }
         edge = matches.front().edge;
@@ -720,7 +931,7 @@ bool GLGizmoEdgeFinish::on_mouse(const wxMouseEvent &event)
         }
     }
     if (event.Moving()) {
-        const auto found = pick(pos);
+        const auto found = pick(pos).picks;
         std::optional<size_t> hover;
         if (!found.empty() && (found.size() == 1 || found[1].pixels - found.front().pixels >= 2. * m_imgui->get_style_scaling()))
             hover = found.front().edge;
@@ -904,7 +1115,9 @@ void GLGizmoEdgeFinish::on_render_input_window(float x, float y, float bottom_li
             if (m_hover_edge) {
                 const auto &rim = m_analysis->edges[*m_hover_edge];
                 const double diameter = 2. * (m_analysis->mesh.vertices[rim.corners.front()] - rim.center).norm();
-                ImGui::Text(rim.outer_rim ? _u8L("Outer rim Ø %.3f mm").c_str() : _u8L("Hole rim Ø %.3f mm").c_str(), diameter);
+                const std::string prov_tag = edge_is_step_analytical(*m_analysis, rim) ? _u8L("STEP analytical") : _u8L("Mesh fit");
+                ImGui::Text(rim.outer_rim ? _u8L("Outer rim Ø %.3f mm [%s, %d segs]").c_str() : _u8L("Hole rim Ø %.3f mm [%s, %d segs]").c_str(),
+                    diameter, prov_tag.c_str(), int(rim.corners.size()));
             } else
                 ImGuiPureWrap::text(_u8L("Click a circular edge to select the entire rim."));
         } else if (m_mode != PickMode::Direct)
@@ -951,6 +1164,24 @@ void GLGizmoEdgeFinish::on_render_input_window(float x, float y, float bottom_li
             }
         }
         ImGui::Text(_u8L("Selected edges: %d").c_str(), int(m_selected.size()));
+        if (!m_selected.empty()) {
+            bool all_step = m_analysis->step_topology != nullptr;
+            size_t min_rim_segs = 0;
+            for (size_t id : m_selected) {
+                if (id >= m_analysis->edges.size())
+                    continue;
+                const auto &ed = m_analysis->edges[id];
+                if (!edge_is_step_analytical(*m_analysis, ed))
+                    all_step = false;
+                if (ed.kind == EF::Kind::Rim && !ed.corners.empty())
+                    min_rim_segs = (min_rim_segs == 0) ? ed.corners.size() : std::min(min_rim_segs, ed.corners.size());
+            }
+            const std::string prov_tag = all_step ? _u8L("STEP analytical") : _u8L("Mesh fit");
+            if (min_rim_segs > 0)
+                ImGui::Text(_u8L("Geometry source: [%s] (%d segs)").c_str(), prov_tag.c_str(), int(min_rim_segs));
+            else
+                ImGui::Text(_u8L("Geometry source: [%s]").c_str(), prov_tag.c_str());
+        }
         if (!m_selected.empty() || !m_anchors.empty()) {
             ImGui::SameLine();
             if (ImGuiPureWrap::button(_u8L("Clear"))) {

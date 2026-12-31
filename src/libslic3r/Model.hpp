@@ -28,6 +28,8 @@
 #include "ViewTransparency.hpp"
 #include "PinnedMeasurement.hpp"
 #include "StepTopology.hpp"
+#include "EngineeringDatum.hpp"
+#include "HoleTable.hpp"
 #include "MeshEditRecipe.hpp"
 #include "Feature/FullSpectrum/VirtualExtruder.hpp"
 
@@ -841,6 +843,8 @@ public:
     void                set_step_topology(std::shared_ptr<StepTopology> topo) { m_step_topology = std::move(topo); }
 
     MeshEditRecipe::VolumeRecipe edit_recipe;
+    EngineeringDatum::VolumeDatum engineering_datum;
+    HoleTable::VolumeHoleMap      hole_map;
     // Configuration parameters specific to an object model geometry or a modifier volume, 
     // overriding the global Slic3r settings and the ModelObject settings.
     ModelConfigObject	config;
@@ -1035,7 +1039,8 @@ private:
         config(other.config), m_type(other.m_type), object(object), m_transformation(other.m_transformation),
         supported_facets(other.supported_facets), seam_facets(other.seam_facets), mm_segmentation_facets(other.mm_segmentation_facets),
         fuzzy_skin_facets(other.fuzzy_skin_facets), cut_info(other.cut_info), text_configuration(other.text_configuration), emboss_shape(other.emboss_shape),
-        m_step_topology(other.m_step_topology), edit_recipe(other.edit_recipe)
+        m_step_topology(other.m_step_topology), edit_recipe(other.edit_recipe),
+        engineering_datum(other.engineering_datum), hole_map(other.hole_map)
     {
 		assert(this->id().valid()); 
         assert(this->config.id().valid()); 
@@ -1058,7 +1063,8 @@ private:
     // Providing a new mesh, therefore this volume will get a new unique ID assigned.
     ModelVolume(ModelObject *object, const ModelVolume &other, TriangleMesh &&mesh) :
         name(other.name), source(other.source), config(other.config), object(object), m_mesh(new TriangleMesh(std::move(mesh))), m_type(other.m_type), m_transformation(other.m_transformation),
-        cut_info(other.cut_info), text_configuration(other.text_configuration), emboss_shape(other.emboss_shape)
+        cut_info(other.cut_info), text_configuration(other.text_configuration), emboss_shape(other.emboss_shape),
+        engineering_datum(other.engineering_datum), hole_map(other.hole_map)
     {
 		assert(this->id().valid()); 
         assert(this->config.id().valid()); 
@@ -1130,6 +1136,7 @@ private:
             m_step_topology.reset();
         }
         ar(edit_recipe);
+        ar(engineering_datum, hole_map);
 	}
 	template<class Archive> void save(Archive &ar) const {
 		bool has_convex_hull = m_convex_hull.get() != nullptr;
@@ -1148,6 +1155,7 @@ private:
         if (has_step_topo)
             ar(*m_step_topology);
         ar(edit_recipe);
+        ar(engineering_datum, hole_map);
 	}
 };
 

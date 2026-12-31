@@ -25,6 +25,7 @@
 #include "slic3r/GUI/Gizmos/GLGizmoCut.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoEdgeFinish.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoFaceEdit.hpp"
+#include "slic3r/GUI/Gizmos/GLGizmoHoleManager.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoTransparency.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoHollow.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoSeam.hpp"
@@ -92,7 +93,7 @@ std::vector<size_t> GLGizmosManager::get_selectable_idxs() const
             out.erase(edge_finish);
             out.insert(out.begin() + section_idx + 1, size_t(EdgeFinish));
         }
-        for (EType tool : { HoleEdit, FaceEdit }) {
+        for (EType tool : { HoleManager, HoleEdit, FaceEdit }) {
             const auto item = std::find(out.begin(), out.end(), size_t(tool));
             if (item == out.end())
                 continue;
@@ -166,6 +167,7 @@ bool GLGizmosManager::init()
     m_gizmos.emplace_back(new GLGizmoTransparency(m_parent));
     m_gizmos.emplace_back(new GLGizmoFaceEdit(m_parent));
     m_gizmos.emplace_back(new GLGizmoFaceEdit(m_parent, true));
+    m_gizmos.emplace_back(new GLGizmoHoleManager(m_parent));
 
     m_common_gizmos_data.reset(new CommonGizmosDataPool(&m_parent));
 

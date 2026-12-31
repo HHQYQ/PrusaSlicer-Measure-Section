@@ -66,6 +66,13 @@ if (WIN32)
 endif ()
 add_test(NAME pinned_measurement_tests COMMAND pinned_measurement_tests)
 
+add_executable(hole_manager_datum_tests libslic3r/test_hole_manager_datum.cpp)
+target_link_libraries(hole_manager_datum_tests PRIVATE libslic3r)
+if (WIN32)
+    prusaslicer_copy_dlls(hole_manager_datum_tests)
+endif ()
+add_test(NAME hole_manager_datum_tests COMMAND hole_manager_datum_tests)
+
 # OpenCASCADE-based STEP & recipe replay tests (mesh_edit_recipe_tests synthesizes its own STEP fixtures;
 # only step0_gate_tests requires the external local review evidence directory).
 set(STEP0_VALIDATION_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../PrusaSlicer-validation" CACHE PATH "Step 0 validation directory")

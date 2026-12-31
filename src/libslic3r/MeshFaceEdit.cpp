@@ -1,6 +1,7 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
 #include "MeshFaceEdit.hpp"
 #include "ChamferOffsetLimits.hpp"
+#include "GeometryRecognition.hpp"
 #include "StepTopology.hpp"
 #include "AABBTreeIndirect.hpp"
 #include "Point.hpp"
@@ -227,44 +228,35 @@ std::optional<Ring> fit_circle_on_corners(const std::vector<int> &corners, const
     const Vec3 x_axis = u.normalized();
     const Vec3 y_axis = plane_n.cross(x_axis).normalized();
 
+    std::vector<Vec3> pts;
+    pts.reserve(corners.size());
     std::vector<Eigen::Vector2d> xy;
     xy.reserve(corners.size());
-    Eigen::Vector2d mean = Eigen::Vector2d::Zero();
     double z_mean = 0.;
     std::vector<double> zs;
     zs.reserve(corners.size());
     for (int id : corners) {
+        pts.push_back(verts[id]);
         const Vec3 d = verts[id] - a0;
         const double z = d.dot(plane_n);
         zs.push_back(z);
         z_mean += z;
         xy.emplace_back(d.dot(x_axis), d.dot(y_axis));
-        mean += xy.back();
     }
     z_mean /= double(corners.size());
-    mean /= double(corners.size());
     for (double z : zs)
         if (std::abs(z - z_mean) > 4. * tol)
             return std::nullopt;
 
-    Eigen::Matrix2d fit = Eigen::Matrix2d::Zero();
-    Eigen::Vector2d rhs = Eigen::Vector2d::Zero();
-    for (const auto &p : xy) {
-        const Eigen::Vector2d q = p - mean;
-        fit += q * q.transpose();
-        rhs += q.squaredNorm() * q;
-    }
-    const double trace = fit.trace();
-    if (!std::isfinite(trace) || trace <= 0. || fit.determinant() <= 1e-12 * trace * trace)
+    const auto fit = GeometryRecognition::fit_circle_pca_2d(pts, &plane_n);
+    if (!fit || !std::isfinite(fit->radius) || fit->radius <= 4. * tol)
         return std::nullopt;
 
-    const Eigen::Vector2d c2 = mean + 0.5 * (fit.inverse() * rhs);
-    double radius = 0.;
-    for (const auto &p : xy)
-        radius += (p - c2).norm();
-    radius /= double(xy.size());
-    if (!std::isfinite(radius) || radius <= 4. * tol)
-        return std::nullopt;
+    const double radius = fit->radius;
+    const Vec3 center = a0 + z_mean * plane_n +
+        (fit->center - a0).dot(x_axis) * x_axis +
+        (fit->center - a0).dot(y_axis) * y_axis;
+    const Eigen::Vector2d c2((center - a0).dot(x_axis), (center - a0).dot(y_axis));
 
     double area2 = 0.;
     for (size_t i = 0; i < xy.size(); ++i) {
@@ -276,7 +268,6 @@ std::optional<Ring> fit_circle_on_corners(const std::vector<int> &corners, const
         return std::nullopt;
     const double sign = area2 > 0. ? 1. : -1.;
 
-    const Vec3 center = a0 + z_mean * plane_n + c2.x() * x_axis + c2.y() * y_axis;
     const double allowed = std::max(4. * tol, rel_radial_tol * radius);
     double angle_sum = 0.;
     for (size_t i = 0; i < corners.size(); ++i) {
@@ -327,6 +318,38 @@ bool strict_wall(const MeshEdgeFinish::Analysis &a, int f, const Vec3 &center, c
     return true;
 }
 
+bool is_conical_apex_face(const MeshEdgeFinish::Analysis &a, int f, const Vec3 &center, const Vec3 &axis)
+{
+    const Vec3 &n = a.patch_normals[a.face_patch[f]];
+    const double n_ax = n.dot(axis);
+    if (std::abs(n_ax) >= parallel || std::abs(n_ax) <= 1e-3)
+        return false;
+    const Vec3 across = n - n_ax * axis;
+    const double across_norm = across.norm();
+    if (across_norm < 1e-3)
+        return false;
+    int apex_count = 0;
+    double h_apex = 0., h_off = 0.;
+    for (int vid : a.mesh.indices[f]) {
+        const Vec3 &p = a.mesh.vertices[vid];
+        const double h = (p - center).dot(axis);
+        const Vec3 r = radial(p, center, axis);
+        const double rn = r.norm();
+        if (rn <= 4. * a.tolerance) {
+            ++apex_count;
+            h_apex = h;
+        } else {
+            if (across.dot(r) > -.8 * across_norm * rn)
+                return false;
+            h_off += h;
+        }
+    }
+    if (apex_count != 1)
+        return false;
+    h_off *= 0.5;
+    return n_ax * (h_off - h_apex) > 0. && std::abs(h_off - h_apex) > 4. * a.tolerance;
+}
+
 bool is_axial_sliver_shape(const MeshEdgeFinish::Analysis &a, int f, const Vec3 &center, const Vec3 &axis)
 {
     const auto &t = a.mesh.indices[f];
@@ -351,11 +374,67 @@ bool is_axial_sliver_shape(const MeshEdgeFinish::Analysis &a, int f, const Vec3 
     return (p1 - p0).cross(p2 - p0).norm() <= 4. * a.tolerance * max_e;
 }
 
+bool is_horiz_seam_sliver_shape(const MeshEdgeFinish::Analysis &a, int f, const Vec3 &center, const Vec3 &axis)
+{
+    const auto &t = a.mesh.indices[f];
+    const Vec3 &p0 = a.mesh.vertices[t[0]];
+    const Vec3 &p1 = a.mesh.vertices[t[1]];
+    const Vec3 &p2 = a.mesh.vertices[t[2]];
+    const double h0 = (p0 - center).dot(axis);
+    const double h1 = (p1 - center).dot(axis);
+    const double h2 = (p2 - center).dot(axis);
+    if (std::max({h0, h1, h2}) - std::min({h0, h1, h2}) > 4. * a.tolerance)
+        return false;
+    const double r0 = radial(p0, center, axis).norm();
+    const double r1 = radial(p1, center, axis).norm();
+    const double r2 = radial(p2, center, axis).norm();
+    const double r_min = std::min({r0, r1, r2});
+    const double r_max = std::max({r0, r1, r2});
+    if (r_min <= a.tolerance)
+        return false;
+    const double ring_tol = std::max(4. * a.tolerance, 0.003 * r_max);
+    if (r_max - r_min > ring_tol)
+        return false;
+    const double max_e = std::max({(p1 - p0).norm(), (p2 - p1).norm(), (p0 - p2).norm()});
+    return max_e <= 1e-12 || (p1 - p0).cross(p2 - p0).norm() <= ring_tol * max_e;
+}
+
+// CGAL boolean chamfering/filleting or CAD tessellation can emit zero-height chord
+// micro-triangles trapped strictly inside a circular wall seam (e.g., cylinder/fillet
+// tangent rings). Accept them only when every external neighbor is a valid wall face.
+bool is_horiz_seam_sliver(const MeshEdgeFinish::Analysis &a, int f, const Vec3 &center, const Vec3 &axis)
+{
+    if (!is_horiz_seam_sliver_shape(a, f, center, axis))
+        return false;
+    std::array<int, 8> visited{};
+    int vcount = 0;
+    visited[vcount++] = f;
+    int wall_hits = 0;
+    for (int qi = 0; qi < vcount; ++qi) {
+        const int cur = visited[qi];
+        for (int slot = 0; slot < 3; ++slot) {
+            const int nb = a.face_neighbors[cur][slot];
+            if (std::find(visited.begin(), visited.begin() + vcount, nb) != visited.begin() + vcount)
+                continue;
+            if (strict_wall(a, nb, center, axis) || is_axial_sliver_shape(a, nb, center, axis)) {
+                ++wall_hits;
+            } else if (vcount < int(visited.size()) && is_horiz_seam_sliver_shape(a, nb, center, axis)) {
+                visited[vcount++] = nb;
+            } else {
+                return false;
+            }
+        }
+    }
+    return wall_hits >= 2;
+}
+
 // CGAL boolean chamfering can emit razor-thin float-quantized needle triangles (short edge ~ 1 ULP)
 // spanning between two valid wall/bevel triangles; accept them iff their long edges connect to strict wall faces.
 bool wall(const MeshEdgeFinish::Analysis &a, int f, const Vec3 &center, const Vec3 &axis)
 {
     if (strict_wall(a, f, center, axis))
+        return true;
+    if (is_horiz_seam_sliver(a, f, center, axis))
         return true;
     if (!is_axial_sliver_shape(a, f, center, axis))
         return false;
@@ -495,9 +574,9 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
                     cap[patch] = internal_cap(data, patch, ring.center, axis);
                     tested_caps.push_back(patch);
                 }
-                add = cap[patch] > 0;
+                add = cap[patch] > 0 || is_horiz_seam_sliver(a, f, ring.center, axis);
             } else {
-                add = wall(a, f, ring.center, axis);
+                add = wall(a, f, ring.center, axis) || is_conical_apex_face(a, f, ring.center, axis);
             }
             if (add) {
                 included[f] = true;
@@ -509,11 +588,13 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
         return {};
 
     std::set<int> openings, planar;
-    std::vector<int> wall_faces;
+    std::vector<int> wall_faces, apex_faces;
     for (int f : faces) {
         const int patch = a.face_patch[f];
         if (cap[patch] > 0)
             planar.insert(patch);
+        else if (is_conical_apex_face(a, f, ring.center, axis))
+            apex_faces.push_back(f);
         else
             wall_faces.push_back(f);
         for (int neighbor : a.face_neighbors[f])
@@ -579,53 +660,47 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
             return {};
         }
     }
-    if ((openings.size() == 2 && !blind_caps.empty()) ||
-        (openings.size() == 1 && blind_caps.size() != 1))
+    if ((openings.size() == 2 && (!blind_caps.empty() || !apex_faces.empty())) ||
+        (openings.size() == 1 && (blind_caps.size() + (apex_faces.empty() ? 0 : 1) != 1)))
         return {};
 
     // Partition wall_faces into axial revolution bands across horizontal slope creases.
     std::unordered_map<int, size_t> wall_index;
     wall_index.reserve(wall_faces.size());
     std::vector<char> wall_sliver(wall_faces.size(), false);
+    std::vector<char> wall_horiz_sliver(wall_faces.size(), false);
     for (size_t i = 0; i < wall_faces.size(); ++i) {
         wall_index.emplace(wall_faces[i], i);
         wall_sliver[i] = is_axial_sliver_shape(a, wall_faces[i], ring.center, axis);
+        const auto &t = a.mesh.indices[wall_faces[i]];
+        const double h0 = (a.mesh.vertices[t[0]] - ring.center).dot(axis);
+        const double h1 = (a.mesh.vertices[t[1]] - ring.center).dot(axis);
+        const double h2 = (a.mesh.vertices[t[2]] - ring.center).dot(axis);
+        wall_horiz_sliver[i] = (std::max({h0, h1, h2}) - std::min({h0, h1, h2}) <= 4. * a.tolerance);
     }
 
     auto can_merge_band_edge = [&](size_t i1, size_t i2, int u, int v) -> bool {
+        if (wall_horiz_sliver[i1] || wall_horiz_sliver[i2])
+            return false;
         const Vec3 &pu = a.mesh.vertices[u];
         const Vec3 &pv = a.mesh.vertices[v];
         if (wall_sliver[i1] || wall_sliver[i2])
             return (pv - pu).norm() > 4. * a.tolerance;
 
-        const double hu = (pu - ring.center).dot(axis);
-        const double hv = (pv - ring.center).dot(axis);
-        if (std::abs(hv - hu) > 4. * a.tolerance)
-            return true;
-
-        const auto third_vert = [&](int f) {
-            for (int id : a.mesh.indices[f])
-                if (id != u && id != v)
-                    return id;
-            return u;
-        };
-        const double h_mid = 0.5 * (hu + hv);
-        const double hw1 = (a.mesh.vertices[third_vert(wall_faces[i1])] - ring.center).dot(axis);
-        const double hw2 = (a.mesh.vertices[third_vert(wall_faces[i2])] - ring.center).dot(axis);
-        if ((hw1 - h_mid) * (hw2 - h_mid) < 0.) {
-            const Vec3 &n1 = a.patch_normals[a.face_patch[wall_faces[i1]]];
-            const Vec3 &n2 = a.patch_normals[a.face_patch[wall_faces[i2]]];
-            if (n1.dot(n2) < 0.996)
-                return false;
-        }
-        return true;
+        // Every face on a single coaxial revolution band shares the same axial slope
+        // angle (atan2(n·axis, |n×axis|)), independent of azimuth and seam waviness.
+        const Vec3 &n1 = a.patch_normals[a.face_patch[wall_faces[i1]]];
+        const Vec3 &n2 = a.patch_normals[a.face_patch[wall_faces[i2]]];
+        const double z1 = n1.dot(axis), z2 = n2.dot(axis);
+        const double r1 = n1.cross(axis).norm(), r2 = n2.cross(axis).norm();
+        return std::abs(z1 * r2 - z2 * r1) <= 0.005;
     };
 
     std::vector<int> band_of_wall(wall_faces.size(), -1);
     std::vector<std::vector<int>> raw_bands;
     std::vector<size_t> bfs;
     for (size_t seed_i = 0; seed_i < wall_faces.size(); ++seed_i) {
-        if (band_of_wall[seed_i] != -1)
+        if (band_of_wall[seed_i] != -1 || wall_horiz_sliver[seed_i])
             continue;
         const int band_id = int(raw_bands.size());
         auto &bfaces = raw_bands.emplace_back();
@@ -648,8 +723,88 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
             }
         }
     }
-    if (raw_bands.empty())
+    // Absorb zero-height seam chord slivers (e.g. CAD tangent-seam micro-triangles) into
+    // the adjacent revolution band sharing the most edges (tie-break by shared edge length).
+    for (int pass = 0; pass < 4; ++pass) {
+        bool progressed = false;
+        for (size_t i = 0; i < wall_faces.size(); ++i) {
+            if (band_of_wall[i] != -1)
+                continue;
+            const int f = wall_faces[i];
+            const auto &t = a.mesh.indices[f];
+            std::array<int, 3> nb_band{-1, -1, -1};
+            std::array<double, 3> nb_len{0., 0., 0.};
+            for (int slot = 0; slot < 3; ++slot) {
+                const int nb = a.face_neighbors[f][slot];
+                const auto it = wall_index.find(nb);
+                if (it != wall_index.end() && band_of_wall[it->second] >= 0) {
+                    nb_band[slot] = band_of_wall[it->second];
+                    nb_len[slot] = (a.mesh.vertices[t[(slot + 1) % 3]] - a.mesh.vertices[t[slot]]).norm();
+                }
+            }
+            int best_b = -1;
+            int best_cnt = 0;
+            double best_len = -1.;
+            for (int slot = 0; slot < 3; ++slot) {
+                const int cand = nb_band[slot];
+                if (cand < 0)
+                    continue;
+                int cnt = 0;
+                double sum_len = 0.;
+                for (int k = 0; k < 3; ++k) {
+                    if (nb_band[k] == cand) {
+                        ++cnt;
+                        sum_len += nb_len[k];
+                    }
+                }
+                if (cnt > best_cnt || (cnt == best_cnt && sum_len > best_len)) {
+                    best_b = cand;
+                    best_cnt = cnt;
+                    best_len = sum_len;
+                }
+            }
+            if (best_b >= 0) {
+                band_of_wall[i] = best_b;
+                raw_bands[size_t(best_b)].push_back(f);
+                progressed = true;
+            }
+        }
+        if (!progressed)
+            break;
+    }
+    if (raw_bands.empty() || std::any_of(band_of_wall.begin(), band_of_wall.end(), [](int b) { return b < 0; }))
         return {};
+
+    auto coaxial_band_loop = [&](const std::vector<BoundaryEdge> &loop, double &h_mean, double &h_spread) -> std::optional<Ring> {
+        if (loop.size() < 8)
+            return std::nullopt;
+        double h_sum = 0.;
+        double h_min = std::numeric_limits<double>::infinity();
+        double h_max = -std::numeric_limits<double>::infinity();
+        for (const auto &e : loop) {
+            const double h = (a.mesh.vertices[e.from] - ring.center).dot(axis);
+            h_sum += h;
+            h_min = std::min(h_min, h);
+            h_max = std::max(h_max, h);
+        }
+        h_mean = h_sum / double(loop.size());
+        h_spread = std::max(h_max - h_mean, h_mean - h_min);
+
+        std::vector<Vec3> proj_verts;
+        proj_verts.reserve(loop.size());
+        std::vector<BoundaryEdge> local_loop;
+        local_loop.reserve(loop.size());
+        for (size_t i = 0; i < loop.size(); ++i) {
+            const Vec3 &p = a.mesh.vertices[loop[i].from];
+            const double dh = (p - ring.center).dot(axis) - h_mean;
+            proj_verts.push_back(p - dh * axis);
+            local_loop.push_back({int(i), int((i + 1) % loop.size()), loop[i].outside});
+        }
+        auto fitted = circle(local_loop, proj_verts, a.tolerance);
+        if (fitted && radial(fitted->center, ring.center, axis).norm() <= std::max(4. * a.tolerance, .002 * fitted->radius))
+            return fitted;
+        return std::nullopt;
+    };
 
     struct WallBand {
         std::vector<int> faces;
@@ -657,6 +812,7 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
         Ring ring_hi;
         double h_lo = 0.;
         double h_hi = 0.;
+        double seam_tol = 0.;
         size_t stage_lo = 0;
         size_t stage_hi = 0;
     };
@@ -678,35 +834,35 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
         const Loops bloops = ordered_loops(bedges, next_table);
         if (bloops.size() != 2)
             return {};
-        const auto r0 = coaxial(bloops[0], a, ring.center, axis);
-        const auto r1 = coaxial(bloops[1], a, ring.center, axis);
+        double h0 = 0., h1 = 0., sp0 = 0., sp1 = 0.;
+        const auto r0 = coaxial_band_loop(bloops[0], h0, sp0);
+        const auto r1 = coaxial_band_loop(bloops[1], h1, sp1);
         if (!r0 || !r1)
             return {};
 
-        double h0 = (r0->center - ring.center).dot(axis);
-        double h1 = (r1->center - ring.center).dot(axis);
-        for (const auto &e : bloops[0])
-            if (std::abs((a.mesh.vertices[e.from] - ring.center).dot(axis) - h0) > 4. * a.tolerance)
-                return {};
-        for (const auto &e : bloops[1])
-            if (std::abs((a.mesh.vertices[e.from] - ring.center).dot(axis) - h1) > 4. * a.tolerance)
-                return {};
-
         WallBand wb;
         wb.faces = std::move(raw_bands[b]);
+        double sp_lo = 0., sp_hi = 0.;
         if (h0 <= h1) {
             wb.ring_lo = *r0;
             wb.ring_hi = *r1;
             wb.h_lo = h0;
             wb.h_hi = h1;
+            sp_lo = sp0;
+            sp_hi = sp1;
         } else {
             wb.ring_lo = *r1;
             wb.ring_hi = *r0;
             wb.h_lo = h1;
             wb.h_hi = h0;
+            sp_lo = sp1;
+            sp_hi = sp0;
         }
         const double dh = wb.h_hi - wb.h_lo;
         if (dh <= 4. * a.tolerance)
+            return {};
+        wb.seam_tol = std::max(4. * a.tolerance, std::min(0.01, 0.15 * dh));
+        if (sp_lo > wb.seam_tol || sp_hi > wb.seam_tol)
             return {};
 
         const double r_lo = wb.ring_lo.radius;
@@ -718,14 +874,14 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
         const double m1 = (r_hi * c_hi - r_lo * c_lo) / dh;
         const double m2 = (r_hi * c_hi - r_lo) / dh;
         const double m3 = (r_hi - r_lo * c_lo) / dh;
-        const double slope_pad = 0.04 + 8. * a.tolerance / dh;
+        const double slope_pad = 0.04 + (8. * a.tolerance + 2. * (sp_lo + sp_hi) * std::abs(m0)) / dh;
         const double s_min = std::min({m0, m1, m2, m3}) - slope_pad;
         const double s_max = std::max({m0, m1, m2, m3}) + slope_pad;
         const double cone_tol = std::max(4. * a.tolerance, .003 * std::max(r_lo, r_hi));
 
         for (int f : wb.faces) {
             const size_t wi = wall_index.at(f);
-            if (!wall_sliver[wi]) {
+            if (!wall_sliver[wi] && !wall_horiz_sliver[wi]) {
                 const Vec3 &nf = a.patch_normals[a.face_patch[f]];
                 const double n_ax = nf.dot(axis);
                 const double n_rad = (nf - n_ax * axis).norm();
@@ -738,7 +894,7 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
             for (int vid : a.mesh.indices[f]) {
                 const Vec3 &p = a.mesh.vertices[vid];
                 const double hv = (p - ring.center).dot(axis);
-                if (hv < wb.h_lo - 4. * a.tolerance || hv > wb.h_hi + 4. * a.tolerance)
+                if (hv < wb.h_lo - wb.seam_tol || hv > wb.h_hi + wb.seam_tol)
                     return {};
                 const double tv = std::clamp((hv - wb.h_lo) / dh, 0., 1.);
                 const double r_ref = (1. - tv) * r_lo + tv * r_hi;
@@ -757,13 +913,14 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
     // Verify axial chain connectivity across consecutive wall bands, shoulders, openings, and blind caps.
     std::vector<int> shoulder_before_band(bands.size(), -1);
     for (size_t b = 1; b < bands.size(); ++b) {
-        if (std::abs(bands[b].h_lo - bands[b - 1].h_hi) > 4. * a.tolerance)
+        const double join_tol = std::max(bands[b].seam_tol, bands[b - 1].seam_tol);
+        if (std::abs(bands[b].h_lo - bands[b - 1].h_hi) > join_tol)
             return {};
         const double r_prev = bands[b - 1].ring_hi.radius;
         const double r_curr = bands[b].ring_lo.radius;
         int sh_idx = -1;
         for (size_t s = 0; s < shoulders.size(); ++s) {
-            if (shoulders[s].matched || std::abs(shoulders[s].h - bands[b].h_lo) > 4. * a.tolerance)
+            if (shoulders[s].matched || std::abs(shoulders[s].h - bands[b].h_lo) > join_tol)
                 continue;
             const double tol_a = std::max(4. * a.tolerance, .003 * std::max(r_prev, r_curr));
             if ((std::abs(shoulders[s].r_a - r_prev) <= tol_a && std::abs(shoulders[s].r_b - r_curr) <= tol_a) ||
@@ -780,20 +937,130 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
     if (std::any_of(shoulders.begin(), shoulders.end(), [](const ShoulderSpec &s) { return !s.matched; }))
         return {};
 
-    bool cap_at_lo = false, cap_at_hi = false;
+    struct ConicalCapSpec {
+        Ring base_ring;
+        double h_base = 0.;
+        double h_apex = 0.;
+        double seam_tol = 0.;
+        uint16_t gon = 0;
+        std::vector<int> apex_verts;
+    };
+    std::optional<ConicalCapSpec> conical_cap;
+    if (!apex_faces.empty()) {
+        std::unordered_set<int> apex_set(apex_faces.begin(), apex_faces.end());
+        std::vector<BoundaryEdge> abedges;
+        for (int f : apex_faces) {
+            const auto &t = a.mesh.indices[f];
+            for (int slot = 0; slot < 3; ++slot) {
+                const int nb = a.face_neighbors[f][slot];
+                if (!apex_set.count(nb))
+                    abedges.push_back({t[slot], t[(slot + 1) % 3], nb});
+            }
+        }
+        const Loops aloops = ordered_loops(abedges, next_table);
+        if (aloops.size() != 1)
+            return {};
+        double h_base = 0., sp_base = 0.;
+        const auto br = coaxial_band_loop(aloops[0], h_base, sp_base);
+        if (!br)
+            return {};
+
+        double h_apex_sum = 0.;
+        size_t apex_cnt = 0;
+        std::vector<int> apex_verts;
+        for (int f : apex_faces) {
+            for (int vid : a.mesh.indices[f]) {
+                const Vec3 &p = a.mesh.vertices[vid];
+                if (radial(p, ring.center, axis).norm() <= 4. * a.tolerance) {
+                    h_apex_sum += (p - ring.center).dot(axis);
+                    ++apex_cnt;
+                    apex_verts.push_back(vid);
+                }
+            }
+        }
+        if (apex_cnt == 0)
+            return {};
+        std::sort(apex_verts.begin(), apex_verts.end());
+        apex_verts.erase(std::unique(apex_verts.begin(), apex_verts.end()), apex_verts.end());
+        const double h_apex = h_apex_sum / double(apex_cnt);
+        const double dh = std::abs(h_base - h_apex);
+        if (dh <= 4. * a.tolerance)
+            return {};
+        const double cap_seam_tol = std::max(4. * a.tolerance, std::min(0.01, 0.15 * dh));
+        if (sp_base > cap_seam_tol)
+            return {};
+        for (int vid : apex_verts)
+            if (std::abs((a.mesh.vertices[vid] - ring.center).dot(axis) - h_apex) > 4. * a.tolerance)
+                return {};
+
+        const double r_base = br->radius;
+        const double c_base = std::cos(PI / double(std::max<uint16_t>(8, br->gon_sides)));
+        const double m0 = (h_base > h_apex) ? (r_base / dh) : (-r_base / dh);
+        const double m1 = m0 * c_base;
+        const double slope_pad = 0.04 + (8. * a.tolerance + 2. * sp_base * std::abs(m0)) / dh;
+        const double s_min = std::min(m0, m1) - slope_pad;
+        const double s_max = std::max(m0, m1) + slope_pad;
+        const double cone_tol = std::max(4. * a.tolerance, .003 * r_base);
+        const double h_min_cap = std::min(h_base, h_apex);
+        const double h_max_cap = std::max(h_base, h_apex);
+
+        for (int f : apex_faces) {
+            const Vec3 &nf = a.patch_normals[a.face_patch[f]];
+            const double n_ax = nf.dot(axis);
+            const double n_rad = (nf - n_ax * axis).norm();
+            if (n_rad < 1e-3)
+                return {};
+            const double slope = n_ax / n_rad;
+            if (slope < s_min || slope > s_max)
+                return {};
+            for (int vid : a.mesh.indices[f]) {
+                const Vec3 &p = a.mesh.vertices[vid];
+                const double hv = (p - ring.center).dot(axis);
+                if (hv < h_min_cap - cap_seam_tol || hv > h_max_cap + cap_seam_tol)
+                    return {};
+                const double tv = std::clamp(std::abs(hv - h_apex) / dh, 0., 1.);
+                const double r_ref = tv * r_base;
+                const double rv = radial(p, ring.center, axis).norm();
+                if (rv < r_ref * c_base - cone_tol || rv > r_ref + cone_tol)
+                    return {};
+            }
+        }
+        conical_cap = ConicalCapSpec{*br, h_base, h_apex, cap_seam_tol, br->gon_sides, std::move(apex_verts)};
+    }
+
+    bool flat_cap_at_lo = false, flat_cap_at_hi = false;
+    bool conical_at_lo = false, conical_at_hi = false;
     if (!blind_caps.empty()) {
         const auto &bc = blind_caps.front();
         const double r_tol_lo = std::max(4. * a.tolerance, .003 * bands.front().ring_lo.radius);
         const double r_tol_hi = std::max(4. * a.tolerance, .003 * bands.back().ring_hi.radius);
-        if (std::abs(bc.h - bands.front().h_lo) <= 4. * a.tolerance &&
+        if (std::abs(bc.h - bands.front().h_lo) <= bands.front().seam_tol &&
             std::abs(bc.r - bands.front().ring_lo.radius) <= r_tol_lo)
-            cap_at_lo = true;
-        else if (std::abs(bc.h - bands.back().h_hi) <= 4. * a.tolerance &&
+            flat_cap_at_lo = true;
+        else if (std::abs(bc.h - bands.back().h_hi) <= bands.back().seam_tol &&
                  std::abs(bc.r - bands.back().ring_hi.radius) <= r_tol_hi)
-            cap_at_hi = true;
+            flat_cap_at_hi = true;
         else
             return {};
     }
+    if (conical_cap) {
+        const double tol_lo = std::max(bands.front().seam_tol, conical_cap->seam_tol);
+        const double tol_hi = std::max(bands.back().seam_tol, conical_cap->seam_tol);
+        const double r_tol_lo = std::max(4. * a.tolerance, .003 * bands.front().ring_lo.radius);
+        const double r_tol_hi = std::max(4. * a.tolerance, .003 * bands.back().ring_hi.radius);
+        if (conical_cap->h_apex < conical_cap->h_base &&
+            std::abs(conical_cap->h_base - bands.front().h_lo) <= tol_lo &&
+            std::abs(conical_cap->base_ring.radius - bands.front().ring_lo.radius) <= r_tol_lo)
+            conical_at_lo = true;
+        else if (conical_cap->h_apex > conical_cap->h_base &&
+                 std::abs(conical_cap->h_base - bands.back().h_hi) <= tol_hi &&
+                 std::abs(conical_cap->base_ring.radius - bands.back().ring_hi.radius) <= r_tol_hi)
+            conical_at_hi = true;
+        else
+            return {};
+    }
+    const bool cap_at_lo = flat_cap_at_lo || conical_at_lo;
+    const bool cap_at_hi = flat_cap_at_hi || conical_at_hi;
     bool open_at_lo = false, open_at_hi = false;
     for (const auto &[op_patch, op_ring] : opening_rings) {
         const double ho = (op_ring.center - ring.center).dot(axis);
@@ -821,13 +1088,19 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
         min_gon = std::min(min_gon, sh.min_gon);
     for (const auto &bc : blind_caps)
         min_gon = std::min(min_gon, bc.gon);
+    if (conical_cap) {
+        perp_sum += radial(conical_cap->base_ring.center, ring.center, axis);
+        ++ring_count;
+        min_gon = std::min(min_gon, conical_cap->gon);
+    }
     const Vec3 refined_center = ring.center + (ring_count > 0 ? Vec3(perp_sum / double(ring_count)) : Vec3::Zero());
 
     // Group connected constant-radius rings into diameter stages; conical frustums have distinct end stages.
     size_t num_raw_stages = 0;
     auto is_cylinder_band = [&](const WallBand &wb) {
-        return std::abs(wb.ring_hi.radius - wb.ring_lo.radius) <=
-            std::max(4. * a.tolerance, .002 * std::max(wb.ring_lo.radius, wb.ring_hi.radius));
+        const double dr = std::abs(wb.ring_hi.radius - wb.ring_lo.radius);
+        return dr <= std::max(4. * a.tolerance, std::min(.002 * std::max(wb.ring_lo.radius, wb.ring_hi.radius),
+                                                        .005 * (wb.h_hi - wb.h_lo)));
     };
     for (size_t b = 0; b < bands.size(); ++b) {
         if (b == 0 || shoulder_before_band[b] >= 0)
@@ -888,8 +1161,13 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
                     push_seg({HoleSegmentKind::PlanarShoulder, d_in, d_out, 0., 0.5 * PI});
                 }
             }
-            if (cap_at_lo)
+            if (flat_cap_at_lo)
                 push_seg({HoleSegmentKind::FlatBottomCap, 2. * raw_radius[bands.front().stage_lo], 0., 0., 0.5 * PI});
+            else if (conical_at_lo) {
+                const double d_in = 2. * raw_radius[bands.front().stage_lo];
+                const double tip_len = std::abs(bands.front().h_lo - conical_cap->h_apex);
+                push_seg({HoleSegmentKind::ConicalBevel, d_in, 0., tip_len, std::atan2(0.5 * d_in, tip_len)});
+            }
         } else {
             for (size_t b = 0; b < bands.size(); ++b) {
                 const auto &wb = bands[b];
@@ -909,8 +1187,13 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
                     push_seg({HoleSegmentKind::PlanarShoulder, d_in, d_out, 0., 0.5 * PI});
                 }
             }
-            if (cap_at_hi)
+            if (flat_cap_at_hi)
                 push_seg({HoleSegmentKind::FlatBottomCap, 2. * raw_radius[bands.back().stage_hi], 0., 0., 0.5 * PI});
+            else if (conical_at_hi) {
+                const double d_in = 2. * raw_radius[bands.back().stage_hi];
+                const double tip_len = std::abs(conical_cap->h_apex - bands.back().h_hi);
+                push_seg({HoleSegmentKind::ConicalBevel, d_in, 0., tip_len, std::atan2(0.5 * d_in, tip_len)});
+            }
         }
         return segs;
     };
@@ -992,6 +1275,11 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
         }
     }
 
+    if (conical_cap) {
+        for (int vid : conical_cap->apex_verts)
+            weight_map.try_emplace(vid, VertexRadialWeight{vid, 0, 0, 0., 0.});
+    }
+
     auto hole = std::make_shared<Hole>();
     hole->center = refined_center;
     hole->axis = oriented_axis;
@@ -1008,7 +1296,9 @@ std::shared_ptr<Hole> trace_hole(const Analysis &data, const Ring &ring, const V
     hole->profile.opening_count = uint8_t(openings.size());
     hole->profile.has_exact_cad = false;
     hole->profile.min_gon_sides = min_gon == std::numeric_limits<uint16_t>::max() ? 0 : min_gon;
-    hole->profile.total_depth = bands.back().h_hi - bands.front().h_lo;
+    const double h_lo_all = conical_at_lo ? conical_cap->h_apex : bands.front().h_lo;
+    const double h_hi_all = conical_at_hi ? conical_cap->h_apex : bands.back().h_hi;
+    hole->profile.total_depth = h_hi_all - h_lo_all;
     hole->profile.oriented_axis = oriented_axis;
     hole->profile.segments = std::move(chosen_segments);
 
@@ -1793,6 +2083,10 @@ Error change_hole(const Analysis &data, const Request &r, std::vector<Vec3> &ver
                 return Error::Boundary; // Two holes share a vertex (or duplicate target hole).
             moved_owner[w.vertex] = int(hi);
 
+            if (w.r_ref <= a.tolerance) {
+                verts[w.vertex] = a.mesh.vertices[w.vertex] + shift;
+                continue;
+            }
             const double delta_r = (1. - w.t) * stage_delta_r[w.stage_a] + w.t * stage_delta_r[w.stage_b];
             if (r.operation == Operation::Diameter && std::abs(delta_r) <= a.tolerance)
                 continue;
@@ -2433,7 +2727,7 @@ std::shared_ptr<Hole> find_hole(const Analysis &data, int face, const Cancelled 
         if (cancelled())
             return {};
         const auto &axis = a.patch_normals[rim.patch];
-        if (!wall(a, face, rim.center, axis))
+        if (!wall(a, face, rim.center, axis) && !is_conical_apex_face(a, face, rim.center, axis))
             continue;
         if (auto hole = trace_hole(data, {rim.center, rim.radius, rim.gon_sides}, axis, face, rim.wall_face, trace, cancelled))
             return hole;

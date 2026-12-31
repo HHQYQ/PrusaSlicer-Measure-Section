@@ -40,6 +40,7 @@ class GLGizmoMeasure : public GLGizmoBase
             bool is_center{ false };
             std::optional<Measure::SurfaceFeature> source;
             std::optional<Measure::SurfaceFeature> feature;
+            GeometryRecognition::GeometryProvenance provenance;
 
             bool operator == (const Item& other) const {
                 return this->is_center == other.is_center && this->source == other.source && this->feature == other.feature;
@@ -53,6 +54,7 @@ class GLGizmoMeasure : public GLGizmoBase
                 is_center = false;
                 source.reset();
                 feature.reset();
+                provenance = {};
             }
         };
 
@@ -132,6 +134,7 @@ class GLGizmoMeasure : public GLGizmoBase
     // used to keep the raycasters for point/center spheres
     std::vector<std::shared_ptr<SceneRaycasterItem>> m_selected_sphere_raycasters;
     std::optional<Measure::SurfaceFeature> m_curr_feature;
+    GeometryRecognition::GeometryProvenance m_curr_feature_provenance;
     std::optional<Vec3d> m_curr_point_on_feature_position;
     struct SceneRaycasterState
     {
@@ -198,12 +201,15 @@ class GLGizmoMeasure : public GLGizmoBase
         bool step_cylinder = false;
         bool is_fillet_arc = false;
         double local_radial_error = -1.;
+        GeometryRecognition::GeometryProvenance provenance;
         std::optional<Measure::SurfaceFeature> circle;
     };
     CircleSelection m_current_circle;
     CircleSelection m_first_circle;
     std::optional<Measure::SurfaceFeature> m_hover_circle;
+    GeometryRecognition::GeometryProvenance m_hover_circle_provenance;
     bool m_hover_circle_is_fillet{ false };
+    GeometryRecognition::PickMissReason m_circle_miss_reason{ GeometryRecognition::PickMissReason::None };
     GLModel m_circle_outline;
 
     struct PlaneReference {
@@ -218,8 +224,12 @@ class GLGizmoMeasure : public GLGizmoBase
     int m_reference_plane_index{ -1 };
 
     std::optional<Measure::ChamferMeasurement> m_hover_chamfer;
+    std::optional<GeometryRecognition::GeometryProvenance> m_hover_chamfer_provenance;
     std::optional<Measure::ChamferMeasurement> m_selected_chamfer;
+    std::optional<GeometryRecognition::GeometryProvenance> m_selected_chamfer_provenance;
     bool m_invalid_chamfer_pick{ false };
+    GeometryRecognition::PickMissReason m_chamfer_miss_reason{ GeometryRecognition::PickMissReason::None };
+    uint16_t m_miss_segments{ 0 };
     int m_chamfer_model_plane{ -1 };
     bool m_chamfer_model_conical{ false };
     size_t m_chamfer_volume_cache_idx{ 0 };
@@ -229,7 +239,9 @@ class GLGizmoMeasure : public GLGizmoBase
     GLModel m_hover_chamfer_model;
 
     std::optional<PointPick> pick_point(const Vec2d& mouse_pos, bool snap_to_vertex) const;
-    std::optional<Measure::SurfaceFeature> detected_circle(size_t face, const Vec3d& position, bool* is_fillet = nullptr) const;
+    std::optional<Measure::SurfaceFeature> detected_circle(size_t face, const Vec3d& position, bool* is_fillet = nullptr,
+        GeometryRecognition::GeometryProvenance* out_prov = nullptr) const;
+    bool check_pick_occluded(const Vec2d& mouse_pos, const Camera& camera, bool hit, size_t face, const Vec3d& pos) const;
     bool circle_hidden(const CircleSelection& selection) const;
     bool measures_circles() const;
     CircleSelection& circle_to_pick();

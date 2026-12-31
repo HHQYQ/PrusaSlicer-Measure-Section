@@ -330,14 +330,6 @@ bool read_edge_spec(TokenReader &r, EdgeTargetSpec &e) noexcept
         && e.length_or_radius >= 0.;
 }
 
-struct FailedZone {
-    uint32_t step_id      = 0;
-    Vec3d    local_center = Vec3d::Zero();
-    Vec3d    local_axis   = Vec3d::Zero();
-    double   radius       = 0.;
-    double   axial_extent = 0.;
-};
-
 bool is_in_failed_zone(const Vec3d &local_pt, const std::vector<FailedZone> &zones)
 {
     for (const FailedZone &z : zones) {
@@ -1176,7 +1168,7 @@ bool edit_parameter(Step &s, size_t stage, double value)
 
 ReplayResult replay_tree(const indexed_triangle_set &fresh_mesh, const StepTopology *fresh_step_topo,
     const Transform3d &world_pose, const std::vector<Step> &steps, const EF::Cancelled &cancelled, Step *edited,
-    std::atomic<size_t> *progress, size_t offset)
+    std::atomic<size_t> *progress, size_t offset, const ReplayZones *initial_zones)
 {
     ReplayResult out;
     out.mesh = fresh_mesh;
@@ -1185,6 +1177,10 @@ ReplayResult replay_tree(const indexed_triangle_set &fresh_mesh, const StepTopol
 
     std::vector<FailedZone> failed_zones;
     std::vector<FailedZone> suppressed_zones;
+    if (initial_zones) {
+        failed_zones     = initial_zones->failed_zones;
+        suppressed_zones = initial_zones->suppressed_zones;
+    }
     auto push_hole_failed_zone = [&](uint32_t step_id, const HoleTargetSpec &ht) {
         const double rad = hole_zone_radius(ht);
         const Vec3d ax = ht.local_axis.norm() > 1e-12 ? Vec3d(ht.local_axis.normalized()) : Vec3d::Zero();
@@ -1462,6 +1458,7 @@ ReplayResult replay_tree(const indexed_triangle_set &fresh_mesh, const StepTopol
                         out.step_topology = remap_topo_after_fe(out.step_topology, res.mesh, res);
                         out.mesh = std::move(res.mesh);
                         out.any_mesh_modified = true;
+                        out.edited_holes.insert(out.edited_holes.end(), res.edited_holes.begin(), res.edited_holes.end());
                         step_applied += actionable.size();
                     } else if (tried_batch && res.error == FE::Error::Cancelled) {
                         out.cancelled = true;
@@ -1513,6 +1510,7 @@ ReplayResult replay_tree(const indexed_triangle_set &fresh_mesh, const StepTopol
                                 out.step_topology = remap_topo_after_fe(out.step_topology, one_res.mesh, one_res);
                                 out.mesh = std::move(one_res.mesh);
                                 out.any_mesh_modified = true;
+                                out.edited_holes.insert(out.edited_holes.end(), one_res.edited_holes.begin(), one_res.edited_holes.end());
                                 ++step_applied;
                             } else if (one_res.error == FE::Error::Cancelled) {
                                 out.cancelled = true;
@@ -1541,6 +1539,7 @@ ReplayResult replay_tree(const indexed_triangle_set &fresh_mesh, const StepTopol
                         out.step_topology = remap_topo_after_fe(out.step_topology, res.mesh, res);
                         out.mesh = std::move(res.mesh);
                         out.any_mesh_modified = true;
+                        out.edited_holes.insert(out.edited_holes.end(), res.edited_holes.begin(), res.edited_holes.end());
                         step_applied += actionable.size();
                     } else if (res.error == FE::Error::Cancelled) {
                         out.cancelled = true;
@@ -1755,6 +1754,7 @@ ReplayResult replay_tree(const indexed_triangle_set &fresh_mesh, const StepTopol
                 out.step_topology = remap_topo_after_fe(out.step_topology, res.mesh, res);
                 out.mesh = std::move(res.mesh);
                 out.any_mesh_modified = true;
+                out.edited_holes.insert(out.edited_holes.end(), res.edited_holes.begin(), res.edited_holes.end());
                 rep.overall_status = TargetStatus::Applied;
                 ++out.applied_count;
             } else if (res.error == FE::Error::Cancelled) {
@@ -1895,6 +1895,8 @@ ReplayResult replay_tree(const indexed_triangle_set &fresh_mesh, const StepTopol
         out.reports.push_back(std::move(rep));
     }
 
+    out.zones.failed_zones     = std::move(failed_zones);
+    out.zones.suppressed_zones = std::move(suppressed_zones);
     return out;
 }
 

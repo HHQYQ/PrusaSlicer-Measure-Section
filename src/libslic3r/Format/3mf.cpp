@@ -98,6 +98,8 @@ static constexpr const char *PINNED_MEASUREMENTS_VOLUMES_KEY = "slic3rpe:pinned_
 static constexpr const char *SHOW_PINNED_MEASUREMENTS_KEY = "slic3rpe:show_pinned_measurements";
 static constexpr const char *STEP_TOPOLOGY_KEY = "slic3rpe:step_topology";
 static constexpr const char *EDIT_RECIPE_KEY = "slic3rpe:edit_recipe";
+static constexpr const char *ENGINEERING_DATUM_KEY = "slic3rpe:engineering_datum";
+static constexpr const char *HOLE_ID_MAP_KEY = "slic3rpe:hole_id_map";
 static constexpr const char *RECIPE_BASE_SNAPSHOT_PREFIX = "Metadata/Slic3r_PE_recipe_base_";
 static constexpr const char *SOURCE_STEP_DEFLECTIONS_KEY = "slic3rpe:source_step_deflections";
 
@@ -2951,6 +2953,16 @@ namespace Slic3r {
                         volume->edit_recipe = std::move(recipe);
                     }
                 }
+                else if (metadata.key == ENGINEERING_DATUM_KEY) {
+                    EngineeringDatum::VolumeDatum datum;
+                    if (EngineeringDatum::VolumeDatum::decode_3mf(metadata.value, datum))
+                        volume->engineering_datum = std::move(datum);
+                }
+                else if (metadata.key == HOLE_ID_MAP_KEY) {
+                    HoleTable::VolumeHoleMap hole_map;
+                    if (HoleTable::VolumeHoleMap::decode_3mf(metadata.value, hole_map))
+                        volume->hole_map = std::move(hole_map);
+                }
                 else if (boost::algorithm::starts_with(metadata.key, "slic3rpe:")) {
                     // Ignore unknown forward-compatible fork metadata keys instead of passing to PrintConfig.
                 }
@@ -4124,6 +4136,18 @@ namespace Slic3r {
                         const std::string encoded_topo = topo->encode_3mf();
                         if (!encoded_topo.empty())
                             add_metadata(stream, 3, MetadataType::volume, STEP_TOPOLOGY_KEY, encoded_topo);
+                    }
+
+                    if (volume->engineering_datum.is_custom) {
+                        const std::string encoded_datum = volume->engineering_datum.encode_3mf();
+                        if (!encoded_datum.empty())
+                            add_metadata(stream, 3, MetadataType::volume, ENGINEERING_DATUM_KEY, encoded_datum);
+                    }
+
+                    if (!volume->hole_map.empty()) {
+                        const std::string encoded_hole_map = volume->hole_map.encode_3mf();
+                        if (!encoded_hole_map.empty())
+                            add_metadata(stream, 3, MetadataType::volume, HOLE_ID_MAP_KEY, encoded_hole_map);
                     }
 
                     // stores volume's config data

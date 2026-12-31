@@ -738,6 +738,78 @@ void check_validation_cache_isolation()
     check(valid_edited_mesh(other, 2, cache.get()),
           "full cache remains intact after incremental validation");
 }
+
+void check_rim_three_point_never_bypasses_limits_and_finish()
+{
+    // 3-point / rim pick mode only resolves an existing Rim edge ID from Analysis::edges
+    // and must never bypass EF::limits() or EF::finish() safety rejections.
+    const auto input = plate(32, true); // 6 mm tall plate with R5 through bore, outer 32x32
+    const auto a = analyze(input, Eigen::Matrix3d::Identity(), never_cancel);
+    check(bool(a), "analyze plate for rim limit/finish checks");
+    const auto r_ids = rims(*a);
+    check(r_ids.size() == 2, "expected 2 rims (top and bottom)");
+    const size_t rim0 = r_ids[0];
+    const size_t rim1 = r_ids[1];
+
+    // 1. InvalidSize
+    for (double bad_sz : {0., -0.5, std::numeric_limits<double>::quiet_NaN()})
+        check(finish(*a, {rim0}, Operation::Fillet, bad_sz, 0., never_cancel).error == Error::InvalidSize,
+              "rim selection rejects InvalidSize");
+
+    // 2. TooLarge (single rim exceeding bore depth, and paired opposite rims exceeding half bore depth)
+    const Limits single_lim = limits(*a, {rim0}, Operation::Fillet);
+    check(single_lim.error == Error::None && single_lim.maximum > 5.5 && single_lim.maximum < 6.1,
+          "single rim limit bounded by bore depth");
+    check(finish(*a, {rim0}, Operation::Fillet, single_lim.maximum + 0.25, 0., never_cancel).error == Error::TooLarge,
+          "rim selection rejects TooLarge above single-rim limit");
+
+    const Limits pair_lim = limits(*a, {rim0, rim1}, Operation::Chamfer);
+    check(pair_lim.error == Error::None && pair_lim.other_edge == rim0 && pair_lim.maximum < 3.1,
+          "paired opposite rims limit bounded by half bore depth");
+    check(finish(*a, {rim0, rim1}, Operation::Chamfer, pair_lim.maximum + 0.25, 0., never_cancel).error == Error::TooLarge,
+          "paired rim selection rejects TooLarge above half-bore limit");
+
+    // 3. Adjacent (duplicate rim selection)
+    check(limits(*a, {rim0, rim0}, Operation::Chamfer).error == Error::Adjacent,
+          "duplicate rim selection rejected with Error::Adjacent");
+    check(finish(*a, {rim0, rim0}, Operation::Chamfer, 0.5, 0., never_cancel).error == Error::Adjacent,
+          "finish rejects duplicate rim selection with Error::Adjacent");
+
+    // 4. ProtectedFace / TooLarge on thin blind floor
+    const auto blind_input = plate(32, false); // floor at z=2, top at z=6 => depth = 4.0 mm
+    const auto a_blind = analyze(blind_input, Eigen::Matrix3d::Identity(), never_cancel);
+    check(bool(a_blind) && rims(*a_blind).size() == 1, "blind hole has 1 rim");
+    const size_t blind_rim = rims(*a_blind).front();
+    const Limits blind_lim = limits(*a_blind, {blind_rim}, Operation::Chamfer);
+    check(blind_lim.error == Error::None && blind_lim.maximum < 4.1,
+          "blind hole rim limit respects floor depth");
+    check(finish(*a_blind, {blind_rim}, Operation::Chamfer, 4.5, 0., never_cancel).error == Error::TooLarge,
+          "blind hole rim rejects TooLarge breaching floor");
+
+    // 5. Overlap when rim cut collides with adjacent outer edge cut across a thin 2.2 mm wall
+    auto thin_ring = plate(32, true);
+    for (int i = 0; i < 64; ++i) {
+        thin_ring.vertices[i].x() *= 0.45f; // outer [-7.2, +7.2], inner R5 => 2.2 mm wall
+        thin_ring.vertices[i].y() *= 0.45f;
+    }
+    const auto a_thin = analyze(thin_ring, Eigen::Matrix3d::Identity(), never_cancel);
+    check(bool(a_thin), "analyze thin-wall ring for rim overlap check");
+    size_t thin_top_rim = SIZE_MAX, thin_top_outer = SIZE_MAX;
+    for (size_t id = 0; id < a_thin->edges.size(); ++id) {
+        const Edge &e = a_thin->edges[id];
+        if (e.kind == Kind::Rim && e.normal.z() > 0.9)
+            thin_top_rim = id;
+        else if (e.kind == Kind::Straight && thin_top_outer == SIZE_MAX &&
+                 std::all_of(e.corners.begin(), e.corners.end(), [&](int v) {
+                     return std::abs((a_thin->local_origin + a_thin->from_work * a_thin->mesh.vertices[v]).z() - 6.0) < 1e-4;
+                 }))
+            thin_top_outer = id;
+    }
+    check(thin_top_rim != SIZE_MAX && thin_top_outer != SIZE_MAX, "locate top rim and top outer edge on thin ring");
+    const Error overlap_err = finish(*a_thin, {thin_top_rim, thin_top_outer}, Operation::Chamfer, 1.5, 0., never_cancel).error;
+    check(overlap_err == Error::Overlap || overlap_err == Error::TooLarge,
+          "rim + outer edge with overlapping 1.5 mm cuts across 2.2 mm wall must be rejected");
+}
 #endif
 } // namespace
 
@@ -847,6 +919,7 @@ int main()
         check_booleans();
         check_combined_outer_and_rims();
         check_validation_cache_isolation();
+        check_rim_three_point_never_bypasses_limits_and_finish();
 #endif
         std::cout << "Mesh edge finishing checks passed\n";
         return 0;

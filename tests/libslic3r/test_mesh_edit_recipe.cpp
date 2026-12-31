@@ -29,6 +29,7 @@
 #include <gp_Pnt.hxx>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -915,6 +916,293 @@ void run_all_tests(const fs::path &tmp_dir)
     }
 }
 
+TopoDS_Shape make_20_hole_plate()
+{
+    TopoDS_Shape s = BRepPrimAPI_MakeBox(gp_Pnt(-50., -40., 0.), 100., 80., 6.).Shape();
+    for (int iy = 0; iy < 4; ++iy) {
+        const double y = -27.0 + iy * 18.0;
+        for (int ix = 0; ix < 5; ++ix) {
+            const double x = -36.0 + ix * 18.0;
+            s = cut_through_hole(s, x, y, 1.50);
+        }
+    }
+    return s;
+}
+
+double run_feature_tree_benchmark(const fs::path &tmp_dir, bool verbose)
+{
+    fs::create_directories(tmp_dir);
+    const fs::path step_path = tmp_dir / "bench_20_holes.step";
+    write_step_shape(make_20_hole_plate(), step_path);
+
+    Slic3r::Model m;
+    require(Slic3r::load_step(step_path.string().c_str(), &m, std::make_pair(0.08, 0.5)), "T4: load 20-hole STEP");
+    auto *obj = m.objects.front();
+    obj->add_instance();
+    obj->center_around_origin();
+    obj->ensure_on_bed();
+    auto *vol = obj->volumes.front();
+    const Slic3r::Transform3d pose = obj->instances.front()->get_matrix() * vol->get_matrix();
+    const auto base_its = std::make_shared<const indexed_triangle_set>(vol->mesh().its);
+    const auto base_topo = vol->valid_step_topology();
+    require(bool(base_topo), "T4: valid StepTopology");
+
+    auto fe_a = FE::analyze(*base_its, pose.linear(), never_cancel, base_topo.get());
+    require(bool(fe_a), "T4: FE::analyze 20-hole plate");
+    const auto holes = list_holes_local(*fe_a);
+    require(holes.size() == 20, "T4: expected 20 holes, got " + std::to_string(holes.size()));
+
+    auto ef_a = EF::analyze(*base_its, pose.linear(), never_cancel, true, base_topo.get());
+    require(bool(ef_a), "T4: EF::analyze 20-hole plate");
+    const auto bed = EF::analyze_bed_contact_edges(*ef_a, pose);
+    require(bed.status == EF::BedContactStatus::Ok && bed.outer_contour_edges.size() == 4, "T4: outer bed edges");
+
+    // Build 20-step recipe covering ResizeHoles, MoveHoles, FaceEdit, and ExplicitEdges.
+    // Put a single-hole ResizeHoles as step 19 (last) so last-step toggle executes only 1 lightweight step,
+    // while ExplicitEdges / MoveHoles / FaceEdit sit in upstream positions.
+    std::vector<MR::Step> all_steps;
+    all_steps.reserve(20);
+    for (int i = 0; i < 20; ++i) {
+        if (i == 2) {
+            MR::Step s = MR::make_edge_finish_step(uint32_t(i + 1), *ef_a, bed.outer_contour_edges,
+                EF::Operation::Chamfer, 0.25, 0.45, &bed, false);
+            all_steps.push_back(std::move(s));
+        } else if (i == 3) {
+            FE::Request req;
+            req.operation = FE::Operation::Diameter;
+            req.use_batch_targets = true;
+            req.target_holes = {holes[size_t(i)].hole};
+            req.diameter_mode = FE::DiameterEditMode::DeltaOffset;
+            req.value = 0.08;
+            MR::Step s;
+            s.step_id = uint32_t(i + 1);
+            s.kind = MR::StepKind::FaceEdit;
+            s.face_operation = FE::Operation::Diameter;
+            s.diameter_mode = FE::DiameterEditMode::DeltaOffset;
+            s.value = 0.08;
+            s.summary = "FaceEdit hole 3";
+            MR::HoleTargetSpec ht;
+            ht.local_center = holes[size_t(i)].center;
+            ht.local_axis = Slic3r::Vec3d::UnitZ();
+            ht.opening_count = 2;
+            ht.total_depth = 6.0;
+            ht.before_diameters = {3.0};
+            ht.after_diameters = {3.08};
+            ht.stage_deltas = {0.08};
+            ht.expected_after_center = ht.local_center;
+            s.hole_targets.push_back(ht);
+            all_steps.push_back(std::move(s));
+        } else if (i == 4 || i == 10) {
+            MR::Step s;
+            s.step_id = uint32_t(i + 1);
+            s.kind = MR::StepKind::MoveHoles;
+            s.summary = "Move hole " + std::to_string(i);
+            s.local_displacement = Slic3r::Vec3d(1.5, 0.0, 0.0);
+            MR::HoleTargetSpec ht;
+            ht.local_center = holes[size_t(i)].center;
+            ht.local_axis = Slic3r::Vec3d::UnitZ();
+            ht.opening_count = 2;
+            ht.total_depth = 6.0;
+            ht.before_diameters = {3.0};
+            ht.after_diameters = {3.0};
+            ht.expected_after_center = ht.local_center + s.local_displacement;
+            s.hole_targets.push_back(ht);
+            all_steps.push_back(std::move(s));
+        } else {
+            MR::Step s;
+            s.step_id = uint32_t(i + 1);
+            s.kind = MR::StepKind::ResizeHoles;
+            s.diameter_mode = FE::DiameterEditMode::DeltaOffset;
+            s.value = 0.10;
+            s.summary = "Resize hole " + std::to_string(i);
+            MR::HoleTargetSpec ht;
+            ht.local_center = holes[size_t(i)].center;
+            ht.local_axis = Slic3r::Vec3d::UnitZ();
+            ht.opening_count = 2;
+            ht.total_depth = 6.0;
+            ht.before_diameters = {3.0};
+            ht.after_diameters = {3.10};
+            ht.stage_deltas = {0.10};
+            ht.expected_after_center = ht.local_center;
+            s.hole_targets.push_back(ht);
+            all_steps.push_back(std::move(s));
+        }
+    }
+
+    auto ms_since = [](const std::chrono::steady_clock::time_point &t0) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    auto percentile_95 = [](std::vector<double> vals) {
+        require(!vals.empty(), "T4: empty latency sample");
+        std::sort(vals.begin(), vals.end());
+        const size_t idx = std::min(vals.size() - 1, size_t(std::ceil(0.95 * double(vals.size()))) - 1);
+        return vals[idx];
+    };
+
+    double overall_p95_max = 0.0;
+
+    for (size_t n_steps : {size_t(1), size_t(5), size_t(10), size_t(20)}) {
+        std::vector<MR::Step> steps(all_steps.begin(), all_steps.begin() + n_steps);
+        MR::FeatureTreeReplay cache;
+
+        // 1. Cold full build
+        const auto t_cold0 = std::chrono::steady_clock::now();
+        const auto cold = cache.run(base_its, base_topo, pose, steps, 0, never_cancel);
+        const double cold_ms = ms_since(t_cold0);
+        require(!cold.cancelled && cold.reports.size() == n_steps, "T4: cold build failed for N=" + std::to_string(n_steps));
+
+        // 2. Toggle & edit LAST step (N - 1): assert 0 upstream steps executed & collect >= 20 trials
+        std::vector<double> cached_latencies_ms;
+        cached_latencies_ms.reserve(60);
+
+        for (int trial = 0; trial < 20; ++trial) {
+            steps[n_steps - 1].suppressed = (trial % 2 == 0);
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto res = cache.run(base_its, base_topo, pose, steps, n_steps - 1, never_cancel);
+            const double dt = ms_since(t0);
+            cached_latencies_ms.push_back(dt);
+            require(!res.cancelled && res.reports.size() == n_steps, "T4: last-step toggle report count");
+            if (n_steps >= 2) {
+                require(cache.last_upstream_steps_executed == 0 && cache.last_cache_hit,
+                        "T4: warm last-step toggle must execute 0 upstream steps (N=" + std::to_string(n_steps) + ")");
+            }
+        }
+        // Parameter edit on last step (restore unsuppressed, tweak value)
+        steps[n_steps - 1].suppressed = false;
+        require(MR::edit_parameter(steps[n_steps - 1], 0, 0.14), "T4: edit last step parameter");
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto res_edit = cache.run(base_its, base_topo, pose, steps, n_steps - 1, never_cancel);
+            const double dt = ms_since(t0);
+            cached_latencies_ms.push_back(dt);
+            require(!res_edit.cancelled && res_edit.reports.size() == n_steps, "T4: last-step edit");
+            if (n_steps >= 2)
+                require(cache.last_upstream_steps_executed == 0, "T4: last-step edit executes 0 upstream steps");
+        }
+
+        // 3. Cached repeat lookups after toggling first (0) & middle (N/2) steps (20 trials)
+        // Warm both states of first & middle step in the 8-entry LRU cache, then measure cached repeat lookup.
+        const size_t mid_idx = n_steps / 2;
+        if (n_steps >= 2) {
+            steps[mid_idx].suppressed = true;
+            const auto r_mid = cache.run(base_its, base_topo, pose, steps, mid_idx, never_cancel);
+            require(!r_mid.cancelled && r_mid.reports.size() == n_steps, "T4: mid toggle");
+            // With upstream step suppressed, toggling last step must STILL execute 0 upstream steps!
+            steps[n_steps - 1].suppressed = true;
+            const auto r_last_with_sup = cache.run(base_its, base_topo, pose, steps, n_steps - 1, never_cancel);
+            require(cache.last_upstream_steps_executed == 0 && cache.last_cache_hit,
+                    "T4: warm last-step toggle with upstream suppressed step must execute 0 upstream steps");
+            require(r_last_with_sup.reports.size() == n_steps &&
+                    r_last_with_sup.reports[mid_idx].overall_status == MR::TargetStatus::Suppressed,
+                    "T4: suppressed status preserved in cached prefix");
+            steps[n_steps - 1].suppressed = false;
+            steps[mid_idx].suppressed = false;
+            cache.run(base_its, base_topo, pose, steps, mid_idx, never_cancel);
+        }
+        // Toggle first step (0) and re-warm
+        steps[0].suppressed = true;
+        cache.run(base_its, base_topo, pose, steps, 0, never_cancel);
+        steps[0].suppressed = false;
+        cache.run(base_its, base_topo, pose, steps, 0, never_cancel);
+
+        // 20 cached repeat lookups across cached states
+        for (int trial = 0; trial < 20; ++trial) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto r_cached = cache.run(base_its, base_topo, pose, steps, n_steps, never_cancel);
+            const double dt = ms_since(t0);
+            cached_latencies_ms.push_back(dt);
+            require(!r_cached.cancelled && cache.last_cache_hit && cache.last_total_steps_executed == 0,
+                    "T4: cached repeat lookup hits full checkpoint with 0 steps executed");
+        }
+
+        const double p95_ms = percentile_95(cached_latencies_ms);
+        overall_p95_max = std::max(overall_p95_max, p95_ms);
+        if (verbose) {
+            std::cout << "  T4_BENCH N=" << n_steps
+                      << " cold_ms=" << cold_ms
+                      << " cached_p95_ms=" << p95_ms
+                      << " trials=" << cached_latencies_ms.size() << '\n';
+        }
+        require(p95_ms <= 100.0,
+                "T4: P95 cached/click feedback latency exceeded 100 ms for N=" + std::to_string(n_steps) +
+                " (got " + std::to_string(p95_ms) + " ms)");
+    }
+
+    // 4. Verify dependency preservation when toggling last step with a suppressed MoveHoles upstream
+    {
+        std::vector<MR::Step> dep_steps;
+        MR::Step mv = all_steps[4];
+        mv.step_id = 1;
+        mv.suppressed = true;
+        MR::Step dep_resize;
+        dep_resize.step_id = 2;
+        dep_resize.kind = MR::StepKind::ResizeHoles;
+        dep_resize.diameter_mode = FE::DiameterEditMode::DeltaOffset;
+        dep_resize.value = 0.2;
+        dep_resize.summary = "Dependent resize on moved hole";
+        MR::HoleTargetSpec ht;
+        ht.local_center = mv.hole_targets.front().expected_after_center;
+        ht.local_axis = Slic3r::Vec3d::UnitZ();
+        ht.opening_count = 2;
+        ht.total_depth = 6.0;
+        ht.before_diameters = {3.0};
+        ht.after_diameters = {3.2};
+        ht.stage_deltas = {0.2};
+        ht.expected_after_center = ht.local_center;
+        dep_resize.hole_targets.push_back(ht);
+        MR::Step tail = all_steps[19];
+        tail.step_id = 3;
+        dep_steps = {mv, dep_resize, tail};
+
+        MR::FeatureTreeReplay dep_cache;
+        const auto r_warm = dep_cache.run(base_its, base_topo, pose, dep_steps, 0, never_cancel);
+        require(r_warm.reports[0].overall_status == MR::TargetStatus::Suppressed &&
+                r_warm.reports[1].overall_status == MR::TargetStatus::BlockedByDependency,
+                "T4: warm dependency tree blocks dependent step");
+        dep_steps[2].suppressed = true;
+        const auto r_inc = dep_cache.run(base_its, base_topo, pose, dep_steps, 2, never_cancel);
+        const auto r_ref = MR::replay(*base_its, base_topo.get(), pose, dep_steps);
+        require(dep_cache.last_upstream_steps_executed == 0 &&
+                r_inc.reports[0].overall_status == r_ref.reports[0].overall_status &&
+                r_inc.reports[1].overall_status == r_ref.reports[1].overall_status &&
+                r_inc.reports[2].overall_status == r_ref.reports[2].overall_status,
+                "T4: incremental replay with suppressed upstream matches full replay bit-for-bit");
+
+        // Regression: calling sync_step_statuses between toggles (with step 0 suppressed -> step 1 BlockedByDependency)
+        // must not invalidate the cached prefix when toggling the last step.
+        MR::sync_step_statuses(dep_steps, r_inc);
+        require(dep_steps[0].last_status == MR::TargetStatus::Suppressed &&
+                dep_steps[1].last_status == MR::TargetStatus::BlockedByDependency,
+                "T4: sync_step_statuses records Suppressed and BlockedByDependency");
+        dep_steps[2].suppressed = false;
+        const auto r_after_sync = dep_cache.run(base_its, base_topo, pose, dep_steps, 2, never_cancel);
+        require(dep_cache.last_cache_hit && dep_cache.last_upstream_steps_executed == 0 &&
+                r_after_sync.reports[0].overall_status == MR::TargetStatus::Suppressed &&
+                r_after_sync.reports[1].overall_status == MR::TargetStatus::BlockedByDependency &&
+                r_after_sync.reports[2].overall_status == MR::TargetStatus::Applied,
+                "T4: toggling last step after sync_step_statuses must hit prefix cache with 0 upstream steps executed");
+    }
+
+    // 5. Verify cancelability mid-replay on 20-step chain
+    {
+        MR::FeatureTreeReplay cancel_cache;
+        auto cancel_after_2 = [&]() {
+            return cancel_cache.progress.load() >= 2;
+        };
+        const auto r_can = cancel_cache.run(base_its, base_topo, pose, all_steps, 0, cancel_after_2);
+        require(r_can.cancelled && cancel_cache.last_total_steps_executed < 20,
+                "T4: mid-replay cancel must abort cleanly with < 20 steps executed");
+        if (verbose)
+            std::cout << "  T4_CANCEL cancelled=" << r_can.cancelled
+                      << " steps_executed=" << cancel_cache.last_total_steps_executed << "/20\n";
+    }
+
+    if (verbose)
+        std::cout << "FEATURE_TREE_BENCH_PASS=1 P95_MAX_MS=" << overall_p95_max << '\n';
+    std::cout << "  T4 PASSED (P95_MAX_MS=" << overall_p95_max << ")\n";
+    return overall_p95_max;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -952,10 +1240,19 @@ int main(int argc, char **argv)
             std::cout << "Exported step3-bracket-v1.step and step3-bracket-v2.step to " << out_dir.string() << '\n';
             return 0;
         }
+        if (argc == 2 && std::strcmp(argv[1], "--benchmark") == 0) {
+            const fs::path tmp_dir = fs::temp_directory_path() / "prusaslicer_feature_tree_bench";
+            if (fs::exists(tmp_dir))
+                fs::remove_all(tmp_dir);
+            run_feature_tree_benchmark(tmp_dir, true);
+            fs::remove_all(tmp_dir);
+            return 0;
+        }
         const fs::path tmp_dir = fs::temp_directory_path() / "prusaslicer_mesh_edit_recipe_tests";
         if (fs::exists(tmp_dir))
             fs::remove_all(tmp_dir);
         run_all_tests(tmp_dir);
+        run_feature_tree_benchmark(tmp_dir / "t4_bench", false);
         fs::remove_all(tmp_dir);
         std::cout << "All mesh_edit_recipe_tests passed!\n";
         return 0;

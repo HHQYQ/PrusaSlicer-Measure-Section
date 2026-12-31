@@ -2958,6 +2958,45 @@ bool match_reloaded_volume_indices(const Model &new_model, const ModelVolume &ol
     return false;
 }
 
+void transfer_and_reconcile_datum_and_holes(
+    const ModelObject *object,
+    const ModelVolume *old_volume,
+    ModelVolume       *new_volume,
+    bool               aligned)
+{
+    if (!old_volume || !new_volume)
+        return;
+
+    new_volume->engineering_datum = old_volume->engineering_datum;
+    new_volume->hole_map          = old_volume->hole_map;
+
+    if (!aligned) {
+        const Vec3d offset_comp = old_volume->source.mesh_offset - new_volume->source.mesh_offset;
+        if (!offset_comp.isZero(1e-12)) {
+            if (new_volume->engineering_datum.is_custom)
+                new_volume->engineering_datum.origin += offset_comp;
+            for (HoleTable::HoleIdRecord &rec : new_volume->hole_map.records)
+                rec.local_center += offset_comp;
+        }
+    }
+
+    if (!new_volume->hole_map.empty()) {
+        Eigen::Matrix3d effective_linear = new_volume->get_matrix_no_offset().linear();
+        if (object && !object->instances.empty())
+            effective_linear = (object->instances.front()->get_matrix_no_offset() * new_volume->get_matrix_no_offset()).linear();
+        const auto cur_topo = new_volume->valid_step_topology();
+        const EngineeringDatum::VolumeDatum eff_datum =
+            EngineeringDatum::effective_datum(new_volume->engineering_datum, new_volume->mesh().its);
+        const std::vector<HoleTable::HoleEntry> detected = HoleTable::extract_hole_entries(
+            new_volume->mesh().its, effective_linear, eff_datum, cur_topo.get());
+        const uint64_t mesh_sig = ViewTransparency::mesh_signature(new_volume->mesh().its);
+        const uint64_t step_sig = (cur_topo && cur_topo->matches_mesh(new_volume->mesh().its))
+            ? cur_topo->mesh_topology_sig : 0;
+        HoleTable::reconcile_hole_map(
+            new_volume->hole_map, detected, mesh_sig ^ step_sig, {}, /*force=*/true);
+    }
+}
+
 } // namespace
 
 bool Plater::priv::replace_volume_with_stl(int object_idx, int volume_idx, const fs::path& new_path, const wxString& snapshot, bool auto_replay_recipe)
@@ -3040,9 +3079,9 @@ bool Plater::priv::replace_volume_with_stl(int object_idx, int volume_idx, const
     else if (old_volume->source.is_converted_from_meters)
         ModelProcessing::convert_from_meters(new_volume);
 
+    bool aligned = false;
     std::optional<MeshEditRecipe::ReplayResult> replay_res;
     if (do_replay && !old_recipe.empty()) {
-        bool aligned = false;
         if (is_stl_file_path(new_path)) {
             const indexed_triangle_set &old_ref = old_recipe.has_base_snapshot() ? *old_recipe.base_mesh : old_volume->mesh().its;
             aligned = maybe_confirm_and_align_stl(q, new_volume->name, old_ref, new_volume, busy);
@@ -3076,6 +3115,8 @@ bool Plater::priv::replace_volume_with_stl(int object_idx, int volume_idx, const
         new_volume->mm_segmentation_facets.assign(old_volume->mm_segmentation_facets);
         new_volume->fuzzy_skin_facets.assign(old_volume->fuzzy_skin_facets);
     }
+
+    transfer_and_reconcile_datum_and_holes(old_model_object, old_volume, new_volume, aligned);
 
     // Rebind pinned measurements BEFORE replace_volume_with_last deletes old_volume (old_uid).
     rebind_pinned_before_replace(old_model_object, old_uid, new_volume);
@@ -3408,8 +3449,8 @@ void Plater::priv::reload_from_disk()
             else if (old_volume->source.is_converted_from_meters)
                 ModelProcessing::convert_from_meters(new_volume);
 
+            bool aligned = false;
             if (!old_recipe.empty()) {
-                bool aligned = false;
                 if (is_stl_file_path(key.path)) {
                     const indexed_triangle_set &old_ref = old_recipe.has_base_snapshot() ? *old_recipe.base_mesh : old_volume->mesh().its;
                     aligned = maybe_confirm_and_align_stl(q, new_volume->name, old_ref, new_volume, busy);
@@ -3446,6 +3487,8 @@ void Plater::priv::reload_from_disk()
                 new_volume->mm_segmentation_facets.assign(old_volume->mm_segmentation_facets);
                 new_volume->fuzzy_skin_facets.assign(old_volume->fuzzy_skin_facets);
             }
+
+            transfer_and_reconcile_datum_and_holes(old_model_object, old_volume, new_volume, aligned);
 
             // Rebind pinned measurements BEFORE replace_volume_with_last deletes old_volume (old_uid).
             rebind_pinned_before_replace(old_model_object, old_uid, new_volume);

@@ -246,16 +246,31 @@ struct ReplayStepReport {
     std::vector<ReplayTargetReport> targets;
 };
 
+struct FailedZone {
+    uint32_t step_id      = 0;
+    Vec3d    local_center = Vec3d::Zero();
+    Vec3d    local_axis   = Vec3d::Zero();
+    double   radius       = 0.;
+    double   axial_extent = 0.;
+};
+
+struct ReplayZones {
+    std::vector<FailedZone> failed_zones;
+    std::vector<FailedZone> suppressed_zones;
+};
+
 struct ReplayResult {
-    indexed_triangle_set          mesh;
-    std::shared_ptr<StepTopology> step_topology;
-    bool                          any_mesh_modified = false;
-    bool                          cancelled         = false;
-    bool                          has_issues        = false;
-    size_t                        applied_count     = 0;
-    size_t                        satisfied_count   = 0;
-    size_t                        skipped_count     = 0;
-    std::vector<ReplayStepReport> reports;
+    indexed_triangle_set                     mesh;
+    std::shared_ptr<StepTopology>            step_topology;
+    bool                                     any_mesh_modified = false;
+    bool                                     cancelled         = false;
+    bool                                     has_issues        = false;
+    size_t                                   applied_count     = 0;
+    size_t                                   satisfied_count   = 0;
+    size_t                                   skipped_count     = 0;
+    std::vector<ReplayStepReport>            reports;
+    ReplayZones                              zones;
+    std::vector<MeshFaceEdit::EditedHoleMap> edited_holes;
 };
 
 Step make_face_edit_step(

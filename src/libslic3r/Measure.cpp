@@ -126,10 +126,13 @@ public:
     struct PlaneData {
         std::vector<int> facets;
         std::vector<std::vector<Vec3d>> borders; // FIXME: should be in fact local in update_planes()
+        std::vector<bool> border_is_open;
         std::vector<SurfaceFeature> surface_features;
+        std::vector<GeometryRecognition::GeometryProvenance> feature_provenance;
         Vec3d normal;
         float area;
         bool features_extracted = false;
+        bool has_open_boundary = false;
     };
 
     struct CylinderInfo {
@@ -138,13 +141,18 @@ public:
         double radius = 0.0;
         double h_min  = 0.0;
         double h_max  = 0.0;
+        GeometryRecognition::GeometryProvenance provenance;
     };
 
     std::optional<SurfaceFeature> get_feature(size_t face_idx, const Vec3d& point);
+    std::optional<FeatureWithProvenance> get_feature_with_provenance(size_t face_idx, const Vec3d& point);
     std::optional<SurfaceFeature> get_fillet_arc(size_t face_idx, const Vec3d& point);
+    std::optional<FeatureWithProvenance> get_fillet_arc_with_provenance(size_t face_idx, const Vec3d& point);
     std::optional<ChamferMeasurement> get_chamfer(size_t face_idx) const;
+    GeometryRecognition::GeometryProvenance get_chamfer_provenance(const ChamferMeasurement& ch) const;
+    GeometryRecognition::PickDiagnostic diagnose_pick_miss(size_t face_idx, const Vec3d& point, bool want_circle);
     std::optional<ChamferMeasurement> conical_chamfer(size_t plane_id) const;
-    std::optional<SurfaceFeature> surface_fillet(size_t plane_id, const Vec3d& point) const;
+    std::optional<SurfaceFeature> surface_fillet(size_t plane_id, const Vec3d& point, GeometryRecognition::GeometryProvenance* out_prov = nullptr) const;
     const CylinderInfo* get_cylinder(size_t plane_id);
     std::optional<SurfaceFeature> get_plane(size_t face_idx) const;
     int get_num_of_planes() const;
@@ -176,7 +184,7 @@ private:
     bool                   m_allow_open_boundaries = false;
     indexed_triangle_set   m_its;
 
-    bool step_cylinder_span(uint32_t fid, const OCCTFaceTopology& f, double& sweep_rad, double& h_min, double& h_max) const;
+    bool step_cylinder_span(uint32_t fid, const OCCTFaceTopology& f, double& sweep_rad, double& h_min, double& h_max, uint16_t* out_seg_count = nullptr) const;
 };
 
 
@@ -205,11 +213,13 @@ MeasuringImpl::MeasuringImpl(const indexed_triangle_set& its, bool allow_open_bo
 #endif
 }
 
-bool MeasuringImpl::step_cylinder_span(uint32_t fid, const OCCTFaceTopology& f, double& sweep_rad, double& h_min, double& h_max) const
+bool MeasuringImpl::step_cylinder_span(uint32_t fid, const OCCTFaceTopology& f, double& sweep_rad, double& h_min, double& h_max, uint16_t* out_seg_count) const
 {
     sweep_rad = 0.;
     h_min = 0.;
     h_max = 0.;
+    if (out_seg_count)
+        *out_seg_count = 0;
     auto it = m_step_face_tris.find(fid);
     if (it == m_step_face_tris.end() || it->second.empty() || f.radius <= 0.)
         return false;
@@ -242,8 +252,15 @@ bool MeasuringImpl::step_cylinder_span(uint32_t fid, const OCCTFaceTopology& f, 
         return false;
     std::sort(angles.begin(), angles.end());
     double max_gap = (angles.front() + 2. * PI) - angles.back();
-    for (size_t i = 1; i < angles.size(); ++i)
-        max_gap = std::max(max_gap, angles[i] - angles[i - 1]);
+    size_t distinct_ang = (max_gap > 5e-4) ? 1u : 0u;
+    for (size_t i = 1; i < angles.size(); ++i) {
+        const double g = angles[i] - angles[i - 1];
+        if (g > 5e-4)
+            ++distinct_ang;
+        max_gap = std::max(max_gap, g);
+    }
+    if (out_seg_count)
+        *out_seg_count = uint16_t(std::min<size_t>(distinct_ang, std::numeric_limits<uint16_t>::max()));
     sweep_rad = std::clamp(2. * PI - max_gap, 0., 2. * PI);
     return true;
 }
@@ -344,7 +361,10 @@ void MeasuringImpl::extract_plane_borders(size_t plane_id)
 {
     const auto& facets = m_planes[plane_id].facets;
     auto& borders = m_planes[plane_id].borders;
+    auto& border_is_open = m_planes[plane_id].border_is_open;
     borders.clear();
+    border_is_open.clear();
+    m_planes[plane_id].has_open_boundary = false;
     std::vector<std::array<bool, 3>> visited(facets.size(), {false, false, false});
 
     struct HalfEdge {
@@ -370,13 +390,19 @@ void MeasuringImpl::extract_plane_borders(size_t plane_id)
         return {};
     };
 
+    auto reset_borders = [&]() {
+        borders.clear();
+        border_is_open.clear();
+        m_planes[plane_id].has_open_boundary = false;
+    };
+
     for (int face_id = 0; face_id < int(facets.size()); ++face_id) {
         assert(m_face_to_plane[facets[face_id]] == plane_id);
 
         for (int edge_id = 0; edge_id < 3; ++edge_id) {
             const int neighbor_idx = m_face_neighbors[facets[face_id]][edge_id];
             if (neighbor_idx == -1 && !m_allow_open_boundaries) {
-                borders.clear();
+                reset_borders();
                 return;
             }
             if (visited[face_id][edge_id] || (neighbor_idx >= 0 && m_face_to_plane[neighbor_idx] == plane_id)) {
@@ -386,6 +412,7 @@ void MeasuringImpl::extract_plane_borders(size_t plane_id)
 
             HalfEdge he{facets[face_id], edge_id};
             const HalfEdge he_start = he;
+            bool loop_open = (neighbor_idx < 0);
             borders.emplace_back();
             std::vector<Vec3d>& last_border = borders.back();
             last_border.reserve(4);
@@ -400,9 +427,10 @@ void MeasuringImpl::extract_plane_borders(size_t plane_id)
                     const HalfEdge opposite = opposite_he(next);
                     if (opposite.is_invalid()) {
                         if (!m_allow_open_boundaries || m_face_neighbors[next.face][next.side] >= 0) {
-                            borders.clear();
+                            reset_borders();
                             return;
                         }
+                        loop_open = true;
                         he = next;
                         break;
                     }
@@ -411,7 +439,7 @@ void MeasuringImpl::extract_plane_borders(size_t plane_id)
                         break;
                     }
                     if (std::find(he_seen.begin(), he_seen.end(), opposite) != he_seen.end()) {
-                        borders.clear();
+                        reset_borders();
                         return;
                     }
                     he_seen.emplace_back(opposite);
@@ -420,7 +448,7 @@ void MeasuringImpl::extract_plane_borders(size_t plane_id)
 
                 auto face_it = std::lower_bound(facets.begin(), facets.end(), he.face);
                 if (face_it == facets.end() || *face_it != he.face) {
-                    borders.clear();
+                    reset_borders();
                     return;
                 }
                 if (visited[face_it - facets.begin()][he.side] && he != he_start) {
@@ -431,7 +459,7 @@ void MeasuringImpl::extract_plane_borders(size_t plane_id)
                 last_border.emplace_back(m_its.vertices[source_v(he)].cast<double>());
 
                 if (last_border.size() > 3 * facets.size() + 1) {
-                    borders.clear();
+                    reset_borders();
                     return;
                 }
             } while (he != he_start);
@@ -441,6 +469,9 @@ void MeasuringImpl::extract_plane_borders(size_t plane_id)
             else {
                 assert(last_border.front() == last_border.back());
                 last_border.pop_back();
+                border_is_open.push_back(loop_open);
+                if (loop_open)
+                    m_planes[plane_id].has_open_boundary = true;
             }
         }
     }
@@ -460,6 +491,7 @@ void MeasuringImpl::extract_features(int plane_idx)
     extract_plane_borders(size_t(plane_idx));
     PlaneData& plane = m_planes[plane_idx];
     plane.surface_features.clear();
+    plane.feature_provenance.clear();
     const Vec3d& normal = plane.normal;
 
     Eigen::Quaterniond q;
@@ -471,9 +503,15 @@ void MeasuringImpl::extract_features(int plane_idx)
     std::vector<double> angles; // placed in outer scope to prevent reallocations
     std::vector<double> lengths;
 
-    for (const std::vector<Vec3d>& border : plane.borders) {
+    for (size_t bi_loop = 0; bi_loop < plane.borders.size(); ++bi_loop) {
+        const std::vector<Vec3d>& border = plane.borders[bi_loop];
         if (border.size() <= 1)
             continue;
+
+        const bool border_open = bi_loop < plane.border_is_open.size() ? plane.border_is_open[bi_loop] : plane.has_open_boundary;
+        const GeometryRecognition::ProvenanceKind border_mesh_kind = (m_allow_open_boundaries && border_open)
+            ? GeometryRecognition::ProvenanceKind::SectionCut
+            : GeometryRecognition::ProvenanceKind::MeshFit;
 
         bool done = false;
 
@@ -541,6 +579,8 @@ void MeasuringImpl::extract_features(int plane_idx)
             }
             if (all_same_cyl && matched_cyl) {
                 plane.surface_features.emplace_back(SurfaceFeature(SurfaceFeatureType::Circle, proj_center, plane.normal, std::nullopt, matched_cyl->radius));
+                plane.feature_provenance.push_back({GeometryRecognition::ProvenanceKind::StepAnalytical, 0., 0.,
+                    uint16_t(std::min<size_t>(border.size(), std::numeric_limits<uint16_t>::max())), false});
                 done = true;
             }
         }
@@ -549,18 +589,7 @@ void MeasuringImpl::extract_features(int plane_idx)
             // Collapse collinear Boolean-split vertices before checking circularity
             // or polygon regularity so uneven chord subdivisions never break circle
             // detection, and a split 3/4-corner triangle/quad is never mistaken for a circle.
-            std::vector<Vec3d> corners;
-            corners.reserve(border.size());
-            const size_t bn = border.size();
-            for (size_t i = 0; i < bn; ++i) {
-                const Vec3d a = border[i] - border[(i + bn - 1) % bn];
-                const Vec3d b = border[(i + 1) % bn] - border[i];
-                const double an = a.norm(), b_len = b.norm();
-                if (an < 1e-9 || b_len < 1e-9)
-                    continue;
-                if (a.dot(b) <= 0. || a.cross(b).norm() > 5e-4 * an * b_len)
-                    corners.push_back(border[i]);
-            }
+            std::vector<Vec3d> corners = GeometryRecognition::extract_loop_corners(border, 5e-4);
             if (corners.size() > 4) {
                 const std::vector<Vec3d>& loop_pts = corners;
                 const bool is_polygon = loop_pts.size() <= 8;
@@ -581,13 +610,24 @@ void MeasuringImpl::extract_features(int plane_idx)
                     if (radius >= 0.02 && err < err_tol) {
                         if (is_polygon) {
                             // This is a regular polygon, add the separate edges with the center.
-                            for (size_t j = 0; j < loop_pts.size(); ++j)
+                            for (size_t j = 0; j < loop_pts.size(); ++j) {
                                 plane.surface_features.emplace_back(SurfaceFeature(SurfaceFeatureType::Edge,
                                     loop_pts[j == 0 ? loop_pts.size() - 1 : j - 1], loop_pts[j],
                                     std::make_optional(center)));
+                                plane.feature_provenance.push_back({border_mesh_kind, 0., 0., 0, false});
+                            }
                         } else {
                             // The fit went well and it has more than 8 points - let's consider this a circle.
+                            double max_err = 0.;
+                            for (const Vec3d& lp : loop_pts) {
+                                const Vec3d d = lp - center;
+                                const double z_err = std::abs(d.dot(plane.normal));
+                                const double r_err = std::abs((d - d.dot(plane.normal) * plane.normal).norm() - radius);
+                                max_err = std::max({max_err, z_err, r_err});
+                            }
                             plane.surface_features.emplace_back(SurfaceFeature(SurfaceFeatureType::Circle, center, plane.normal, std::nullopt, radius));
+                            plane.feature_provenance.push_back({border_mesh_kind, max_err, max_err,
+                                uint16_t(std::min<size_t>(loop_pts.size(), std::numeric_limits<uint16_t>::max())), false});
                         }
                         done = true;
                     }
@@ -602,15 +642,19 @@ void MeasuringImpl::extract_features(int plane_idx)
                         double total_angle = 0.;
                         double max_step = 0.;
                         double sign = 0.;
+                        double max_err = 0.;
                         size_t distinct_steps = 0;
                         const size_t cn = loop_pts.size();
                         for (size_t i = 0; valid_circle && i < cn; ++i) {
                             const Vec3d r0 = loop_pts[i] - center;
                             const Vec3d r1 = loop_pts[(i + 1) % cn] - center;
-                            if (std::abs(r0.norm() - radius) > rad_tol || std::abs(plane.normal.dot(r0)) > rad_tol) {
+                            const double r_err = std::abs(r0.norm() - radius);
+                            const double z_err = std::abs(plane.normal.dot(r0));
+                            if (r_err > rad_tol || z_err > rad_tol) {
                                 valid_circle = false;
                                 break;
                             }
+                            max_err = std::max({max_err, r_err, z_err});
                             const double da = std::atan2(plane.normal.dot(r0.cross(r1)), r0.dot(r1));
                             if (std::abs(da) > 1e-4) {
                                 if (sign == 0.)
@@ -628,6 +672,8 @@ void MeasuringImpl::extract_features(int plane_idx)
                             max_step <= PI / 6. + 0.01 &&
                             std::abs(std::abs(total_angle) - 2. * PI) < 0.05) {
                             plane.surface_features.emplace_back(SurfaceFeature(SurfaceFeatureType::Circle, center, plane.normal, std::nullopt, radius));
+                            plane.feature_provenance.push_back({border_mesh_kind, max_err, max_err,
+                                uint16_t(std::min<size_t>(loop_pts.size(), std::numeric_limits<uint16_t>::max())), false});
                             done = true;
                         }
                     }
@@ -688,6 +734,7 @@ void MeasuringImpl::extract_features(int plane_idx)
             bool circle = false;
             bool first_iter = true;
             std::vector<SurfaceFeature> circles;
+            std::vector<GeometryRecognition::GeometryProvenance> circle_provs;
             std::vector<SurfaceFeature> edges;
             std::vector<std::pair<int, int>> circles_idxs;
             //std::vector<double> circles_lengths;
@@ -741,8 +788,17 @@ void MeasuringImpl::extract_features(int plane_idx)
 
                             if (accept_circle) {
                                 // Add the circle and remember indices into borders.
+                                double max_err = 0.;
+                                for (const Vec3d& sp : single_circle) {
+                                    const Vec3d d = sp - center;
+                                    const double z_err = std::abs(d.dot(plane.normal));
+                                    const double r_err = std::abs((d - d.dot(plane.normal) * plane.normal).norm() - radius);
+                                    max_err = std::max({max_err, z_err, r_err});
+                                }
                                 circles_idxs.emplace_back(start_idx, i);
                                 circles.emplace_back(SurfaceFeature(SurfaceFeatureType::Circle, center, plane.normal, std::nullopt, radius));
+                                circle_provs.push_back({border_mesh_kind, max_err, max_err,
+                                    uint16_t(std::min<size_t>(single_circle.size() > 1 ? single_circle.size() - 1 : 0, std::numeric_limits<uint16_t>::max())), true});
                             }
                         }
                     }
@@ -815,8 +871,11 @@ void MeasuringImpl::extract_features(int plane_idx)
             }));
             plane.surface_features.insert(plane.surface_features.end(), std::make_move_iterator(circles.begin()),
                 std::make_move_iterator(circles.end()));
+            plane.feature_provenance.insert(plane.feature_provenance.end(), circle_provs.begin(), circle_provs.end());
             plane.surface_features.insert(plane.surface_features.end(), std::make_move_iterator(edges.begin()),
                 std::make_move_iterator(edges.end()));
+            plane.feature_provenance.insert(plane.feature_provenance.end(), edges.size(),
+                GeometryRecognition::GeometryProvenance{border_mesh_kind, 0., 0., 0, false});
         }
     }
 
@@ -835,18 +894,39 @@ void MeasuringImpl::extract_features(int plane_idx)
         cog = m_its.vertices[m_its.indices[plane.facets.front()][0]].cast<double>();
     plane.surface_features.emplace_back(SurfaceFeature(SurfaceFeatureType::Plane,
         plane.normal, cog, std::optional<Vec3d>(), plane_idx + 0.0001));
+    GeometryRecognition::GeometryProvenance plane_prov;
+    bool step_plane = false;
+    if (m_step_topo && !plane.facets.empty()) {
+        step_plane = true;
+        for (int fi : plane.facets) {
+            const OCCTFaceTopology* ft = m_step_topo->face_for_triangle(size_t(fi));
+            if (!ft || ft->kind != OCCTSurfaceKind::Plane) {
+                step_plane = false;
+                break;
+            }
+        }
+    }
+    if (step_plane) {
+        plane_prov = {GeometryRecognition::ProvenanceKind::StepAnalytical, 0., 0., 0, false};
+    } else {
+        double max_planar_err = 0.;
+        for (int fi : plane.facets) {
+            const auto& tri = m_its.indices[size_t(fi)];
+            for (int k = 0; k < 3; ++k)
+                max_planar_err = std::max(max_planar_err, std::abs(plane.normal.dot(m_its.vertices[size_t(tri[k])].cast<double>() - cog)));
+        }
+        plane_prov.kind = (m_allow_open_boundaries && plane.has_open_boundary)
+            ? GeometryRecognition::ProvenanceKind::SectionCut
+            : GeometryRecognition::ProvenanceKind::MeshFit;
+        plane_prov.local_residual = max_planar_err;
+        plane_prov.max_residual   = max_planar_err;
+    }
+    plane.feature_provenance.push_back(plane_prov);
+    assert(plane.surface_features.size() == plane.feature_provenance.size());
 
     // Section triangulation may split a single chord into several segments.
     for (auto &loop : plane.borders) {
-        std::vector<Vec3d> corners;
-        for (size_t i = 0; i < loop.size(); ++i) {
-            const Vec3d a = loop[i] - loop[(i + loop.size() - 1) % loop.size()];
-            const Vec3d b = loop[(i + 1) % loop.size()] - loop[i];
-            const double an = a.norm(), bn = b.norm();
-            if (a.dot(b) <= 0. || a.cross(b).norm() > 1e-4 * an * bn)
-                corners.push_back(loop[i]);
-        }
-        loop.swap(corners);
+        loop = GeometryRecognition::extract_loop_corners(loop, 1e-4);
     }
 
     plane.features_extracted = true;
@@ -1132,12 +1212,15 @@ const MeasuringImpl::CylinderInfo* MeasuringImpl::try_cylinder_axis(size_t plane
     }
 
     const double rad_tol = std::min(0.025, std::max(0.005, radius * 0.004));
+    double max_rad_err = 0.;
     std::vector<double> angles;
     angles.reserve(pts2.size());
     for (const Vec2d& q : pts2) {
         const Vec2d d = q - c2;
-        if (std::abs(d.norm() - radius) > rad_tol)
+        const double r_err = std::abs(d.norm() - radius);
+        if (r_err > rad_tol)
             return nullptr;
+        max_rad_err = std::max(max_rad_err, r_err);
         angles.push_back(std::atan2(d.y(), d.x()));
     }
     std::sort(angles.begin(), angles.end());
@@ -1203,8 +1286,29 @@ const MeasuringImpl::CylinderInfo* MeasuringImpl::try_cylinder_axis(size_t plane
             return nullptr;
     }
 
+    bool has_open_edge = false;
+    for (int f : cyl_facets) {
+        for (int k = 0; k < 3; ++k) {
+            if (m_face_neighbors[f][k] < 0) {
+                has_open_edge = true;
+                break;
+            }
+        }
+        if (has_open_edge)
+            break;
+    }
+
+    GeometryRecognition::GeometryProvenance cyl_prov;
+    cyl_prov.kind = (m_allow_open_boundaries && has_open_edge)
+        ? GeometryRecognition::ProvenanceKind::SectionCut
+        : GeometryRecognition::ProvenanceKind::MeshFit;
+    cyl_prov.local_residual = max_rad_err;
+    cyl_prov.max_residual   = max_rad_err;
+    cyl_prov.segment_count  = uint16_t(std::min<size_t>(distinct_ang, std::numeric_limits<uint16_t>::max()));
+    cyl_prov.partial_arc    = (m_allow_open_boundaries && sweep < 2. * PI - 0.1);
+
     const int cyl_idx = int(m_cylinders.size());
-    m_cylinders.push_back(CylinderInfo{origin, axis, radius, h_min, h_max});
+    m_cylinders.push_back(CylinderInfo{origin, axis, radius, h_min, h_max, cyl_prov});
     for (size_t pid : cyl_planes)
         m_plane_to_cylinder[pid] = cyl_idx;
     return &m_cylinders[size_t(cyl_idx)];
@@ -1407,8 +1511,14 @@ const MeasuringImpl::CylinderInfo* MeasuringImpl::get_cylinder(size_t plane_id)
 
 std::optional<SurfaceFeature> MeasuringImpl::get_feature(size_t face_idx, const Vec3d& point)
 {
+    auto res = get_feature_with_provenance(face_idx, point);
+    return res ? std::make_optional(std::move(res->feature)) : std::nullopt;
+}
+
+std::optional<FeatureWithProvenance> MeasuringImpl::get_feature_with_provenance(size_t face_idx, const Vec3d& point)
+{
     if (face_idx >= m_face_to_plane.size())
-        return std::optional<SurfaceFeature>();
+        return std::nullopt;
 
     // When analytical STEP topology identifies a full/majority cylinder (>= 180 deg), return the exact CAD circle.
     if (m_step_topo) {
@@ -1416,7 +1526,8 @@ std::optional<SurfaceFeature> MeasuringImpl::get_feature(size_t face_idx, const 
         const OCCTFaceTopology* ft = (fid < m_step_topo->faces.size()) ? &m_step_topo->faces[fid] : nullptr;
         if (ft && ft->kind == OCCTSurfaceKind::Cylinder && ft->radius > 0.) {
             double sweep = 0., h_min = 0., h_max = 0.;
-            if (step_cylinder_span(fid, *ft, sweep, h_min, h_max) && sweep >= PI) {
+            uint16_t seg_count = 0;
+            if (step_cylinder_span(fid, *ft, sweep, h_min, h_max, &seg_count) && sweep >= PI) {
                 const Vec3d orig(ft->origin[0], ft->origin[1], ft->origin[2]);
                 Vec3d ax = Vec3d(ft->axis[0], ft->axis[1], ft->axis[2]).normalized();
                 int major = 0;
@@ -1430,8 +1541,16 @@ std::optional<SurfaceFeature> MeasuringImpl::get_feature(size_t face_idx, const 
                 const double h = (point - orig).dot(ax);
                 const bool upper = (h >= 0.5 * (h_min + h_max));
                 const double h_snap = upper ? h_max : h_min;
-                return SurfaceFeature(SurfaceFeatureType::Circle, orig + h_snap * ax,
-                    upper ? ax : -ax, std::nullopt, ft->radius);
+                GeometryRecognition::GeometryProvenance prov;
+                prov.kind           = GeometryRecognition::ProvenanceKind::StepAnalytical;
+                prov.local_residual = 0.;
+                prov.max_residual   = 0.;
+                prov.segment_count  = seg_count;
+                prov.partial_arc    = (sweep < 2. * PI - 0.1);
+                return FeatureWithProvenance{
+                    SurfaceFeature(SurfaceFeatureType::Circle, orig + h_snap * ax, upper ? ax : -ax, std::nullopt, ft->radius),
+                    prov
+                };
             }
         }
     }
@@ -1441,15 +1560,28 @@ std::optional<SurfaceFeature> MeasuringImpl::get_feature(size_t face_idx, const 
         const double h = (point - cyl->origin).dot(cyl->axis);
         const bool upper = (h >= 0.5 * (cyl->h_min + cyl->h_max));
         const double h_snap = upper ? cyl->h_max : cyl->h_min;
-        return SurfaceFeature(SurfaceFeatureType::Circle, cyl->origin + h_snap * cyl->axis,
-            upper ? cyl->axis : -cyl->axis, std::nullopt, cyl->radius);
+        GeometryRecognition::GeometryProvenance prov = cyl->provenance;
+        double local_err = 0.;
+        for (int fi : m_planes[plane_id].facets) {
+            const auto& tri = m_its.indices[size_t(fi)];
+            for (int k = 0; k < 3; ++k) {
+                const Vec3d d = m_its.vertices[size_t(tri[k])].cast<double>() - cyl->origin;
+                const double r = (d - d.dot(cyl->axis) * cyl->axis).norm();
+                local_err = std::max(local_err, std::abs(r - cyl->radius));
+            }
+        }
+        prov.local_residual = std::min(local_err, std::max(0., prov.max_residual));
+        return FeatureWithProvenance{
+            SurfaceFeature(SurfaceFeatureType::Circle, cyl->origin + h_snap * cyl->axis, upper ? cyl->axis : -cyl->axis, std::nullopt, cyl->radius),
+            prov
+        };
     }
 
     const PlaneData& plane = m_planes[plane_id];
 
     if (! plane.features_extracted)
         extract_features(int(plane_id));
-    
+
     size_t closest_feature_idx = size_t(-1);
     double min_dist = std::numeric_limits<double>::max();
 
@@ -1457,6 +1589,7 @@ std::optional<SurfaceFeature> MeasuringImpl::get_feature(size_t face_idx, const 
     SurfaceFeature point_sf(point);
 
     assert(plane.surface_features.empty() || plane.surface_features.back().get_type() == SurfaceFeatureType::Plane);
+    assert(plane.surface_features.size() == plane.feature_provenance.size());
 
     for (size_t i=0; i<plane.surface_features.size() - 1; ++i) {
         // The -1 is there to prevent measuring distance to the plane itself,
@@ -1473,6 +1606,7 @@ std::optional<SurfaceFeature> MeasuringImpl::get_feature(size_t face_idx, const 
 
     if (closest_feature_idx != size_t(-1)) {
         const SurfaceFeature& f = plane.surface_features[closest_feature_idx];
+        const GeometryRecognition::GeometryProvenance& prov = plane.feature_provenance[closest_feature_idx];
         if (f.get_type() == SurfaceFeatureType::Edge) {
             // If this is an edge, check if we are not close to the endpoint. If so,
             // we will include the endpoint as well. Close = 10% of the lenghth of
@@ -1482,16 +1616,16 @@ std::optional<SurfaceFeature> MeasuringImpl::get_feature(size_t face_idx, const 
             double limit_sq = std::max(0.025*0.025, std::min(0.5*0.5, 0.1 * 0.1 * len_sq));
 
             if ((point-sp).squaredNorm() < limit_sq)
-                return std::make_optional(SurfaceFeature(sp));
+                return FeatureWithProvenance{SurfaceFeature(sp), prov};
             if ((point-ep).squaredNorm() < limit_sq)
-                return std::make_optional(SurfaceFeature(ep));
+                return FeatureWithProvenance{SurfaceFeature(ep), prov};
         }
-        return std::make_optional(f);
+        return FeatureWithProvenance{f, prov};
     }
 
     // Nothing detected, return the plane as a whole.
     assert(plane.surface_features.back().get_type() == SurfaceFeatureType::Plane);
-    return std::make_optional(plane.surface_features.back());
+    return FeatureWithProvenance{plane.surface_features.back(), plane.feature_provenance.back()};
 }
 
 
@@ -1547,14 +1681,34 @@ std::optional<SurfaceFeature> Measuring::get_feature(size_t face_idx, const Vec3
     return priv->get_feature(face_idx, point);
 }
 
+std::optional<Measuring::FeatureWithProvenance> Measuring::get_feature_with_provenance(size_t face_idx, const Vec3d& point) const
+{
+    return priv->get_feature_with_provenance(face_idx, point);
+}
+
 std::optional<SurfaceFeature> Measuring::get_fillet_arc(size_t face_idx, const Vec3d& point) const
 {
     return priv->get_fillet_arc(face_idx, point);
 }
 
+std::optional<Measuring::FeatureWithProvenance> Measuring::get_fillet_arc_with_provenance(size_t face_idx, const Vec3d& point) const
+{
+    return priv->get_fillet_arc_with_provenance(face_idx, point);
+}
+
 std::optional<ChamferMeasurement> Measuring::get_chamfer(size_t face_idx, const Vec3d& /*point*/) const
 {
     return priv->get_chamfer(face_idx);
+}
+
+GeometryRecognition::GeometryProvenance Measuring::get_chamfer_provenance(const ChamferMeasurement& ch) const
+{
+    return priv->get_chamfer_provenance(ch);
+}
+
+GeometryRecognition::PickDiagnostic Measuring::diagnose_pick_miss(size_t face_idx, const Vec3d& point, bool want_circle) const
+{
+    return priv->diagnose_pick_miss(face_idx, point, want_circle);
 }
 
 // Fit the whole sampled profile in its best-fit PCA plane with coordinates
@@ -1678,7 +1832,7 @@ static std::optional<SurfaceFeature> fit_arc(const std::vector<Vec3d>& points, d
 // A triangulated round-over often consists of a strip of planar quads.
 // Follow opposite edges in both directions, keeping the two profiles
 // separate. A closed strip is the circumference, not the fillet radius.
-std::optional<SurfaceFeature> MeasuringImpl::surface_fillet(size_t id, const Vec3d& point) const
+std::optional<SurfaceFeature> MeasuringImpl::surface_fillet(size_t id, const Vec3d& point, GeometryRecognition::GeometryProvenance* out_prov) const
 {
     if (m_planes[id].facets.empty())
         return {};
@@ -1716,6 +1870,7 @@ std::optional<SurfaceFeature> MeasuringImpl::surface_fillet(size_t id, const Vec
     std::optional<SurfaceFeature> result;
     double closest = std::numeric_limits<double>::max();
     double best_error = std::numeric_limits<double>::max();
+    size_t best_path_size = 0;
     std::vector<std::pair<Link, std::vector<Vec3d>>> profiles;
     for (const Link& edge : seed) {
         const Vec3d a = vertex(edge.from), b = vertex(edge.to);
@@ -1810,6 +1965,7 @@ std::optional<SurfaceFeature> MeasuringImpl::surface_fillet(size_t id, const Vec
         strip_normals.insert(strip_normals.end(), tail_normals.begin(), tail_normals.end());
         double error = std::numeric_limits<double>::max();
         auto fit = fit_arc(path, &error);
+        size_t fit_pts_count = path.size();
         const bool raw_fit_ok = bool(fit);
         if (fit && !is_meridional_arc(*fit, strip_normals))
             fit.reset();
@@ -1833,6 +1989,7 @@ std::optional<SurfaceFeature> MeasuringImpl::surface_fillet(size_t id, const Vec
                 if (sub_fit && is_meridional_arc(*sub_fit, sub_normals) && sub_err < error) {
                     fit = std::move(sub_fit);
                     error = sub_err;
+                    fit_pts_count = sub_path.size();
                 }
             }
         }
@@ -1864,6 +2021,7 @@ std::optional<SurfaceFeature> MeasuringImpl::surface_fillet(size_t id, const Vec
             if (mid && is_meridional_arc(*mid, strip_normals) && mid_error < error * 0.5) {
                 fit = mid;
                 error = mid_error;
+                fit_pts_count = middle.size();
                 if (mid_error < best_error * 0.5)
                     closest = std::numeric_limits<double>::max();
             }
@@ -1876,44 +2034,69 @@ std::optional<SurfaceFeature> MeasuringImpl::surface_fillet(size_t id, const Vec
                 result = fit;
                 closest = distance;
                 best_error = error;
+                best_path_size = fit_pts_count;
             }
         }
+    }
+    if (result && out_prov) {
+        out_prov->kind           = GeometryRecognition::ProvenanceKind::MeshFit;
+        out_prov->local_residual = best_error;
+        out_prov->max_residual   = best_error;
+        out_prov->segment_count  = uint16_t(std::min<size_t>(best_path_size > 1 ? best_path_size - 1 : 0, std::numeric_limits<uint16_t>::max()));
+        out_prov->partial_arc    = true;
     }
     return result;
 }
 
 std::optional<SurfaceFeature> MeasuringImpl::get_fillet_arc(size_t face_idx, const Vec3d& point)
 {
+    auto res = get_fillet_arc_with_provenance(face_idx, point);
+    return res ? std::make_optional(std::move(res->feature)) : std::nullopt;
+}
+
+std::optional<FeatureWithProvenance> MeasuringImpl::get_fillet_arc_with_provenance(size_t face_idx, const Vec3d& point)
+{
     if (face_idx >= m_face_to_plane.size())
-        return {};
+        return std::nullopt;
     // When analytical STEP topology identifies a partial cylindrical fillet (< 180 deg), return its exact radius.
     if (m_step_topo) {
         const uint32_t fid = m_step_topo->face_id_for_triangle(face_idx);
         const OCCTFaceTopology* ft = (fid < m_step_topo->faces.size()) ? &m_step_topo->faces[fid] : nullptr;
         if (ft && ft->kind == OCCTSurfaceKind::Cylinder && ft->radius > 0.) {
             double sweep = 0., h_min = 0., h_max = 0.;
-            if (step_cylinder_span(fid, *ft, sweep, h_min, h_max) && sweep < PI) {
+            uint16_t seg_count = 0;
+            if (step_cylinder_span(fid, *ft, sweep, h_min, h_max, &seg_count) && sweep < PI) {
                 const Vec3d orig(ft->origin[0], ft->origin[1], ft->origin[2]);
                 const Vec3d ax = Vec3d(ft->axis[0], ft->axis[1], ft->axis[2]).normalized();
                 const double h = (point - orig).dot(ax);
-                return SurfaceFeature(SurfaceFeatureType::Circle, orig + h * ax, ax, std::nullopt, ft->radius);
+                GeometryRecognition::GeometryProvenance prov;
+                prov.kind           = GeometryRecognition::ProvenanceKind::StepAnalytical;
+                prov.local_residual = 0.;
+                prov.max_residual   = 0.;
+                prov.segment_count  = seg_count;
+                prov.partial_arc    = true;
+                return FeatureWithProvenance{
+                    SurfaceFeature(SurfaceFeatureType::Circle, orig + h * ax, ax, std::nullopt, ft->radius),
+                    prov
+                };
             }
         }
     }
     const size_t id = m_face_to_plane[face_idx];
     // Fast O(1) rejection for already-cached cylindrical bore/boss planes.
     if (id < m_plane_to_cylinder.size() && m_plane_to_cylinder[id] >= 0)
-        return {};
+        return std::nullopt;
     const auto &plane = m_planes[id];
-    if (auto direct = surface_fillet(id, point)) {
+    GeometryRecognition::GeometryProvenance prov;
+    if (auto direct = surface_fillet(id, point, &prov)) {
         // On a true cylinder, surface_fillet can only curve around the cylinder's own
         // axis; verify only that single axis (<< 1 us on revolved fillets, caches the
         // entire cylinder on the 1st bore face so all remaining bore faces reject in O(1)).
         const Vec3d arc_ax = std::get<2>(direct->get_circle()).normalized();
         if (id < m_plane_to_cylinder.size() && m_plane_to_cylinder[id] == -2 &&
             try_cylinder_axis(id, arc_ax) != nullptr)
-            return {};
-        return direct;
+            return std::nullopt;
+        return FeatureWithProvenance{*direct, prov};
     }
     // Tiny Boolean sliver triangles (1-4 facets) on a fillet band can have normals
     // slightly outside is_same_normal (0.05-1.0 deg, or slightly more at large world
@@ -1977,7 +2160,8 @@ std::optional<SurfaceFeature> MeasuringImpl::get_fillet_arc(size_t face_idx, con
             for (const auto &[len2, np] : nbs) {
                 if (!seen.insert(np).second)
                     continue;
-                if (auto arc = surface_fillet(np, point)) {
+                GeometryRecognition::GeometryProvenance sliver_prov;
+                if (auto arc = surface_fillet(np, point, &sliver_prov)) {
                     const auto [center, radius, arc_n] = arc->get_circle();
                     const Vec3d arc_nu = arc_n.normalized();
                     if (np < m_plane_to_cylinder.size()) {
@@ -1993,7 +2177,7 @@ std::optional<SurfaceFeature> MeasuringImpl::get_fillet_arc(size_t face_idx, con
                     if (std::abs(arc_nu.dot(seed_n)) <= max_arc_ndot &&
                         axial_err <= feature_hover_limit &&
                         radial_err <= std::max(0.015, 0.03 * radius))
-                        return arc;
+                        return FeatureWithProvenance{*arc, sliver_prov};
                 }
                 if (m_planes[np].facets.size() <= 4 && seen.size() < 8)
                     queue.push_back(np);
@@ -2001,13 +2185,15 @@ std::optional<SurfaceFeature> MeasuringImpl::get_fillet_arc(size_t face_idx, con
         }
     }
     if (get_cylinder(id) != nullptr)
-        return {};
+        return std::nullopt;
     if (!m_planes[id].features_extracted)
         extract_features(int(id));
     const std::vector<Vec3d> *border = nullptr;
+    size_t border_idx = 0;
     int hit = 0;
     double best = feature_hover_limit * feature_hover_limit;
-    for (const auto &loop : plane.borders) {
+    for (size_t bi = 0; bi < plane.borders.size(); ++bi) {
+        const auto &loop = plane.borders[bi];
         for (size_t i = 0; i < loop.size(); ++i) {
             const Vec3d d = loop[(i+1)%loop.size()] - loop[i];
             if (d.squaredNorm() < 1e-14)
@@ -2017,12 +2203,13 @@ std::optional<SurfaceFeature> MeasuringImpl::get_fillet_arc(size_t face_idx, con
             if (dist < best) {
                 best = dist;
                 border = &loop;
+                border_idx = bi;
                 hit = int(i);
             }
         }
     }
     if (!border || border->size() < 4)
-        return {};
+        return std::nullopt;
     const int n = int(border->size());
     auto at = [&](int i) -> const Vec3d& { return (*border)[(i + n) % n]; };
     auto turn = [&](int i) {
@@ -2046,62 +2233,37 @@ std::optional<SurfaceFeature> MeasuringImpl::get_fillet_arc(size_t face_idx, con
             std::vector<Vec3d> samples;
             for (int i = first; i <= last; ++i)
                 samples.push_back(at(i));
-            if (auto circle = fit_arc(samples))
-                return circle;
+            double fit_err = 0.;
+            if (auto circle = fit_arc(samples, &fit_err)) {
+                const bool is_open = m_allow_open_boundaries &&
+                    ((border_idx < plane.border_is_open.size() && plane.border_is_open[border_idx]) || plane.has_open_boundary);
+                GeometryRecognition::GeometryProvenance cap_prov;
+                cap_prov.kind           = is_open ? GeometryRecognition::ProvenanceKind::SectionCut : GeometryRecognition::ProvenanceKind::MeshFit;
+                cap_prov.local_residual = fit_err;
+                cap_prov.max_residual   = fit_err;
+                cap_prov.segment_count  = uint16_t(std::min<size_t>(samples.size() > 1 ? samples.size() - 1 : 0, std::numeric_limits<uint16_t>::max()));
+                cap_prov.partial_arc    = true;
+                return FeatureWithProvenance{*circle, cap_prov};
+            }
         }
-    return {};
+    return std::nullopt;
 }
 
 static std::optional<std::tuple<Vec3d, double, Vec3d>> fit_closed_circle(const std::vector<Vec3d>& points)
 {
     if (points.size() < 8)
         return {};
-    Vec3d centroid = Vec3d::Zero();
-    for (const Vec3d& p : points)
-        centroid += p;
-    centroid /= double(points.size());
-
-    // Find best-fit plane normal via smallest eigenvector of 3x3 covariance matrix.
-    Eigen::Matrix3d cov3 = Eigen::Matrix3d::Zero();
-    for (const Vec3d& p : points) {
-        const Vec3d d = p - centroid;
-        cov3 += d * d.transpose();
-    }
-    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(cov3);
-    if (eig.info() != Eigen::Success)
+    const auto fit = GeometryRecognition::fit_circle_pca_2d(points);
+    if (!fit || fit->radius < 1e-4)
         return {};
-    const Vec3d normal = eig.eigenvectors().col(0).normalized();
-    const Vec3d u = eig.eigenvectors().col(2).normalized();
-    const Vec3d v = normal.cross(u).normalized();
-
-    Eigen::Matrix2d cov2 = Eigen::Matrix2d::Zero();
-    Vec2d rhs = Vec2d::Zero();
+    const double tol = std::max(0.005, fit->radius * 0.008);
+    const double plane_tol = std::max(0.005, fit->radius * 0.005);
     for (const Vec3d& p : points) {
-        const Vec3d d = p - centroid;
-        if (std::abs(d.dot(normal)) > 0.05)
-            return {};
-        const Vec2d q(d.dot(u), d.dot(v));
-        cov2 += q * q.transpose();
-        rhs += q.squaredNorm() * q;
-    }
-    if (cov2.determinant() <= 1e-10 * cov2.trace() * cov2.trace())
-        return {};
-    const Vec2d c2 = 0.5 * cov2.inverse() * rhs;
-    const Vec3d center = centroid + c2.x() * u + c2.y() * v;
-    double radius = 0.;
-    for (const Vec3d& p : points)
-        radius += (p - center).norm();
-    radius /= double(points.size());
-    if (!std::isfinite(radius) || radius < 1e-4)
-        return {};
-    const double tol = std::max(0.005, radius * 0.008);
-    double plane_tol = std::max(0.005, radius * 0.005);
-    for (const Vec3d& p : points) {
-        const Vec3d r = p - center;
-        if (std::abs(r.norm() - radius) > tol || std::abs(normal.dot(r)) > plane_tol)
+        const Vec3d r = p - fit->center;
+        if (std::abs(r.norm() - fit->radius) > tol || std::abs(fit->normal.dot(r)) > plane_tol)
             return {};
     }
-    return std::make_tuple(center, radius, normal);
+    return std::make_tuple(fit->center, fit->radius, fit->normal);
 }
 
 std::optional<ChamferMeasurement> MeasuringImpl::conical_chamfer(size_t id) const
@@ -2570,6 +2732,419 @@ std::optional<SurfaceFeature> MeasuringImpl::get_plane(size_t face_idx) const
     const Vec3d anchor = m_its.vertices[m_its.indices[face_idx][0]].cast<double>();
     return SurfaceFeature(SurfaceFeatureType::Plane, m_planes[plane_idx].normal, anchor,
         std::nullopt, double(plane_idx));
+}
+
+GeometryRecognition::GeometryProvenance MeasuringImpl::get_chamfer_provenance(const ChamferMeasurement& ch) const
+{
+    GeometryRecognition::GeometryProvenance prov;
+    if (ch.facets.empty())
+        return prov;
+
+    auto vertex = [&](int idx) -> Vec3d { return m_its.vertices[size_t(idx)].cast<double>(); };
+
+    if (m_step_topo) {
+        bool all_match = true;
+        for (int fi : ch.facets) {
+            if (fi < 0 || size_t(fi) >= m_its.indices.size()) {
+                all_match = false;
+                break;
+            }
+            const OCCTFaceTopology* ft = m_step_topo->face_for_triangle(size_t(fi));
+            if (!ft || (ch.conical ? (ft->kind != OCCTSurfaceKind::Cone || ft->semi_angle <= 0.)
+                                   : (ft->kind != OCCTSurfaceKind::Plane))) {
+                all_match = false;
+                break;
+            }
+        }
+        if (all_match) {
+            prov.kind           = GeometryRecognition::ProvenanceKind::StepAnalytical;
+            prov.local_residual = 0.;
+            prov.max_residual   = 0.;
+            prov.partial_arc    = false;
+            if (ch.conical && ch.axis.squaredNorm() > 1e-12) {
+                const Vec3d ax = ch.axis.normalized();
+                const auto basis = orthonormal_basis(ax);
+                std::vector<double> angles;
+                angles.reserve(ch.facets.size() * 3u);
+                for (int fi : ch.facets) {
+                    const auto& t = m_its.indices[size_t(fi)];
+                    for (int k = 0; k < 3; ++k) {
+                        const Vec3d d = vertex(t[k]) - ch.center;
+                        const Vec3d r = d - d.dot(ax) * ax;
+                        if (r.squaredNorm() > 1e-12)
+                            angles.push_back(std::atan2(r.dot(basis[1]), r.dot(basis[0])));
+                    }
+                }
+                if (angles.size() >= 2) {
+                    std::sort(angles.begin(), angles.end());
+                    size_t distinct = ((angles.front() + 2. * PI) - angles.back() > 5e-4) ? 1u : 0u;
+                    for (size_t i = 1; i < angles.size(); ++i)
+                        if (angles[i] - angles[i - 1] > 5e-4)
+                            ++distinct;
+                    prov.segment_count = uint16_t(std::min<size_t>(distinct, std::numeric_limits<uint16_t>::max()));
+                }
+            }
+            return prov;
+        }
+    }
+
+    prov.kind        = GeometryRecognition::ProvenanceKind::MeshFit;
+    prov.partial_arc = false;
+
+    if (ch.conical && ch.axis.squaredNorm() > 1e-12) {
+        const Vec3d ax = ch.axis.normalized();
+        const auto basis = orthonormal_basis(ax);
+        std::vector<int> verts;
+        verts.reserve(ch.facets.size() * 3u);
+        for (int fi : ch.facets) {
+            if (fi < 0 || size_t(fi) >= m_its.indices.size())
+                continue;
+            const auto& t = m_its.indices[size_t(fi)];
+            verts.push_back(t[0]);
+            verts.push_back(t[1]);
+            verts.push_back(t[2]);
+        }
+        std::sort(verts.begin(), verts.end());
+        verts.erase(std::unique(verts.begin(), verts.end()), verts.end());
+        double h_min = std::numeric_limits<double>::infinity();
+        double h_max = -std::numeric_limits<double>::infinity();
+        for (int vi : verts) {
+            const double h = (vertex(vi) - ch.center).dot(ax);
+            h_min = std::min(h_min, h);
+            h_max = std::max(h_max, h);
+        }
+        const double h_inner = (std::abs(h_max) >= std::abs(h_min)) ? h_max : h_min;
+        std::vector<double> angles;
+        angles.reserve(verts.size());
+        double max_err = 0.;
+        for (int vi : verts) {
+            const Vec3d d = vertex(vi) - ch.center;
+            const double h = d.dot(ax);
+            const Vec3d rv = d - h * ax;
+            const double r = rv.norm();
+            if (r > 1e-9)
+                angles.push_back(std::atan2(rv.dot(basis[1]), rv.dot(basis[0])));
+            const double t = std::abs(h_inner) > 1e-9 ? std::clamp(h / h_inner, 0., 1.) : 0.;
+            const double r_exp = (1. - t) * ch.outer_radius + t * ch.inner_radius;
+            max_err = std::max(max_err, std::abs(r - r_exp));
+        }
+        if (angles.size() >= 2) {
+            std::sort(angles.begin(), angles.end());
+            size_t distinct = ((angles.front() + 2. * PI) - angles.back() > 5e-4) ? 1u : 0u;
+            for (size_t i = 1; i < angles.size(); ++i)
+                if (angles[i] - angles[i - 1] > 5e-4)
+                    ++distinct;
+            prov.segment_count = uint16_t(std::min<size_t>(distinct, std::numeric_limits<uint16_t>::max()));
+        }
+        double local_err = max_err;
+        if (ch.plane_idx >= 0 && size_t(ch.plane_idx) < m_planes.size()) {
+            local_err = 0.;
+            for (int fi : m_planes[size_t(ch.plane_idx)].facets) {
+                const auto& tri = m_its.indices[size_t(fi)];
+                for (int k = 0; k < 3; ++k) {
+                    const Vec3d d = vertex(tri[k]) - ch.center;
+                    const double h = d.dot(ax);
+                    const double r = (d - h * ax).norm();
+                    const double t = std::abs(h_inner) > 1e-9 ? std::clamp(h / h_inner, 0., 1.) : 0.;
+                    const double r_exp = (1. - t) * ch.outer_radius + t * ch.inner_radius;
+                    local_err = std::max(local_err, std::abs(r - r_exp));
+                }
+            }
+        }
+        prov.local_residual = local_err;
+        prov.max_residual   = max_err;
+        return prov;
+    }
+
+    // Straight planar chamfer.
+    Vec3d plane_n = Vec3d::Zero();
+    if (ch.plane_idx >= 0 && size_t(ch.plane_idx) < m_planes.size())
+        plane_n = m_planes[size_t(ch.plane_idx)].normal;
+    else if (!ch.facets.empty()) {
+        const auto& t = m_its.indices[size_t(ch.facets.front())];
+        plane_n = (vertex(t[1]) - vertex(t[0])).cross(vertex(t[2]) - vertex(t[0])).normalized();
+    }
+    double max_err = 0.;
+    if (plane_n.squaredNorm() > 1e-12) {
+        for (int fi : ch.facets) {
+            if (fi < 0 || size_t(fi) >= m_its.indices.size())
+                continue;
+            const auto& t = m_its.indices[size_t(fi)];
+            for (int k = 0; k < 3; ++k)
+                max_err = std::max(max_err, std::abs(plane_n.dot(vertex(t[k]) - ch.center)));
+        }
+    }
+    prov.local_residual = max_err;
+    prov.max_residual   = max_err;
+    return prov;
+}
+
+GeometryRecognition::PickDiagnostic MeasuringImpl::diagnose_pick_miss(size_t face_idx, const Vec3d& point, bool want_circle)
+{
+    using Reason = GeometryRecognition::PickMissReason;
+    GeometryRecognition::PickDiagnostic diag;
+    if (face_idx >= m_face_to_plane.size()) {
+        diag.reason = Reason::UnsupportedGeometry;
+        return diag;
+    }
+
+    const size_t plane_id = m_face_to_plane[face_idx];
+    const PlaneData& plane = m_planes[plane_id];
+
+    auto is_step_cyl_tri = [&](size_t ti) -> bool {
+        if (!m_step_topo)
+            return false;
+        const OCCTFaceTopology* ft = m_step_topo->face_for_triangle(ti);
+        return ft && ft->kind == OCCTSurfaceKind::Cylinder && ft->radius > 0.;
+    };
+
+    if (want_circle) {
+        // 1. Check if face_idx is on a coarse (< 24 seg) cylindrical bore/boss wall without STEP cylinder.
+        if (!is_step_cyl_tri(face_idx) && !plane.facets.empty() && plane.facets.size() <= 256 &&
+            (plane_id >= m_plane_to_cylinder.size() || m_plane_to_cylinder[plane_id] < 0)) {
+            const Vec3d seed_n = plane.normal;
+            const double cos_coarse = std::cos(65.0 * PI / 180.);
+            Vec3d cand_ax = Vec3d::Zero();
+            double best_len2 = 0.;
+            for (int f : plane.facets) {
+                const auto& t = m_its.indices[size_t(f)];
+                for (int k = 0; k < 3; ++k) {
+                    const int other = m_face_neighbors[size_t(f)][k];
+                    if (other < 0)
+                        continue;
+                    const size_t np = m_face_to_plane[size_t(other)];
+                    if (np == plane_id || m_planes[np].facets.empty())
+                        continue;
+                    const Vec3d& nn = m_planes[np].normal;
+                    if (seed_n.dot(nn) < cos_coarse)
+                        continue;
+                    const Vec3d e = m_its.vertices[size_t(t[(k + 1) % 3])].cast<double>() - m_its.vertices[size_t(t[k])].cast<double>();
+                    const double len2 = e.squaredNorm();
+                    if (len2 > best_len2) {
+                        const Vec3d eu = e / std::sqrt(len2);
+                        if (std::abs(eu.dot(seed_n)) <= 0.05 && std::abs(eu.dot(nn)) <= 0.05) {
+                            best_len2 = len2;
+                            cand_ax = eu;
+                        }
+                    }
+                }
+            }
+            if (best_len2 > 1e-10) {
+                const uint32_t fgen = next_facet_gen();
+                const uint32_t pgen = next_plane_gen();
+                auto& cyl_facets = m_cyl_facets_buf;
+                auto& cyl_planes = m_cyl_planes_buf;
+                cyl_facets.clear();
+                cyl_planes.clear();
+                m_plane_stamp[plane_id] = pgen;
+                cyl_planes.push_back(plane_id);
+                for (int f : plane.facets) {
+                    m_facet_stamp[size_t(f)] = fgen;
+                    cyl_facets.push_back(f);
+                }
+                for (size_t qi = 0; qi < cyl_facets.size() && cyl_facets.size() <= 4096; ++qi) {
+                    const int f = cyl_facets[qi];
+                    const size_t pf = m_face_to_plane[size_t(f)];
+                    const Vec3d& nf = m_planes[pf].normal;
+                    for (int k = 0; k < 3; ++k) {
+                        const int other = m_face_neighbors[size_t(f)][k];
+                        if (other < 0 || m_facet_stamp[size_t(other)] == fgen)
+                            continue;
+                        const size_t np = m_face_to_plane[size_t(other)];
+                        if (np != pf) {
+                            const Vec3d& nn = m_planes[np].normal;
+                            if (std::abs(nn.dot(cand_ax)) > 0.04 || nf.dot(nn) < cos_coarse)
+                                continue;
+                            if (m_plane_stamp[np] != pgen) {
+                                m_plane_stamp[np] = pgen;
+                                cyl_planes.push_back(np);
+                            }
+                        }
+                        m_facet_stamp[size_t(other)] = fgen;
+                        cyl_facets.push_back(other);
+                    }
+                }
+                if (cyl_planes.size() >= 3 && cyl_planes.size() < 24) {
+                    std::vector<int> verts;
+                    verts.reserve(cyl_facets.size() * 3);
+                    for (int f : cyl_facets) {
+                        const auto& t = m_its.indices[size_t(f)];
+                        verts.push_back(t[0]);
+                        verts.push_back(t[1]);
+                        verts.push_back(t[2]);
+                    }
+                    std::sort(verts.begin(), verts.end());
+                    verts.erase(std::unique(verts.begin(), verts.end()), verts.end());
+                    std::vector<Vec3d> ring_pts;
+                    for (int vi : verts) {
+                        const Vec3d p = m_its.vertices[size_t(vi)].cast<double>();
+                        const Vec3d proj = p - p.dot(cand_ax) * cand_ax;
+                        if (std::none_of(ring_pts.begin(), ring_pts.end(), [&](const Vec3d& q) { return (q - proj).squaredNorm() < 1e-8; }))
+                            ring_pts.push_back(proj);
+                    }
+                    if (ring_pts.size() >= 3 && ring_pts.size() < 24) {
+                        if (auto fit = GeometryRecognition::fit_circle_pca_2d(ring_pts, &cand_ax)) {
+                            if (fit->radius >= 0.02 && fit->max_residual <= std::max(0.05, 0.05 * fit->radius)) {
+                                std::vector<double> angs;
+                                angs.reserve(ring_pts.size());
+                                const auto basis = orthonormal_basis(cand_ax);
+                                for (const Vec3d& p : ring_pts) {
+                                    const Vec3d d = p - fit->center;
+                                    angs.push_back(std::atan2(d.dot(basis[1]), d.dot(basis[0])));
+                                }
+                                std::sort(angs.begin(), angs.end());
+                                double max_gap = (angs.front() + 2. * PI) - angs.back();
+                                for (size_t i = 1; i < angs.size(); ++i)
+                                    max_gap = std::max(max_gap, angs[i] - angs[i - 1]);
+                                if (2. * PI - max_gap >= 1.5 * PI) {
+                                    diag.reason = Reason::InsufficientTessellation;
+                                    diag.candidate_count = 1;
+                                    diag.min_segment_count = uint16_t(ring_pts.size());
+                                    return diag;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Inspect planar boundary loops around `point` on `plane_id`.
+        if (!plane.features_extracted)
+            extract_features(int(plane_id));
+
+        const double loop_search_limit = std::max(feature_hover_limit * 4.0, 2.0);
+        uint16_t min_coarse_corners = std::numeric_limits<uint16_t>::max();
+        size_t coarse_loop_count = 0;
+
+        for (const std::vector<Vec3d>& border : plane.borders) {
+            if (border.size() < 3)
+                continue;
+            double min_seg_dist2 = std::numeric_limits<double>::max();
+            const Vec3d& b_orig = border.front();
+            Vec3d area_vec = Vec3d::Zero();
+            for (size_t i = 0; i < border.size(); ++i) {
+                const Vec3d& a = border[i];
+                const Vec3d& b = border[(i + 1) % border.size()];
+                area_vec += (a - b_orig).cross(b - b_orig);
+                const Vec3d ab = b - a;
+                const double len2 = ab.squaredNorm();
+                const double t = len2 > 1e-14 ? std::clamp((point - a).dot(ab) / len2, 0., 1.) : 0.;
+                min_seg_dist2 = std::min(min_seg_dist2, (point - (a + t * ab)).squaredNorm());
+            }
+            if (min_seg_dist2 > loop_search_limit * loop_search_limit)
+                continue;
+
+            const std::vector<Vec3d> corners = GeometryRecognition::extract_loop_corners(border, 5e-4);
+            if (corners.size() < 3 || corners.size() >= 24)
+                continue;
+
+            bool has_step_cyl = false;
+            if (m_step_topo) {
+                const double p_dist_tol = 1e-3;
+                for (int fi : plane.facets) {
+                    const auto& tri = m_its.indices[size_t(fi)];
+                    for (int k = 0; k < 3; ++k) {
+                        const int nb = m_face_neighbors[size_t(fi)][k];
+                        if (nb < 0 || m_face_to_plane[size_t(nb)] == plane_id)
+                            continue;
+                        const Vec3d p0 = m_its.vertices[size_t(tri[k])].cast<double>();
+                        const Vec3d p1 = m_its.vertices[size_t(tri[(k + 1) % 3])].cast<double>();
+                        for (size_t bi = 0; bi < border.size(); ++bi) {
+                            const Vec3d& ba = border[bi];
+                            const Vec3d& bb = border[(bi + 1) % border.size()];
+                            if (((p0 - ba).squaredNorm() <= p_dist_tol * p_dist_tol && (p1 - bb).squaredNorm() <= p_dist_tol * p_dist_tol) ||
+                                ((p0 - bb).squaredNorm() <= p_dist_tol * p_dist_tol && (p1 - ba).squaredNorm() <= p_dist_tol * p_dist_tol)) {
+                                if (is_step_cyl_tri(size_t(nb))) {
+                                    has_step_cyl = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (has_step_cyl)
+                            break;
+                    }
+                    if (has_step_cyl)
+                        break;
+                }
+            }
+            if (has_step_cyl)
+                continue;
+
+            const bool is_inner = area_vec.dot(plane.normal) < 0.;
+            bool regular_small_poly = false;
+            if (is_inner && (corners.size() == 3 || corners.size() == 4)) {
+                auto approx_len = [](double a, double b) {
+                    const double m = std::max(a, b);
+                    return m > 1e-9 && std::abs(a - b) <= std::max(1e-4, 0.05 * m);
+                };
+                const double len0 = (corners.front() - corners.back()).norm();
+                regular_small_poly = true;
+                for (size_t i = 1; i < corners.size(); ++i) {
+                    if (!approx_len((corners[i] - corners[i - 1]).norm(), len0)) {
+                        regular_small_poly = false;
+                        break;
+                    }
+                }
+            }
+            if ((is_inner && (corners.size() >= 5 || regular_small_poly)) || (!is_inner && corners.size() >= 5)) {
+                if (auto fit = GeometryRecognition::fit_circle_pca_2d(corners, &plane.normal)) {
+                    if (fit->radius >= 0.02 && fit->max_residual <= std::max(0.05, 0.05 * fit->radius)) {
+                        ++coarse_loop_count;
+                        min_coarse_corners = std::min<uint16_t>(min_coarse_corners, uint16_t(corners.size()));
+                    }
+                }
+            }
+        }
+        if (coarse_loop_count > 0) {
+            diag.reason = Reason::InsufficientTessellation;
+            diag.candidate_count = coarse_loop_count;
+            diag.min_segment_count = min_coarse_corners;
+            return diag;
+        }
+
+        // 3. Check for ambiguous competing features near `point`.
+        const SurfaceFeature point_sf(point);
+        std::vector<std::pair<double, SurfaceFeatureType>> close_feats;
+        for (size_t i = 0; i + 1 < plane.surface_features.size(); ++i) {
+            const MeasurementResult res = get_measurement(plane.surface_features[i], point_sf);
+            if (res.distance_strict && res.distance_strict->dist < feature_hover_limit)
+                close_feats.emplace_back(res.distance_strict->dist, plane.surface_features[i].get_type());
+        }
+        std::sort(close_feats.begin(), close_feats.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        size_t circle_cands = 0;
+        for (const auto& [d, t] : close_feats)
+            if (t == SurfaceFeatureType::Circle)
+                ++circle_cands;
+        if (circle_cands >= 2 || (close_feats.size() >= 2 && (close_feats[1].first - close_feats[0].first) < 0.15)) {
+            diag.reason = Reason::AmbiguousCandidates;
+            diag.candidate_count = close_feats.size();
+            return diag;
+        }
+
+        diag.reason = Reason::UnsupportedGeometry;
+        return diag;
+    }
+
+    // want_circle == false (e.g., Chamfer pick miss)
+    if (!plane.features_extracted)
+        extract_features(int(plane_id));
+    const SurfaceFeature point_sf(point);
+    size_t close_edges = 0;
+    for (size_t i = 0; i + 1 < plane.surface_features.size(); ++i) {
+        if (plane.surface_features[i].get_type() == SurfaceFeatureType::Edge) {
+            const MeasurementResult res = get_measurement(plane.surface_features[i], point_sf);
+            if (res.distance_strict && res.distance_strict->dist < feature_hover_limit)
+                ++close_edges;
+        }
+    }
+    if (close_edges >= 2) {
+        diag.reason = Reason::AmbiguousCandidates;
+        diag.candidate_count = close_edges;
+        return diag;
+    }
+    diag.reason = Reason::UnsupportedGeometry;
+    return diag;
 }
 
 std::optional<SurfaceFeature> Measuring::get_plane(size_t face_idx) const

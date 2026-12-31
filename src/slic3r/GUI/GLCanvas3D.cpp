@@ -3864,6 +3864,7 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
     const bool mesh_feature_picking = m_gizmos.get_current_type() == GLGizmosManager::EdgeFinish ||
         m_gizmos.get_current_type() == GLGizmosManager::FaceEdit ||
         m_gizmos.get_current_type() == GLGizmosManager::HoleEdit ||
+        m_gizmos.get_current_type() == GLGizmosManager::HoleManager ||
         (transparency && transparency->picking_faces()) || (measure && measure->uses_click_to_pick());
 
     int selected_object_idx = m_selection.get_object_idx();

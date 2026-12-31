@@ -16,6 +16,7 @@
 #include <cassert>
 #include <cstdlib>
 
+#include "GeometryRecognition.hpp"
 #include "Point.hpp"
 #include "libslic3r/libslic3r.h"
 
@@ -139,11 +140,18 @@ struct ChamferMeasurement {
     std::vector<int> facets;
 };
 
+struct FeatureWithProvenance {
+    SurfaceFeature                          feature;
+    GeometryRecognition::GeometryProvenance provenance;
+};
+
 class MeasuringImpl;
 
 
 class Measuring {
 public:
+    using FeatureWithProvenance = Measure::FeatureWithProvenance;
+
     // Construct the measurement object on a given its, optionally attaching matching analytical STEP topology.
     explicit Measuring(const indexed_triangle_set& its, bool allow_open_boundaries = false, const StepTopology* step_topo = nullptr);
     ~Measuring();
@@ -152,8 +160,12 @@ public:
     // Given a face_idx where the mouse cursor points, return a feature that
     // should be highlighted (if any).
     std::optional<SurfaceFeature> get_feature(size_t face_idx, const Vec3d& point) const;
+    std::optional<FeatureWithProvenance> get_feature_with_provenance(size_t face_idx, const Vec3d& point) const;
     std::optional<SurfaceFeature> get_fillet_arc(size_t face_idx, const Vec3d& point) const;
+    std::optional<FeatureWithProvenance> get_fillet_arc_with_provenance(size_t face_idx, const Vec3d& point) const;
     std::optional<ChamferMeasurement> get_chamfer(size_t face_idx, const Vec3d& point) const;
+    GeometryRecognition::GeometryProvenance get_chamfer_provenance(const ChamferMeasurement& ch) const;
+    GeometryRecognition::PickDiagnostic diagnose_pick_miss(size_t face_idx, const Vec3d& point, bool want_circle) const;
     std::optional<SurfaceFeature> get_plane(size_t face_idx) const;
 
     // Return total number of planes.

@@ -30419,3 +30419,360 @@ msgstr "高亮定位"
 
 msgid "Replaying model edits..."
 msgstr "正在重放模型编辑步骤…"
+
+msgid "+X: Principal axis"
+msgstr "+X：主轴方向"
+
+msgid "+X: Straight edge"
+msgstr "+X：直边"
+
+msgid "+X: Two holes"
+msgstr "+X：两孔连线"
+
+msgid "Added"
+msgstr "新增"
+
+msgid "All diameters"
+msgstr "全部直径"
+
+msgid "All statuses"
+msgstr "全部状态"
+
+msgid "All types"
+msgstr "全部孔型"
+
+msgid "Analyzing holes..."
+msgstr "正在识别孔特征..."
+
+msgid "Blind"
+msgstr "盲孔"
+
+msgid "CSV files (*.csv)|*.csv"
+msgstr "CSV 文件 (*.csv)|*.csv"
+
+msgid "Cancel pick"
+msgstr "取消拾取"
+
+msgid "Click a face corner to set datum origin."
+msgstr "点击平面角点以设置基准原点。"
+
+msgid "Click a hole to set datum origin."
+msgstr "点击圆孔以设置基准原点。"
+
+msgid "Click a mesh vertex to set datum origin."
+msgstr "点击网格顶点以设置基准原点。"
+
+msgid "Click a planar face to set datum +Z."
+msgstr "点击平面以设置基准 +Z 法向。"
+
+msgid "Click a straight edge to align +X."
+msgstr "点击直边以对齐 +X 轴方向。"
+
+msgid "Click first hole center for +X direction."
+msgstr "点击第一个孔心作为 +X 轴起点。"
+
+msgid "Click second hole center for +X direction."
+msgstr "点击第二个孔心确定 +X 轴方向。"
+
+msgid "Conical bevel"
+msgstr "锥形倒角"
+
+msgid "Counterbore"
+msgstr "柱形沉孔"
+
+msgid "Countersink"
+msgstr "锥形沉孔"
+
+msgid "Custom datum"
+msgstr "自定义基准"
+
+msgid "Datum +X axis aligned to edge."
+msgstr "已将基准 +X 轴对齐到所选直边。"
+
+msgid "Datum +X axis set from two holes."
+msgstr "已根据两孔连线设置基准 +X 轴。"
+
+msgid "Datum +X flipped."
+msgstr "已翻转基准 +X 轴。"
+
+msgid "Datum +Y reversed (right-hand rule preserved)."
+msgstr "已反向基准 +Y 轴（保持右手定则）。"
+
+msgid "Datum +Z flipped."
+msgstr "已翻转基准 +Z 轴。"
+
+msgid "Datum origin set to hole center."
+msgstr "已将基准原点设为孔心。"
+
+msgid "Datum origin updated."
+msgstr "已更新基准原点。"
+
+msgid "Datum plane (+Z) updated."
+msgstr "已更新基准面 (+Z)。"
+
+msgid "Default datum"
+msgstr "默认基准"
+
+msgid "Default datum (customizable)"
+msgstr "默认基准（可自定义）"
+
+msgid "Edit engineering datum"
+msgstr "编辑工程基准"
+
+msgid "Export CSV"
+msgstr "导出 CSV"
+
+msgid "Export Hole Table as CSV"
+msgstr "将孔表导出为 CSV"
+
+msgid "Failed to export CSV file."
+msgstr "导出 CSV 文件失败。"
+
+msgid "Flat bottom"
+msgstr "平底"
+
+msgid "Flip +X"
+msgstr "翻转 +X"
+
+msgid "Flip +Z"
+msgstr "翻转 +Z"
+
+msgid "Geometry source: [%s]"
+msgstr "识别来源：[%s]"
+
+msgid "Geometry source: [%s] (%d segs)"
+msgstr "识别来源：[%s]（%d 段）"
+
+msgid "Go to Hole Edit"
+msgstr "转到孔编辑"
+
+msgid "Hole Manager"
+msgstr "孔管理器"
+
+msgid "Hole recognition requires a valid closed solid mesh."
+msgstr "孔识别需要有效的闭合流形实体网格。"
+
+msgid "Hole rim Ø %.3f mm [%s, %d segs]"
+msgstr "孔口 Ø %.3f mm [%s，%d 段]"
+
+msgid "Hole table exported to CSV."
+msgstr "已将孔表导出为 CSV。"
+
+msgid "Mesh edge has too few segments (%d < 24) for reliable auto-detection. Switch to Three-point circle or import STEP."
+msgstr "网格边分段数过少（%d < 24），无法可靠自动识圆；请切换为三点定圆或导入 STEP。"
+
+msgid "Mesh edge has too few segments (<24) for direct circle pick. Switch to Three-point selection or import STEP."
+msgstr "网格边分段数过少（<24），无法直接识圆；请切换为三点选圆或导入 STEP。"
+
+msgid "Mesh edge has too few segments (< 24) for reliable auto-detection. Switch to Three-point circle or import STEP."
+msgstr "网格边分段数过少（< 24），无法可靠自动识圆；请切换为三点定圆或导入 STEP。"
+
+msgid "Mesh fit"
+msgstr "网格拟合"
+
+msgid "Missing"
+msgstr "缺失"
+
+msgid "Multi-volume/multi-instance part: Hole Edit quick-jump requires a single independent part."
+msgstr "多实体/多实例零件：快速跳转孔编辑仅支持单个独立零件。"
+
+msgid "Multiple candidate edges nearby. Zoom in or rotate view to isolate the chamfer."
+msgstr "附近存在多个候选边，请放大或旋转视角以隔离目标倒角。"
+
+msgid "Multiple candidate features nearby. Zoom in, rotate view, or switch to Three-point circle."
+msgstr "附近存在多个候选特征，请放大、旋转视角或切换为三点定圆。"
+
+msgid "Multiple edges nearby. Rotate/zoom view or switch to Two-point / Three-point selection."
+msgstr "附近存在多条候选边，请旋转/缩放视角或切换为两点/三点选边。"
+
+msgid "Needs Review"
+msgstr "待复核"
+
+msgid "No circular edge or fillet arc was detected here. Switch to Three-point circle to pick manually."
+msgstr "此处未检测到圆边或圆角弧，请切换为三点定圆手动拾取。"
+
+msgid "No cylindrical holes detected on this part."
+msgstr "当前零件未检测到圆柱孔特征。"
+
+msgid "No machinable straight or circular edge here. Click a sharp edge or switch to Three-point."
+msgstr "此处无可加工的直边或圆边，请点击锐边或切换为三点模式。"
+
+msgid "No surface under cursor. Click directly on the part."
+msgstr "光标下无模型表面，请直接点击零件表面。"
+
+msgid "Non-uniform scaling active; orthogonal datum & circularity distorted."
+msgstr "当前启用了非均匀缩放，正交基准与圆度已失真。"
+
+msgid "Origin: Hole center"
+msgstr "原点：孔心"
+
+msgid "Origin: Mesh vertex"
+msgstr "原点：网格顶点"
+
+msgid "Origin: Plane corner"
+msgstr "原点：平面角点"
+
+msgid "Outer rim Ø %.3f mm [%s, %d segs]"
+msgstr "外缘 Ø %.3f mm [%s，%d 段]"
+
+msgid "Pending..."
+msgstr "排队中..."
+
+msgid "Perpendicular Holes (H#)"
+msgstr "垂直孔列表 (H#)"
+
+msgid "Pick datum plane (+Z)"
+msgstr "拾取基准面 (+Z)"
+
+msgid "Planar shoulder"
+msgstr "平面台阶"
+
+msgid "Principal axis (+X) applied."
+msgstr "已应用主轴方向 (+X)。"
+
+msgid "Recognizing circular rims... wait or retry in a moment."
+msgstr "正在识别圆孔边缘...请稍候或重试。"
+
+msgid "Recognizing geometry... wait or retry in a moment."
+msgstr "正在识别几何特征...请稍候或重试。"
+
+msgid "Reset to default datum"
+msgstr "恢复默认基准"
+
+msgid "Restored default datum."
+msgstr "已恢复默认基准。"
+
+msgid "Reverse +Y"
+msgstr "反向 +Y"
+
+msgid "STEP analytical"
+msgstr "STEP 解析"
+
+msgid "Section cut"
+msgstr "剖面切口"
+
+msgid "Section fit"
+msgstr "剖面拟合"
+
+msgid "Select a model part to inspect its engineering datum and hole table."
+msgstr "请选择一个模型零件以查看其工程基准与孔表。"
+
+msgid "Selected holes coincide in the datum plane."
+msgstr "所选两孔在基准面上的投影重合。"
+
+msgid "Show 3D hole ID pills"
+msgstr "显示三维孔号标签"
+
+msgid "Source"
+msgstr "识别来源"
+
+msgid "Stepped"
+msgstr "阶梯孔"
+
+msgid "Target is occluded or clipped by a section or transparent surface. Rotate view, adjust section plane, or enable Pick through transparent surfaces."
+msgstr "目标被剖切面或透明表面遮挡，请旋转视角、调整剖面或启用“穿透透明面拾取”。"
+
+msgid "Target is occluded or clipped. Rotate view or adjust section plane."
+msgstr "目标被遮挡或剖切，请旋转视角或调整剖切面。"
+
+msgid "Three-point"
+msgstr "三点拟合"
+
+msgid "Three-point fit (reference only)"
+msgstr "三点拟合（仅供参考）"
+
+msgid "Through"
+msgstr "通孔"
+
+msgid "Tilt (°)"
+msgstr "倾角 (°)"
+
+msgid "Tilted Holes (A#)"
+msgstr "斜孔列表 (A#)"
+
+msgid "X / Y / Z"
+msgstr "X / Y / Z"
+
+msgid "Mesh edge has too few segments (<24) for reliable auto-detection. Switch to Three-point circle or import STEP."
+msgstr "网格边分段过少（<24），无法可靠自动识别。请切换三点定圆或导入 STEP。"
+
+msgid "Entrance"
+msgstr "入口"
+
+msgid "Exit rim"
+msgstr "出口"
+
+msgid "Internal"
+msgstr "内部"
+
+msgid "Bore diameter"
+msgstr "主孔径"
+
+msgid "Total depth"
+msgstr "总深"
+
+msgid "Recesses and edge finishes"
+msgstr "沉孔、台阶与孔口处理"
+
+msgid "Axial length"
+msgstr "轴向长度"
+
+msgid "Radial width"
+msgstr "径向宽度"
+
+msgid "Half angle"
+msgstr "半角"
+
+msgid "Included angle"
+msgstr "包含角"
+
+msgid "Recess: diameter x depth. Chamfer: radial width / half angle. Expand + for depths from the entrance."
+msgstr "沉孔按直径 × 深度显示，倒角按径向宽度 / 半角显示。点 + 查看各段距入口的起止深度。"
+
+msgid "Conical bottom"
+msgstr "锥形钻底"
+
+msgid "Renumber by datum"
+msgstr "按当前基准重排编号"
+
+msgid "Hole IDs renumbered for current datum."
+msgstr "已按当前基准面重新编号。"
+
+msgid "Datum plane (+Z) updated. Click 'Renumber by datum' to assign H# to this face."
+msgstr "已更新基准面 (+Z)。如需将该面重编为 H#，请点击“按当前基准重排编号”。"
+
+msgid "All faces"
+msgstr "全部面"
+
+msgid "Face"
+msgstr "所在面"
+
+msgid "All Holes"
+msgstr "全部孔位"
+
+msgid "Reset filters"
+msgstr "重置筛选"
+
+msgid "Datum (±Z)"
+msgstr "基准面 (±Z)"
+
+msgid "Side (+X)"
+msgstr "侧面 (+X)"
+
+msgid "Side (-X)"
+msgstr "侧面 (-X)"
+
+msgid "Side (±X)"
+msgstr "侧面 (±X)"
+
+msgid "Side (+Y)"
+msgstr "侧面 (+Y)"
+
+msgid "Side (-Y)"
+msgstr "侧面 (-Y)"
+
+msgid "Side (±Y)"
+msgstr "侧面 (±Y)"
+
+msgid "Angled"
+msgstr "斜面"

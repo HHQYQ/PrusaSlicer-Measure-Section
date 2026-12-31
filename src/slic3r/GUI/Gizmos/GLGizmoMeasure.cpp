@@ -64,6 +64,122 @@ static std::string format_double(double value)
     return std::string(buf);
 }
 
+static std::string format_fixed(double value, int decimals)
+{
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "%.*f", decimals, value);
+    return std::string(buf);
+}
+
+static std::string format_length_with_provenance(
+    double val_mm,
+    const GeometryRecognition::GeometryProvenance& prov,
+    bool use_inches)
+{
+    const double scale = use_inches ? ObjectManipulation::mm_to_in : 1.0;
+    const char* unit = use_inches ? "in" : "mm";
+    const double val = val_mm * scale;
+
+    switch (prov.kind) {
+    case GeometryRecognition::ProvenanceKind::StepAnalytical: {
+        const int dec = use_inches ? 4 : 3;
+        return format_fixed(val, dec) + " " + unit + " [" + _u8L("STEP analytical") + "]";
+    }
+    case GeometryRecognition::ProvenanceKind::MeshFit: {
+        const double res_mm = prov.max_residual >= 0. ? prov.max_residual : prov.local_residual;
+        const bool coarse_fit = (res_mm >= 0.005);
+        const int val_dec = coarse_fit ? (use_inches ? 3 : 2) : (use_inches ? 4 : 3);
+        std::string out = format_fixed(val, val_dec);
+        if (res_mm >= 0.) {
+            const int res_dec = coarse_fit ? (use_inches ? 4 : 3) : (use_inches ? 5 : 4);
+            out += " ±" + format_fixed(res_mm * scale, res_dec);
+        }
+        return out + " " + unit + " [" + _u8L("Mesh fit") + "]";
+    }
+    case GeometryRecognition::ProvenanceKind::ThreePoint: {
+        const int dec = use_inches ? 3 : 2;
+        return format_fixed(val, dec) + " " + unit + " [" + _u8L("Three-point fit (reference only)") + "]";
+    }
+    case GeometryRecognition::ProvenanceKind::SectionCut: {
+        const int dec = use_inches ? 3 : 2;
+        return format_fixed(val, dec) + " " + unit + " [" + _u8L("Section fit") + "]";
+    }
+    case GeometryRecognition::ProvenanceKind::Unknown:
+    default: {
+        const int dec = use_inches ? 4 : 3;
+        return format_fixed(val, dec) + " " + unit;
+    }
+    }
+}
+
+static GeometryRecognition::GeometryProvenance combine_provenance(
+    const GeometryRecognition::GeometryProvenance& a,
+    const GeometryRecognition::GeometryProvenance& b)
+{
+    using Kind = GeometryRecognition::ProvenanceKind;
+    if (a.kind == Kind::Unknown)
+        return b;
+    if (b.kind == Kind::Unknown)
+        return a;
+    GeometryRecognition::GeometryProvenance out;
+    if (a.kind == Kind::ThreePoint || b.kind == Kind::ThreePoint) {
+        out.kind = Kind::ThreePoint;
+        return out;
+    }
+    if (a.kind == Kind::SectionCut || b.kind == Kind::SectionCut) {
+        out.kind = Kind::SectionCut;
+        return out;
+    }
+    if (a.kind == Kind::MeshFit || b.kind == Kind::MeshFit) {
+        out.kind = Kind::MeshFit;
+        const double ra = a.max_residual >= 0. ? a.max_residual : a.local_residual;
+        const double rb = b.max_residual >= 0. ? b.max_residual : b.local_residual;
+        if (ra >= 0. && rb >= 0.)
+            out.max_residual = ra + rb;
+        else
+            out.max_residual = std::max(ra, rb);
+        out.local_residual = out.max_residual;
+        return out;
+    }
+    out.kind = Kind::StepAnalytical;
+    out.local_residual = 0.;
+    out.max_residual = 0.;
+    return out;
+}
+
+static std::string format_miss_guidance(
+    GeometryRecognition::PickMissReason reason,
+    uint16_t min_segments,
+    bool for_chamfer)
+{
+    switch (reason) {
+    case GeometryRecognition::PickMissReason::Recognizing:
+        return _u8L("Recognizing geometry... wait or retry in a moment.");
+    case GeometryRecognition::PickMissReason::Occluded:
+        return _u8L("Target is occluded or clipped by a section or transparent surface. Rotate view, adjust section plane, or enable Pick through transparent surfaces.");
+    case GeometryRecognition::PickMissReason::InsufficientTessellation:
+        if (min_segments >= 3) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                _u8L("Mesh edge has too few segments (%d < 24) for reliable auto-detection. Switch to Three-point circle or import STEP.").c_str(),
+                int(min_segments));
+            return std::string(buf);
+        }
+        return _u8L("Mesh edge has too few segments (<24) for reliable auto-detection. Switch to Three-point circle or import STEP.");
+    case GeometryRecognition::PickMissReason::AmbiguousCandidates:
+        return for_chamfer
+            ? _u8L("Multiple candidate edges nearby. Zoom in or rotate view to isolate the chamfer.")
+            : _u8L("Multiple candidate features nearby. Zoom in, rotate view, or switch to Three-point circle.");
+    case GeometryRecognition::PickMissReason::UnsupportedGeometry:
+        return for_chamfer
+            ? _u8L("No chamfer face was detected here. Use Circle / Fillet measurement for rounded fillets.")
+            : _u8L("No circular edge or fillet arc was detected here. Switch to Three-point circle to pick manually.");
+    case GeometryRecognition::PickMissReason::None:
+    default:
+        return _u8L("No surface under cursor. Click directly on the part.");
+    }
+}
+
 static std::string format_vec3(const Vec3d& v)
 {
     char buf[1024];
@@ -633,8 +749,8 @@ bool GLGizmoMeasure::on_mouse(const wxMouseEvent &mouse_event)
                 else {
                     switch (m_mode)
                     {
-                    case EMode::FeatureSelection: { item = { false, m_curr_feature, m_curr_feature }; break; }
-                    case EMode::PointSelection:   { item = { false, m_curr_feature, Measure::SurfaceFeature(*m_curr_point_on_feature_position) }; break; }
+                    case EMode::FeatureSelection: { item = { false, m_curr_feature, m_curr_feature, m_curr_feature_provenance }; break; }
+                    case EMode::PointSelection:   { item = { false, m_curr_feature, Measure::SurfaceFeature(*m_curr_point_on_feature_position), m_curr_feature_provenance }; break; }
                     }
                 }
                 return item;
@@ -878,6 +994,7 @@ void GLGizmoMeasure::on_set_state()
         m_parent.toggle_sla_auxiliaries_visibility(true, nullptr, -1);
         m_shift_kar_filter.reset_count();
         m_curr_feature.reset();
+        m_curr_feature_provenance = {};
         m_curr_point_on_feature_position.reset();
         restore_scene_raycasters_state();
         m_editing_distance = false;
@@ -967,8 +1084,10 @@ void GLGizmoMeasure::on_render()
     m_hover_plane.reset();
     m_hover_target.reset();
     m_hover_circle.reset();
+    m_hover_circle_provenance = {};
     m_hover_circle_is_fillet = false;
     m_hover_chamfer.reset();
+    m_hover_chamfer_provenance.reset();
     if (m_parent.is_section_offset_adjusting())
         return;
     update_if_needed();
@@ -1003,7 +1122,8 @@ void GLGizmoMeasure::on_render()
     if (measures_circles()) {
         if (allow_circle_hover && mouse_on_object) {
             bool candidate_is_fillet = false;
-            auto candidate = detected_circle(model_facet_idx, position_on_model.cast<double>(), &candidate_is_fillet);
+            GeometryRecognition::GeometryProvenance candidate_prov;
+            auto candidate = detected_circle(model_facet_idx, position_on_model.cast<double>(), &candidate_is_fillet, &candidate_prov);
             if (candidate) {
                 const bool matches_current = m_current_circle.circle && !circle_hidden(m_current_circle) &&
                     same_circle_feature(*candidate, *m_current_circle.circle);
@@ -1011,6 +1131,7 @@ void GLGizmoMeasure::on_render()
                     same_circle_feature(*candidate, *m_first_circle.circle);
                 if (!matches_current && !matches_first) {
                     m_hover_circle = std::move(candidate);
+                    m_hover_circle_provenance = candidate_prov;
                     m_hover_circle_is_fillet = candidate_is_fillet;
                 }
             }
@@ -1031,8 +1152,10 @@ void GLGizmoMeasure::on_render()
     if (m_input_mode == InputMode::Chamfer) {
         if (can_hover() && mouse_on_object && !m_facet_sources[model_facet_idx].is_cap()) {
             auto candidate = m_measuring->get_chamfer(model_facet_idx, position_on_model.cast<double>());
-            if (candidate && (!m_selected_chamfer || !same_chamfer_measurement(*candidate, *m_selected_chamfer)))
+            if (candidate && (!m_selected_chamfer || !same_chamfer_measurement(*candidate, *m_selected_chamfer))) {
+                m_hover_chamfer_provenance = m_measuring->get_chamfer_provenance(*candidate);
                 m_hover_chamfer = std::move(candidate);
+            }
         }
         render_chamfer();
         return;
@@ -1066,8 +1189,20 @@ void GLGizmoMeasure::on_render()
             m_curr_point_on_feature_position.reset();
         }
         else {
-            std::optional<Measure::SurfaceFeature> curr_feature = wxGetMouseState().LeftIsDown() ? m_curr_feature :
-                mouse_on_object ? m_measuring->get_feature(model_facet_idx, position_on_model.cast<double>()) : std::nullopt;
+            std::optional<Measure::SurfaceFeature> curr_feature;
+            GeometryRecognition::GeometryProvenance curr_prov;
+            if (wxGetMouseState().LeftIsDown()) {
+                curr_feature = m_curr_feature;
+                curr_prov = m_curr_feature_provenance;
+            } else if (mouse_on_object) {
+                if (auto res = m_measuring->get_feature_with_provenance(model_facet_idx, position_on_model.cast<double>())) {
+                    curr_feature = std::move(res->feature);
+                    curr_prov = res->provenance;
+                    if (m_facet_sources[model_facet_idx].is_cap() &&
+                        curr_prov.kind != GeometryRecognition::ProvenanceKind::StepAnalytical)
+                        curr_prov.kind = GeometryRecognition::ProvenanceKind::SectionCut;
+                }
+            }
 
             if (m_curr_feature != curr_feature ||
                 (curr_feature.has_value() && curr_feature->get_type() == Measure::SurfaceFeatureType::Circle && (m_curr_feature != curr_feature || m_last_inv_zoom != inv_zoom))) {
@@ -1077,6 +1212,7 @@ void GLGizmoMeasure::on_render()
                 m_parent.remove_raycasters_for_picking(SceneRaycaster::EType::Gizmo, CIRCLE_ID);
                 m_raycasters.clear();
                 m_curr_feature = curr_feature;
+                m_curr_feature_provenance = curr_prov;
                 if (!m_curr_feature.has_value())
                     return;
 
@@ -1114,6 +1250,8 @@ void GLGizmoMeasure::on_render()
                     break;
                 }
                 }
+            } else {
+                m_curr_feature_provenance = curr_prov;
             }
         }
     }
@@ -1623,25 +1761,81 @@ std::optional<GLGizmoMeasure::PointPick> GLGizmoMeasure::pick_point(const Vec2d&
     return pick;
 }
 
-std::optional<Measure::SurfaceFeature> GLGizmoMeasure::detected_circle(size_t face, const Vec3d& position, bool* is_fillet) const
+bool GLGizmoMeasure::check_pick_occluded(const Vec2d& mouse_pos, const Camera& camera, bool hit, size_t face, const Vec3d& pos) const
+{
+    if (hit) {
+        if (face < m_facet_sources.size() && (m_facet_sources[face].is_cap() || section_hides(pos, true)))
+            return true;
+        if (!m_pick_through && m_has_transparent_facets && face < m_facet_sources.size() &&
+            m_facet_sources[face].transparency > 0)
+            return true;
+        return false;
+    }
+    if (!m_pick_through && m_has_transparent_facets && m_raycaster) {
+        Vec3f raw_hit, raw_norm;
+        size_t raw_face = 0;
+        if (m_raycaster->unproject_on_mesh(mouse_pos, Transform3d::Identity(), camera, raw_hit, raw_norm,
+                nullptr, &raw_face, false, true))
+            return true;
+    }
+    if (m_section_planes[0].is_active()) {
+        const Selection& selection = m_parent.get_selection();
+        for (const VolumeCacheItem& vc : m_volumes_cache) {
+            const GLVolume* glv = selection.get_volume(vc.canvas_volume_idx);
+            if (!glv || !glv->mesh_raycaster)
+                continue;
+            Vec3f raw_hit, raw_norm;
+            if (glv->mesh_raycaster->closest_hit(mouse_pos, vc.world_trafo, camera, raw_hit, raw_norm)) {
+                const Vec3d world_hit = vc.world_trafo * raw_hit.cast<double>();
+                if (section_hides(world_hit, false))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::optional<Measure::SurfaceFeature> GLGizmoMeasure::detected_circle(
+    size_t face, const Vec3d& position, bool* is_fillet,
+    GeometryRecognition::GeometryProvenance* out_prov) const
 {
     if (is_fillet)
         *is_fillet = false;
-    if (m_input_mode == InputMode::Circles && m_facet_sources[face].is_cap()) {
-        if (auto arc = m_measuring->get_fillet_arc(face, position)) {
+    if (out_prov)
+        *out_prov = {};
+    const bool is_cap = face < m_facet_sources.size() && m_facet_sources[face].is_cap();
+    if (m_input_mode == InputMode::Circles && is_cap) {
+        if (auto arc = m_measuring->get_fillet_arc_with_provenance(face, position)) {
             if (is_fillet)
                 *is_fillet = true;
-            return arc;
+            if (out_prov) {
+                *out_prov = arc->provenance;
+                if (out_prov->kind == GeometryRecognition::ProvenanceKind::Unknown ||
+                    out_prov->kind == GeometryRecognition::ProvenanceKind::MeshFit)
+                    out_prov->kind = GeometryRecognition::ProvenanceKind::SectionCut;
+            }
+            return std::move(arc->feature);
         }
     }
-    auto feature = m_measuring->get_feature(face, position);
-    if (feature && feature->get_type() == Measure::SurfaceFeatureType::Circle)
-        return feature;
-    if (m_input_mode == InputMode::CircleDistance || !m_facet_sources[face].is_cap()) {
-        if (auto arc = m_measuring->get_fillet_arc(face, position)) {
+    if (auto res = m_measuring->get_feature_with_provenance(face, position);
+        res && res->feature.get_type() == Measure::SurfaceFeatureType::Circle) {
+        if (out_prov) {
+            *out_prov = res->provenance;
+            if (is_cap)
+                out_prov->kind = GeometryRecognition::ProvenanceKind::SectionCut;
+        }
+        return std::move(res->feature);
+    }
+    if (m_input_mode == InputMode::CircleDistance || !is_cap) {
+        if (auto arc = m_measuring->get_fillet_arc_with_provenance(face, position)) {
             if (is_fillet)
                 *is_fillet = true;
-            return arc;
+            if (out_prov) {
+                *out_prov = arc->provenance;
+                if (is_cap && out_prov->kind == GeometryRecognition::ProvenanceKind::MeshFit)
+                    out_prov->kind = GeometryRecognition::ProvenanceKind::SectionCut;
+            }
+            return std::move(arc->feature);
         }
     }
     return std::nullopt;
@@ -1676,8 +1870,10 @@ void GLGizmoMeasure::commit_circle_pick()
         size_t face = 0;
         std::optional<Measure::SurfaceFeature> circle;
         bool is_fillet_arc = false;
-        if (unproject_measurement(m_mouse_pos, camera, position, normal, &face))
-            circle = detected_circle(face, position.cast<double>(), &is_fillet_arc);
+        GeometryRecognition::GeometryProvenance prov;
+        const bool hit = unproject_measurement(m_mouse_pos, camera, position, normal, &face);
+        if (hit)
+            circle = detected_circle(face, position.cast<double>(), &is_fillet_arc, &prov);
         if (circle) {
             const auto [center, radius, axis] = circle->get_circle();
             const bool cap = m_facet_sources[face].is_cap();
@@ -1737,11 +1933,31 @@ void GLGizmoMeasure::commit_circle_pick()
                     }
                 }
             }
+            if (cap)
+                prov.kind = GeometryRecognition::ProvenanceKind::SectionCut;
+            else if (prov.kind == GeometryRecognition::ProvenanceKind::Unknown)
+                prov.kind = selection.step_cylinder
+                    ? GeometryRecognition::ProvenanceKind::StepAnalytical
+                    : GeometryRecognition::ProvenanceKind::MeshFit;
+            selection.provenance = prov;
             selection.circle = std::move(circle);
             selection.points = {{position.cast<double>(), false, cap, cap || touches_cut, std::nullopt, m_facet_sources[face].volume}};
             m_invalid_circle_pick = false;
+            m_circle_miss_reason = GeometryRecognition::PickMissReason::None;
+            m_miss_segments = 0;
         } else if (!selection.circle) {
             m_invalid_circle_pick = true;
+            m_miss_segments = 0;
+            if (check_pick_occluded(m_mouse_pos, camera, hit, face, position.cast<double>())) {
+                m_circle_miss_reason = GeometryRecognition::PickMissReason::Occluded;
+            } else if (hit) {
+                const auto diag = m_measuring->diagnose_pick_miss(face, position.cast<double>(), true);
+                m_circle_miss_reason = diag.reason;
+                m_miss_segments = diag.min_segment_count;
+            } else {
+                // Empty background click must not report Occluded.
+                m_circle_miss_reason = GeometryRecognition::PickMissReason::None;
+            }
         }
     } else {
         const auto pick = pick_point(m_mouse_pos, m_snap_circle_vertices);
@@ -1753,11 +1969,20 @@ void GLGizmoMeasure::commit_circle_pick()
             selection.step_cylinder = false;
             selection.is_fillet_arc = false;
             selection.local_radial_error = -1.;
+            const bool any_cap = pick->from_cap || std::any_of(points.begin(), points.end(),
+                [](const PointPick& pt) { return pt.from_cap; });
+            selection.provenance = {};
+            selection.provenance.kind = any_cap
+                ? GeometryRecognition::ProvenanceKind::SectionCut
+                : GeometryRecognition::ProvenanceKind::ThreePoint;
             selection.circle = Measure::circle_from_three_points(points[0].position, points[1].position, pick->position);
             m_invalid_circle_pick = !selection.circle;
         }
-        if (!m_invalid_circle_pick)
+        if (!m_invalid_circle_pick) {
             points.push_back(*pick);
+            m_circle_miss_reason = GeometryRecognition::PickMissReason::None;
+            m_miss_segments = 0;
+        }
     }
 }
 
@@ -1944,8 +2169,12 @@ void GLGizmoMeasure::render_perpendicular()
 void GLGizmoMeasure::clear_chamfer()
 {
     m_selected_chamfer.reset();
+    m_selected_chamfer_provenance.reset();
     m_hover_chamfer.reset();
+    m_hover_chamfer_provenance.reset();
     m_invalid_chamfer_pick = false;
+    m_chamfer_miss_reason = GeometryRecognition::PickMissReason::None;
+    m_miss_segments = 0;
     m_chamfer_model_plane = -1;
     m_chamfer_model_conical = false;
     m_chamfer_volume_cache_idx = 0;
@@ -1960,16 +2189,31 @@ void GLGizmoMeasure::commit_chamfer_pick()
     const Camera& camera = wxGetApp().plater()->get_camera();
     Vec3f position, normal;
     size_t face = 0;
-    if (unproject_measurement(m_mouse_pos, camera, position, normal, &face) && !m_facet_sources[face].is_cap()) {
+    const bool hit = unproject_measurement(m_mouse_pos, camera, position, normal, &face);
+    if (hit && !m_facet_sources[face].is_cap()) {
         if (auto chamfer = m_measuring->get_chamfer(face, position.cast<double>())) {
+            m_selected_chamfer_provenance = m_measuring->get_chamfer_provenance(*chamfer);
             m_selected_chamfer = std::move(chamfer);
             m_chamfer_volume_cache_idx = m_facet_sources[face].volume;
             m_invalid_chamfer_pick = false;
+            m_chamfer_miss_reason = GeometryRecognition::PickMissReason::None;
+            m_miss_segments = 0;
             return;
         }
     }
-    if (!m_selected_chamfer)
+    if (!m_selected_chamfer) {
         m_invalid_chamfer_pick = true;
+        m_miss_segments = 0;
+        if (check_pick_occluded(m_mouse_pos, camera, hit, face, position.cast<double>())) {
+            m_chamfer_miss_reason = GeometryRecognition::PickMissReason::Occluded;
+        } else if (hit) {
+            const auto diag = m_measuring->diagnose_pick_miss(face, position.cast<double>(), false);
+            m_chamfer_miss_reason = diag.reason;
+            m_miss_segments = diag.min_segment_count;
+        } else {
+            m_chamfer_miss_reason = GeometryRecognition::PickMissReason::None;
+        }
+    }
 }
 
 void GLGizmoMeasure::render_chamfer()
@@ -2068,22 +2312,25 @@ void GLGizmoMeasure::render_chamfer()
 void GLGizmoMeasure::render_chamfer_options()
 {
     const auto& active = m_selected_chamfer ? m_selected_chamfer : m_hover_chamfer;
+    const GeometryRecognition::GeometryProvenance prov =
+        (m_selected_chamfer ? m_selected_chamfer_provenance : m_hover_chamfer_provenance)
+        .value_or(GeometryRecognition::GeometryProvenance{});
     const bool use_inches = wxGetApp().app_config->get_bool("use_inches");
     const double scale = use_inches ? ObjectManipulation::mm_to_in : 1.0;
     const std::string unit = use_inches ? " in" : " mm";
     if (!m_selected_chamfer) {
         ImGuiPureWrap::text_wrapped(_u8L("Hover over a flat bevel or conical hole chamfer face and click to lock its dimensions."), 360.0f * m_imgui->get_style_scaling());
         if (m_invalid_chamfer_pick)
-            ImGuiPureWrap::text_wrapped(_u8L("No chamfer face was detected here. Use Circle / Fillet measurement for rounded fillets."), 360.0f * m_imgui->get_style_scaling());
+            ImGuiPureWrap::text_wrapped(format_miss_guidance(m_chamfer_miss_reason, m_miss_segments, true), 360.0f * m_imgui->get_style_scaling());
     }
     if (active) {
         if (active->conical) {
             ImGuiPureWrap::text(_u8L("Conical chamfer"));
-            ImGuiPureWrap::text(_u8L("Outer diameter") + ": " + measurement_length(2.0 * active->outer_radius));
-            ImGuiPureWrap::text(_u8L("Inner diameter") + ": " + measurement_length(2.0 * active->inner_radius));
-            ImGuiPureWrap::text(_u8L("Radial setback") + ": " + measurement_length(active->setback_a));
-            ImGuiPureWrap::text(_u8L("Axial depth") + ": " + measurement_length(active->setback_b));
-            ImGuiPureWrap::text(_u8L("Slant width") + ": " + measurement_length(active->width));
+            ImGuiPureWrap::text(_u8L("Outer diameter") + ": " + format_length_with_provenance(2.0 * active->outer_radius, prov, use_inches));
+            ImGuiPureWrap::text(_u8L("Inner diameter") + ": " + format_length_with_provenance(2.0 * active->inner_radius, prov, use_inches));
+            ImGuiPureWrap::text(_u8L("Radial setback") + ": " + format_length_with_provenance(active->setback_a, prov, use_inches));
+            ImGuiPureWrap::text(_u8L("Axial depth") + ": " + format_length_with_provenance(active->setback_b, prov, use_inches));
+            ImGuiPureWrap::text(_u8L("Slant width") + ": " + format_length_with_provenance(active->width, prov, use_inches));
             ImGuiPureWrap::text(_u8L("Angle to face") + ": " + slope_angle_text(active->angle_a));
             ImGuiPureWrap::text(_u8L("Included cone angle") + ": " + slope_angle_text(active->included_angle));
             ImGuiPureWrap::text(_u8L("Circle center") + ": " + format_vec3(active->center * scale) + unit);
@@ -2092,15 +2339,15 @@ void GLGizmoMeasure::render_chamfer_options()
                 std::abs(active->angle_a - 0.25 * PI) < 1.0 * PI / 180.0 &&
                 std::abs(active->setback_a - active->setback_b) <= std::max(0.005, 0.015 * active->setback_a);
             if (symmetric_c)
-                ImGuiPureWrap::text(_u8L("Chamfer") + ": C" + measurement_length(0.5 * (active->setback_a + active->setback_b)));
+                ImGuiPureWrap::text(_u8L("Chamfer") + ": C" + format_length_with_provenance(0.5 * (active->setback_a + active->setback_b), prov, use_inches));
             else
                 ImGuiPureWrap::text(_u8L("Chamfer"));
-            ImGuiPureWrap::text(_u8L("Slant width") + ": " + measurement_length(active->width));
-            ImGuiPureWrap::text(_u8L("Setback A") + ": " + measurement_length(active->setback_a));
-            ImGuiPureWrap::text(_u8L("Setback B") + ": " + measurement_length(active->setback_b));
+            ImGuiPureWrap::text(_u8L("Slant width") + ": " + format_length_with_provenance(active->width, prov, use_inches));
+            ImGuiPureWrap::text(_u8L("Setback A") + ": " + format_length_with_provenance(active->setback_a, prov, use_inches));
+            ImGuiPureWrap::text(_u8L("Setback B") + ": " + format_length_with_provenance(active->setback_b, prov, use_inches));
             ImGuiPureWrap::text(_u8L("Angle A / B") + ": " + slope_angle_text(active->angle_a) + " / " + slope_angle_text(active->angle_b));
             ImGuiPureWrap::text(_u8L("Corner angle") + ": " + slope_angle_text(active->corner_angle));
-            ImGuiPureWrap::text(_u8L("Edge length") + ": " + measurement_length(active->length));
+            ImGuiPureWrap::text(_u8L("Edge length") + ": " + format_length_with_provenance(active->length, prov, use_inches));
         }
     }
     if (m_selected_chamfer) {
@@ -2215,8 +2462,11 @@ void GLGizmoMeasure::clear_circle_points()
 {
     m_current_circle = {};
     m_hover_circle.reset();
+    m_hover_circle_provenance = {};
     m_hover_circle_is_fillet = false;
     m_invalid_circle_pick = false;
+    m_circle_miss_reason = GeometryRecognition::PickMissReason::None;
+    m_miss_segments = 0;
 }
 
 void GLGizmoMeasure::undo_circle_point()
@@ -2231,8 +2481,11 @@ void GLGizmoMeasure::undo_circle_point()
         selection.step_cylinder = false;
         selection.is_fillet_arc = false;
         selection.local_radial_error = -1.;
+        selection.provenance = {};
     }
     m_invalid_circle_pick = false;
+    m_circle_miss_reason = GeometryRecognition::PickMissReason::None;
+    m_miss_segments = 0;
 }
 
 void GLGizmoMeasure::set_input_mode(InputMode mode)
@@ -3209,8 +3462,7 @@ void GLGizmoMeasure::render_circle_options()
         else
             ImGuiPureWrap::text_wrapped(_u8L("Click the middle of a rounded surface to measure its fillet, or click a circular edge. If no circle appears, section through the axis and pick the arc on the filled cut."), 360.0f * m_imgui->get_style_scaling());
         if (m_invalid_circle_pick)
-            ImGuiPureWrap::text_wrapped(pair ? _u8L("No circular edge detected. Choose Three-point circle to pick manually.") :
-                _u8L("No circular edge was detected here."), 360.0f * m_imgui->get_style_scaling());
+            ImGuiPureWrap::text_wrapped(format_miss_guidance(m_circle_miss_reason, m_miss_segments, false), 360.0f * m_imgui->get_style_scaling());
     } else if (!m_pick_detected_circle || !detection_available) {
         if (ImGui::Checkbox(_u8L("Snap to mesh vertices").c_str(), &m_snap_circle_vertices))
             m_parent.request_extra_frame();
@@ -3230,9 +3482,9 @@ void GLGizmoMeasure::render_circle_options()
         const auto [center, radius, normal] = m_current_circle.circle->get_circle();
         const bool use_inches = wxGetApp().app_config->get_bool("use_inches");
         const double scale = use_inches ? ObjectManipulation::mm_to_in : 1.0;
-        ImGuiPureWrap::text(_u8L("Diameter") + ": " + measurement_length(2.0 * radius));
+        ImGuiPureWrap::text(_u8L("Diameter") + ": " + format_length_with_provenance(2.0 * radius, selection.provenance, use_inches));
         const bool double_clicked = ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0);
-        ImGuiPureWrap::text(_u8L("Radius") + ": " + measurement_length(radius));
+        ImGuiPureWrap::text(_u8L("Radius") + ": " + format_length_with_provenance(radius, selection.provenance, use_inches));
         if (std::any_of(selection.points.begin(), selection.points.end(), [](const PointPick& p) { return p.from_cap; }))
             ImGuiPureWrap::text_wrapped(_u8L("Section radius. An offset or oblique cut can change the result. For a round hole, cut through its axis."), 360.0f * m_imgui->get_style_scaling());
         else if (selection.points.size() == 3)
@@ -3243,7 +3495,10 @@ void GLGizmoMeasure::render_circle_options()
             ImGuiPureWrap::text_wrapped(_u8L("Fitted to the mesh. Tessellation can affect the measured radius."), 360.0f * m_imgui->get_style_scaling());
         if (selection.points.size() == 1 && selection.local_radial_error >= 0.)
             ImGui::Text(_u8L("Picked triangle: max radial deviation %.5f mm").c_str(), selection.local_radial_error);
-        if (selection.points.size() == 1 && !selection.points.front().section_dependent &&
+        if (selection.points.size() == 1 &&
+            selection.provenance.kind != GeometryRecognition::ProvenanceKind::ThreePoint &&
+            selection.provenance.kind != GeometryRecognition::ProvenanceKind::SectionCut &&
+            !selection.points.front().section_dependent &&
             !selection.is_fillet_arc &&
             m_volumes_cache.size() == 1 && !circle_hidden(selection) &&
             (ImGuiPureWrap::button(_u8L("Edit hole diameter")) || double_clicked)) {
@@ -3294,11 +3549,12 @@ void GLGizmoMeasure::render_circle_options()
         }
     }
     ImGui::Separator();
+    const bool use_inches_pair = wxGetApp().app_config->get_bool("use_inches");
     for (const bool first : {true, false}) {
         const auto& circle = first ? m_first_circle : m_current_circle;
         if (circle.circle) {
             ImGuiPureWrap::text((first ? _u8L("First circle") : _u8L("Second circle")) + "  Ø " +
-                measurement_length(2.0 * std::get<1>(circle.circle->get_circle())));
+                format_length_with_provenance(2.0 * std::get<1>(circle.circle->get_circle()), circle.provenance, use_inches_pair));
             if (circle_hidden(circle))
                 ImGuiPureWrap::text_colored(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled),
                     first ? _u8L("First circle hidden by section.") : _u8L("Second circle hidden by section."));
@@ -3306,12 +3562,13 @@ void GLGizmoMeasure::render_circle_options()
     }
     if (m_first_circle.circle && m_current_circle.circle) {
         const auto result = Measure::compare_circles(*m_first_circle.circle, *m_current_circle.circle);
-        const bool inches = wxGetApp().app_config->get_bool("use_inches");
-        ImGuiPureWrap::text(_u8L("3D center distance") + ": " + measurement_length(result.center_distance));
+        const bool inches = use_inches_pair;
+        const auto pair_prov = combine_provenance(m_first_circle.provenance, m_current_circle.provenance);
+        ImGuiPureWrap::text(_u8L("3D center distance") + ": " + format_length_with_provenance(result.center_distance, pair_prov, inches));
         ImGuiPureWrap::text("Δ " + format_vec3(result.delta * (inches ? ObjectManipulation::mm_to_in : 1.0)) + (inches ? " in" : " mm"));
-        ImGuiPureWrap::text(_u8L("Center offset in reference plane") + ": " + measurement_length(result.radial_offset));
-        ImGuiPureWrap::text(_u8L("Center offset along reference axis") + ": " + measurement_length(result.axial_offset));
-        ImGuiPureWrap::text(_u8L("Diameter difference") + ": " + measurement_length(result.diameter_difference));
+        ImGuiPureWrap::text(_u8L("Center offset in reference plane") + ": " + format_length_with_provenance(result.radial_offset, pair_prov, inches));
+        ImGuiPureWrap::text(_u8L("Center offset along reference axis") + ": " + format_length_with_provenance(result.axial_offset, pair_prov, inches));
+        ImGuiPureWrap::text(_u8L("Diameter difference") + ": " + format_length_with_provenance(result.diameter_difference, pair_prov, inches));
         ImGuiPureWrap::text(_u8L("Angle between circle normals") + ": " + format_double(Geometry::rad2deg(result.normal_angle)) + "°");
         if (ImGuiPureWrap::button(_u8L("Swap circles"))) {
             std::swap(m_first_circle, m_current_circle);
@@ -3692,16 +3949,12 @@ void GLGizmoMeasure::on_render_input_window(float x, float y, float bottom_limit
                 auto [center, radius, normal] = item.feature->get_circle();
                 const Vec3d on_circle = center + radius * Measure::get_orthogonal(normal, true);
                 radius = (on_circle - center).norm();
-                if (use_inches)
-                    radius = ObjectManipulation::mm_to_in * radius;
-                text += " (" + _u8L("Diameter") + ": " + format_double(2.0 * radius) + units + ")";
+                text += " (" + _u8L("Diameter") + ": " + format_length_with_provenance(2.0 * radius, item.provenance, use_inches) + ")";
             }
             else if (item.feature.has_value() && item.feature->get_type() == Measure::SurfaceFeatureType::Edge) {
                 auto [start, end] = item.feature->get_edge();
-                double length = (end - start).norm();
-                if (use_inches)
-                    length = ObjectManipulation::mm_to_in * length;
-                text += " (" + _u8L("Length") + ": " + format_double(length) + units + ")";
+                const double length = (end - start).norm();
+                text += " (" + _u8L("Length") + ": " + format_length_with_provenance(length, item.provenance, use_inches) + ")";
             }
             return text;
         };
@@ -3754,22 +4007,19 @@ void GLGizmoMeasure::on_render_input_window(float x, float y, float bottom_limit
             const bool show_strict = measure.distance_strict.has_value() &&
                 (!measure.distance_infinite.has_value() || std::abs(measure.distance_strict->dist - measure.distance_infinite->dist) > EPSILON);
 
+            const auto pair_prov = combine_provenance(m_selected_features.first.provenance, m_selected_features.second.provenance);
             if (measure.distance_infinite.has_value()) {
-                double distance = measure.distance_infinite->dist;
-                if (use_inches)
-                    distance = ObjectManipulation::mm_to_in * distance;
                 ImGui::PushID("ClipboardDistanceInfinite");
-                add_measure_row_to_table(show_strict ? _u8L("Perpendicular distance") : _u8L("Distance"), ImGuiPureWrap::COL_ORANGE_LIGHT, format_double(distance) + units,
+                add_measure_row_to_table(show_strict ? _u8L("Perpendicular distance") : _u8L("Distance"), ImGuiPureWrap::COL_ORANGE_LIGHT,
+                    format_length_with_provenance(measure.distance_infinite->dist, pair_prov, use_inches),
                     ImGui::GetStyleColorVec4(ImGuiCol_Text));
                 ++measure_row_count;
                 ImGui::PopID();
             }
             if (show_strict) {
-                double distance = measure.distance_strict->dist;
-                if (use_inches)
-                    distance = ObjectManipulation::mm_to_in * distance;
                 ImGui::PushID("ClipboardDistanceStrict");
-                add_measure_row_to_table(_u8L("Direct distance"), ImGuiPureWrap::COL_ORANGE_LIGHT, format_double(distance) + units,
+                add_measure_row_to_table(_u8L("Direct distance"), ImGuiPureWrap::COL_ORANGE_LIGHT,
+                    format_length_with_provenance(measure.distance_strict->dist, pair_prov, use_inches),
                     ImGui::GetStyleColorVec4(ImGuiCol_Text));
                 ++measure_row_count;
                 ImGui::PopID();

@@ -1,8 +1,10 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
 #include "GLGizmoTransparency.hpp"
 
+#include "libslic3r/GeometryRecognition.hpp"
 #include "libslic3r/MeshEdgeFinish.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/StepTopology.hpp"
 #include "slic3r/GUI/3DScene.hpp"
 #include "slic3r/GUI/Camera.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
@@ -19,6 +21,12 @@
 namespace Slic3r::GUI {
 namespace VT = ViewTransparency;
 namespace {
+
+GeometryRecognition::SharedAnalysisCache<MeshEdgeFinish::Analysis> &shared_transparency_ef_cache()
+{
+    static GeometryRecognition::SharedAnalysisCache<MeshEdgeFinish::Analysis> cache;
+    return cache;
+}
 
 ModelVolume *part_by_id(const ModelObject &object, size_t id)
 {
@@ -244,10 +252,19 @@ void GLGizmoTransparency::pick_face(const Vec2d &mouse)
         facets = cache.regions->face(cache.mesh->its, seed);
     } else {
         const Eigen::Matrix3d instance_linear = best->world_matrix().linear();
-        if (!cache.checked_holes || !cache.holes_linear.isApprox(instance_linear, 1e-12)) {
+        const auto step_topo = volume.valid_step_topology();
+        const auto key = GeometryRecognition::make_analysis_cache_key(
+            cache.signature, cache.mesh->its, instance_linear, step_topo.get());
+        if (!cache.checked_holes || !cache.holes_key || !(*cache.holes_key == key)) {
             cache.checked_holes = true;
-            cache.holes_linear = instance_linear;
-            cache.holes = MeshEdgeFinish::analyze(cache.mesh->its, instance_linear, [] { return false; });
+            cache.holes_key = key;
+            cache.holes = shared_transparency_ef_cache().lookup(key);
+            if (!cache.holes) {
+                cache.holes = MeshEdgeFinish::analyze(cache.mesh->its, instance_linear, [] { return false; },
+                    true, step_topo.get(), true);
+                if (cache.holes)
+                    shared_transparency_ef_cache().store(key, cache.holes);
+            }
         }
         if (cache.holes && seed < cache.holes->face_patch.size()) {
             const auto &patches = cache.holes->face_patch;
