@@ -4,12 +4,19 @@
 
 ## Windows x64 下载
 
-**当前正式版为 1.0.2（基于 PrusaSlicer 2.9.7，PE 文件版本 1.0.2.0）**。覆盖安装可保留打印机预设。使用便携版时，解压后运行 `prusa-slicer.exe`。已移除启动自动检查应用更新，可按需手动检查本项目 GitHub Releases。
+**当前正式版为 1.0.3（基于 PrusaSlicer 2.9.7，PE 文件版本 1.0.3.0）**。覆盖安装可保留打印机预设。使用便携版时，解压后运行 `prusa-slicer.exe`。已移除启动自动检查应用更新，可按需手动检查本项目 GitHub Releases。
 
-- [Windows x64 安装包](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v1.0.2.0/PrusaSlicer-1.0.2.0-Three-Point-Circle-x64-Setup.exe)
-- [便携版 ZIP](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v1.0.2.0/PrusaSlicer-1.0.2.0-Portable.zip)
-- [正式发布说明、对应源码和 SHA-256 校验](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/tag/v1.0.2.0)
+- [Windows x64 安装包](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v1.0.3.0/PrusaSlicer-1.0.3.0-Three-Point-Circle-x64-Setup.exe)
+- [便携版 ZIP](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/download/v1.0.3.0/PrusaSlicer-1.0.3.0-Portable.zip)
+- [正式发布说明、对应源码和 SHA-256 校验](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/tag/v1.0.3.0)
 - [最近一次已发布的正式版](https://github.com/HHQYQ/PrusaSlicer-Measure-Section/releases/latest)
+
+## 1.0.3 更新内容
+
+- **独立孔管理器与工程基准坐标系**：左侧工具栏新增「孔管理器」浮动面板，支持按体局部坐标定义并随 3MF/Undo 持久化工程基准（`+Z` 面 / 原点 / `+X` 轴）；按不同朝向面独立分字母编号（当前基准面 `H#`，其余各面 `A#`/`B#`/`C#`…，支持一键按基准重排与重载防补位）；提供「全部孔位」总表、彩色「所在面」列、多维筛选联动 3D 孔号浮标、表头升降序排序、双向高亮与「转到孔编辑」跳转。
+- **全孔型完整尺寸、锥形钻尖盲孔与倒角/圆角独立标注**：支持通孔、平底盲孔、118° 锥形钻尖盲孔（同步兼容孔编辑改径/移孔）、柱形沉孔（全深不被倒角/圆角截短）、锥形沉头孔与阶梯孔；按 20% 比例规则区分孔口倒角与锥形沉头并拟合相切圆角半径 `R`；修复实模圆角切线缝与微三角形漏检。
+- **中英文双语 CSV 导出**：默认输出 UTF-8 带 BOM 的中英文双语表格（Excel 直接打开不乱码），涵盖所在面、通盲、沉孔参数、倒角/圆角数量及 `S1…Sn` 全部分段明细。
+- **共享识别核心与特征树提速**：收敛 `GeometryRecognition` 共享识别与缓存核心，补充直接选边未命中诊断提示，特征树升级 8 槽 LRU 前缀缓存（`P95 ≈ 11.5 ms`）；补齐全部简体中文译文（MO `5,277` 条，零漏译），8 组原生 CTest、几何门禁与实模验收全部通过。
 
 ## 1.0.2 更新内容
 
@@ -53,7 +60,7 @@
 
 「面编辑」支持沿法线或零件坐标轴偏移（提供「外缘倒角跟随移动」开关）、基准面齐平、绕直边旋转与特征平移，并提供动态范围提示。「孔编辑」作为独立入口，支持通孔/平底盲孔/锥形钻尖盲孔/沉孔/沉头孔/阶梯孔各级孔径或 `ΔØ` 批量调整、逐孔排除以及按轴手柄/基准边移孔。应用前可原位对比修改前后形状。
 
-新增独立「孔管理器」（位于左侧「孔编辑」旁，当前源码分支已合入），支持交互定义并持久化零件工程基准坐标系（`+Z` 基准面 / 原点 / `+X` 轴，支持 3MF 与 Undo/Redo）；按不同朝向面自动分字母编号（当前基准面 `H#`，其余各面独立 `A#`/`B#`/`C#`…，支持按当前基准一键重排与重载防补位）；提供「全部孔位」总表、彩色「所在面」区分、多维筛选（所在面/直径/孔型/状态）联动 3D 孔号浮标、点击表头升降序排序、表格 ↔ 3D 双向高亮与「转到孔编辑」快捷跳转；完整展示柱形沉孔全深、锥形钻尖盲孔（如 118° 钻底）、孔口倒角与圆角明细，并支持导出带 UTF-8 BOM 的中英文双语 CSV（Excel 直接打开无乱码）。
+新增独立「孔管理器」（位于左侧「孔编辑」旁，1.0.3 起提供），支持交互定义并持久化零件工程基准坐标系（`+Z` 基准面 / 原点 / `+X` 轴，支持 3MF 与 Undo/Redo）；按不同朝向面自动分字母编号（当前基准面 `H#`，其余各面独立 `A#`/`B#`/`C#`…，支持按当前基准一键重排与重载防补位）；提供「全部孔位」总表、彩色「所在面」区分、多维筛选（所在面/直径/孔型/状态）联动 3D 孔号浮标、点击表头升降序排序、表格 ↔ 3D 双向高亮与「转到孔编辑」快捷跳转；完整展示柱形沉孔全深、锥形钻尖盲孔（如 118° 钻底）、孔口倒角与圆角明细，并支持导出带 UTF-8 BOM 的中英文双语 CSV（Excel 直接打开无乱码）。
 
 ### 倒角与圆角
 
